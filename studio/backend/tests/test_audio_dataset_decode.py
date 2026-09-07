@@ -206,6 +206,54 @@ def test_a_concurrent_first_install_captures_the_original_encode_once(
     assert audio_decode._ORIGINAL_ENCODE is not audio_decode._encode_with_soundfile
 
 
+def test_native_decoder_probe_is_serialized(monkeypatch):
+    """A broken torchcodec dlopen must not overlap another first-time probe."""
+    import threading
+    import time
+
+    from utils.datasets import audio_decode
+
+    active = 0
+    maximum_active = 0
+    state_lock = threading.Lock()
+
+    def probe():
+        nonlocal active, maximum_active
+        with state_lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        time.sleep(0.02)
+        with state_lock:
+            active -= 1
+        return True
+
+    monkeypatch.setattr(audio_decode, "_ensure_audio_decoding", probe)
+    start = threading.Barrier(4)
+
+    def call_probe():
+        start.wait(timeout = 10)
+        assert audio_decode.ensure_audio_decoding() is True
+
+    threads = [threading.Thread(target = call_probe) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout = 10)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert maximum_active == 1
+
+
+def test_run_server_preflights_audio_before_starting_uvicorn_thread():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "run.py").read_text(encoding = "utf-8")
+    body = source[source.index("def run_server(") :]
+    assert body.index("ensure_audio_decoding()") < body.index(
+        "thread = Thread(target = _run, daemon = True)"
+    )
+
+
 def test_a_multi_repo_mapping_picks_the_token_of_the_source_repo():
     """Interleaved or concatenated streaming splits carry one token per source repo.
 

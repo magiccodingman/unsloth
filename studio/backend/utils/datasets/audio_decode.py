@@ -22,6 +22,11 @@ logger = get_logger(__name__)
 
 _installed = False
 _ORIGINAL_ENCODE = None
+# Importing a present-but-incompatible torchcodec calls dlopen for several native
+# libraries. Keep that probe serialized as well as the patch below: glibc can
+# abort in _dl_allocate_tls_init when dlopen races another first-time request's
+# thread creation, before Python has an exception it can catch.
+_probe_lock = threading.Lock()
 # The read-and-patch below must happen once. Two first-time callers (two dataset
 # format checks land on the threadpool together) can both pass the _installed
 # check, and the second then captures the already-installed shim as
@@ -148,6 +153,11 @@ def ensure_audio_decoding() -> bool:
     False means neither backend is importable, and the caller should report that rather
     than let a decode raise deep inside `datasets`.
     """
+    with _probe_lock:
+        return _ensure_audio_decoding()
+
+
+def _ensure_audio_decoding() -> bool:
     global _installed
     try:
         from datasets import config

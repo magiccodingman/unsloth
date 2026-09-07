@@ -2506,6 +2506,18 @@ def run_server(
 
     from main import app, setup_frontend, _desktop_owner, _IS_COLAB
 
+    # Probe optional native audio decoding before the Uvicorn thread exists.
+    # A broken torchcodec wheel tries several dlopen() candidates before the
+    # soundfile fallback is selected. Doing that for the first time inside a
+    # FastAPI request worker can race another startup request's thread creation
+    # and make glibc abort in _dl_allocate_tls_init instead of raising to Python.
+    try:
+        from utils.datasets.audio_decode import ensure_audio_decoding
+
+        ensure_audio_decoding()
+    except Exception as exc:  # noqa: BLE001 -- text-only Studio must still start
+        logger.warning("Audio decoder preflight failed; audio may be unavailable: %s", exc)
+
     # Handed to lifespan as a callable, not a value: it is asked again at
     # shutdown, when a sibling may have started since. On app.state rather than
     # imported, because main.py must not import this module back.
