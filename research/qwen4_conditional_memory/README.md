@@ -1,0 +1,23 @@
+# Qwen4 conditional memory experiment helpers
+
+`RowDelta` attaches to the n-gram embedding as a post-forward hook. It updates
+only explicitly named global rows, works after the native precision/scaling
+step, and stores trainable deltas in FP32. The base table and model weights
+remain untouched. Save this module's own state dictionary to restore an
+experimental delta. Remove the hook to recover the original path. Keep it on the
+same device as the experiment's input embeddings.
+
+`checkpoint_reader()` is an opt-in, scoped reader override for Transformers
+5.26's safetensors load. Set `QWEN4_CHECKPOINT_READER=pread` to substitute
+safetensors' direct reads for its default CPU-backed private mappings. Use
+synchronous loading with `HF_DEACTIVATE_ASYNC_LOAD=1`. This leaves Unsloth Zoo's
+independent frozen n-gram store unchanged. It avoids the anonymous page growth
+observed on the tested R9700 (gfx1201), ROCm 7.2, and BF16-derived NF4 checkpoint
+when copying from the large private model shard maps. It is only intended for a
+single isolated loader process. The override restores the original reader when
+the call exits.
+
+The offline qualification disables optional Hub kernels (`USE_HUB_KERNELS=0`,
+`use_kernels=False`). Scoped row hooks are external trainables, so turn off
+Unsloth's frozen-prefix skipping when needed to keep their gradient path active.
+Neither helper changes normal model loading or training unless explicitly used.
