@@ -4,13 +4,16 @@
 import {
   type ManagedDownload,
   clearCompletedInventoryHint,
+  downloadInventoryHintKind,
   useDownloadManagerStore,
 } from "@/features/hub/download-manager";
 import { useHfTokenStore } from "@/features/hub/stores/hf-token-store";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import type { LocalDatasetInfo } from "./api";
+import type { LocalDatasetInfo, LocalModelInfo } from "./api";
 import {
+  activeDownloadRepoKeys,
   dedupeSameSourceHubCacheRows,
+  markDownloadingRows,
   partialSetFromRows,
 } from "./inventory-dedupe";
 import {
@@ -23,6 +26,7 @@ import {
 } from "./inventory-hint-store";
 import {
   type PendingInventoryHints,
+  inventoryHintKey,
   nextInventoryHintExpiryDelay,
   repoKey,
 } from "./inventory-hints";
@@ -39,7 +43,9 @@ import {
 import {
   buildCachedInventoryRow,
   buildLocalInventoryRows,
+  cachedInventoryId,
   defaultCapabilities,
+  withUmbrellaFolderRows,
 } from "./view-models";
 import { normalizeTimestamp } from "./inventory-timestamps";
 import {
@@ -50,12 +56,17 @@ import {
 export interface HubInventory {
   cachedRows: CachedInventoryRow[];
   localRows: LocalInventoryRow[];
+  /** Complete hf_cache GGUF load ids from before dedupe, which can drop a snapshot's GGUF row. */
+  hfCacheGgufLoadIds: ReadonlySet<string>;
   availableSet: Set<string>;
   partialSet: Set<string>;
+  downloadingSet: Set<string>;
   downloadedReady: boolean;
   inventorySettled: boolean;
   inventoryError: boolean;
   inventoryWarning: boolean;
+  /** When the oldest of the latest confirmed Hub cache fetches was sent; null until each has one. */
+  hubCacheRefreshStartedAt: number | null;
   refreshInventory: () => Promise<void>;
   refreshInventoryIfOlderThan: (maxAgeMs: number) => Promise<void>;
 }
@@ -66,6 +77,9 @@ type HubInventoryOptions = {
   kind?: HubInventoryKind;
   enabled?: boolean;
   includeLocal?: boolean;
+  /** Also list Studio's own fine-tunes and exports (the Hub's On Device list). */
+  includeUnslothModels?: boolean;
+  includeUmbrellaFolders?: boolean;
 };
 
 const MODEL_HUB_CACHE_SOURCES = [
@@ -81,13 +95,24 @@ const LOCAL_MODEL_INVENTORY_SOURCE = [
   "localModels",
 ] as const satisfies readonly DeviceInventorySource[];
 
+const EMPTY_UNSLOTH_ROWS: LocalModelInfo[] = [];
+
+const UNSLOTH_MODEL_INVENTORY_SOURCE = [
+  "unslothModels",
+] as const satisfies readonly DeviceInventorySource[];
+
 const LOCAL_DATASET_INVENTORY_SOURCE = [
   "localDatasets",
 ] as const satisfies readonly DeviceInventorySource[];
 
 type LiveInventoryJob = Pick<
   ManagedDownload,
-  "kind" | "repoId" | "variant" | "state" | "startedAt"
+  | "kind"
+  | "repoId"
+  | "variant"
+  | "inventoryKind"
+  | "state"
+  | "startedAt"
 > & {
   displayBytes: number;
 };
@@ -135,11 +160,16 @@ function liveInventoryRank(job: ManagedDownload): number {
   return 0;
 }
 
-function inventoryHintKindForJob(job: ManagedDownload): InventoryHint["kind"] {
-  return job.kind === "dataset" ? "dataset" : job.variant ? "gguf" : "model";
+export function liveInventorySelectionKey(
+  job: Pick<ManagedDownload, "kind" | "repoId" | "variant" | "inventoryKind">,
+): string {
+  return inventoryHintKey(
+    downloadInventoryHintKind(job.kind, job.variant, job.inventoryKind),
+    job.repoId,
+  );
 }
 
-function observedKeyProtections(
+export function observedKeyProtections(
   jobs: Record<string, ManagedDownload>,
 ): Record<InventoryHint["kind"], Set<string>> {
   const keys: Record<InventoryHint["kind"], Set<string>> = {
@@ -156,7 +186,9 @@ function observedKeyProtections(
     ) {
       continue;
     }
-    keys[inventoryHintKindForJob(job)].add(repoKey(job.repoId));
+    keys[
+      downloadInventoryHintKind(job.kind, job.variant, job.inventoryKind)
+    ].add(repoKey(job.repoId));
   }
   return keys;
 }
@@ -168,6 +200,7 @@ function shouldSurfaceLiveJob(
   if (isDatasetMode !== (job.kind === "dataset")) return false;
   if (job.state === "running" || job.state === "cancelling") return true;
   if (job.state !== "cancelled" && job.state !== "error") return false;
+  if (job.retained) return false;
   return Math.max(job.downloadedBytes, job.completedBytes) > 0;
 }
 
@@ -177,7 +210,7 @@ function liveJobDisplayBytes(job: ManagedDownload): number {
   return Math.max(job.downloadedBytes, job.completedBytes, 0);
 }
 
-function createLiveInventoryJobsSelector(isDatasetMode: boolean): (state: {
+export function createLiveInventoryJobsSelector(isDatasetMode: boolean): (state: {
   jobs: Record<string, ManagedDownload>;
 }) => LiveInventoryJob[] {
   let cache: { signature: string; jobs: LiveInventoryJob[] } = {
@@ -185,35 +218,42 @@ function createLiveInventoryJobsSelector(isDatasetMode: boolean): (state: {
     jobs: [],
   };
   return (state) => {
-    const selectedByRepo = new Map<string, ManagedDownload>();
+    const selectedByRepoAndKind = new Map<string, ManagedDownload>();
     for (const job of Object.values(state.jobs)) {
       if (!shouldSurfaceLiveJob(job, isDatasetMode)) continue;
-      const repoKey = job.repoId.trim().toLowerCase();
-      if (!repoKey) continue;
-      const current = selectedByRepo.get(repoKey);
+      if (!repoKey(job.repoId)) continue;
+      const selectionKey = liveInventorySelectionKey(job);
+      const current = selectedByRepoAndKind.get(selectionKey);
       if (
         !current ||
         liveInventoryRank(job) > liveInventoryRank(current) ||
         (liveInventoryRank(job) === liveInventoryRank(current) &&
           job.startedAt > current.startedAt)
       ) {
-        selectedByRepo.set(repoKey, job);
+        selectedByRepoAndKind.set(selectionKey, job);
       }
     }
-    const jobs = [...selectedByRepo.values()]
+    const jobs = [...selectedByRepoAndKind.values()]
       .map((job) => ({
         kind: job.kind,
         repoId: job.repoId,
         variant: job.variant,
+        inventoryKind: job.inventoryKind,
         state: job.state,
         startedAt: job.startedAt,
         displayBytes: liveJobDisplayBytes(job),
       }))
-      .sort((a, b) => a.repoId.localeCompare(b.repoId));
+      .sort(
+        (a, b) =>
+          repoKey(a.repoId).localeCompare(repoKey(b.repoId)) ||
+          liveInventorySelectionKey(a).localeCompare(
+            liveInventorySelectionKey(b),
+          ),
+      );
     const signature = jobs
       .map(
         (job) =>
-          `${job.kind}\u0001${job.repoId.toLowerCase()}\u0001${job.variant ?? ""}\u0001${job.state}\u0001${job.startedAt}\u0001${job.displayBytes}`,
+          `${job.kind}\u0001${job.repoId.toLowerCase()}\u0001${job.variant ?? ""}\u0001${job.inventoryKind ?? ""}\u0001${job.state}\u0001${job.startedAt}\u0001${job.displayBytes}`,
       )
       .join("\u0002");
     if (signature === cache.signature) return cache.jobs;
@@ -227,26 +267,24 @@ function liveDownloadInventoryRows(
   isDatasetMode: boolean,
 ): CachedInventoryRow[] {
   return jobs.map((job) => {
+    const inventoryKind = downloadInventoryHintKind(
+      job.kind,
+      job.variant,
+      job.inventoryKind,
+    );
     const modelFormat = isDatasetMode
       ? "unknown"
-      : job.variant
+      : inventoryKind === "gguf"
         ? "gguf"
         : "safetensors";
     return {
       ...buildCachedInventoryRow(
         {
           repo_id: job.repoId,
-          inventory_id: `cache:${modelFormat}:${job.repoId}`,
+          inventory_id: cachedInventoryId(modelFormat, job.repoId),
           load_id: job.repoId,
           model_format: modelFormat,
-          runtime:
-            modelFormat === "gguf"
-              ? "llama_cpp"
-              : modelFormat === "safetensors"
-                ? "transformers"
-                : "unknown",
           size_bytes: job.displayBytes,
-          // live jobs already use epoch milliseconds
           last_modified: job.startedAt,
           partial: true,
           partial_transport: null,
@@ -266,6 +304,7 @@ export function useHubInventory(
   const isDatasetMode = (options.kind ?? "models") === "datasets";
   const enabled = options.enabled ?? true;
   const includeLocal = options.includeLocal ?? true;
+  const includeUmbrellaFolders = options.includeUmbrellaFolders ?? false;
   const modelInventory = useDeviceInventorySources(MODEL_HUB_CACHE_SOURCES, {
     hfToken,
     enabled: enabled && !isDatasetMode,
@@ -284,6 +323,16 @@ export function useHubInventory(
       enabled: enabled && !isDatasetMode && includeLocal,
     },
   );
+  const includeUnslothModels = options.includeUnslothModels ?? false;
+  // Best effort: a failed scan of Studio's outputs never holds back or fails the rest.
+  const unslothModelInventory = useDeviceInventorySources(
+    UNSLOTH_MODEL_INVENTORY_SOURCE,
+    {
+      hfToken,
+      enabled:
+        enabled && !isDatasetMode && includeLocal && includeUnslothModels,
+    },
+  );
   const localDatasetInventory = useDeviceInventorySources(
     LOCAL_DATASET_INVENTORY_SOURCE,
     {
@@ -300,6 +349,15 @@ export function useHubInventory(
   const refreshDatasetInventory = datasetInventory.refresh;
   const refreshLocalModelInventory = localModelInventory.refresh;
   const refreshLocalDatasetInventory = localDatasetInventory.refresh;
+  const refreshUnslothModelInventory = unslothModelInventory.refresh;
+  // Training and export finish elsewhere without bumping the inventory version, so each visit rescans.
+  const unslothModelsEnabled =
+    enabled && !isDatasetMode && includeLocal && includeUnslothModels;
+  useEffect(() => {
+    if (unslothModelsEnabled) {
+      refreshUnslothModelInventory().catch(() => undefined);
+    }
+  }, [unslothModelsEnabled, refreshUnslothModelInventory]);
   const refreshModelInventoryIfOlderThan = modelInventory.refreshIfOlderThan;
   const refreshDatasetInventoryIfOlderThan =
     datasetInventory.refreshIfOlderThan;
@@ -477,12 +535,21 @@ export function useHubInventory(
     () =>
       [
         ...(isDatasetMode ? [] : liveDownloadRows),
-        ...cachedGguf.map((row) => buildCachedInventoryRow(row, "gguf")),
+        ...withUmbrellaFolderRows(
+          cachedGguf.map((row) => buildCachedInventoryRow(row, "gguf")),
+          includeUmbrellaFolders,
+        ),
         ...cachedModels.map((row) =>
           buildCachedInventoryRow(row, "safetensors"),
         ),
       ].sort(compareCachedRows),
-    [cachedGguf, cachedModels, isDatasetMode, liveDownloadRows],
+    [
+      cachedGguf,
+      cachedModels,
+      includeUmbrellaFolders,
+      isDatasetMode,
+      liveDownloadRows,
+    ],
   );
 
   const cachedDatasetRows = useMemo<CachedInventoryRow[]>(
@@ -494,9 +561,17 @@ export function useHubInventory(
     [cachedDatasets, isDatasetMode, liveDownloadRows],
   );
 
+  const unslothModelRows = includeUnslothModels
+    ? unslothModelInventory.unslothModels.rows
+    : EMPTY_UNSLOTH_ROWS;
   const localRows = useMemo(
-    () => buildLocalInventoryRows(localModelsSource.rows),
-    [localModelsSource.rows],
+    () =>
+      buildLocalInventoryRows(
+        unslothModelRows.length > 0
+          ? [...localModelsSource.rows, ...unslothModelRows]
+          : localModelsSource.rows,
+      ),
+    [localModelsSource.rows, unslothModelRows],
   );
 
   const localDatasetRows = useMemo<LocalInventoryRow[]>(() => {
@@ -520,7 +595,7 @@ export function useHubInventory(
           isGguf: false,
           loadId: ds.id,
           modelFormat: "unknown" as const,
-          runtime: "unknown" as const,
+          artifact: "unknown" as const,
           formatVariant: null,
           capabilities: defaultCapabilities("unknown"),
           updatedAt: normalizeTimestamp(ds.updated_at),
@@ -528,6 +603,16 @@ export function useHubInventory(
       })
       .sort((a, b) => a.title.localeCompare(b.title));
   }, [localDatasetsSource.rows]);
+
+  const hfCacheGgufLoadIds = useMemo(
+    () =>
+      new Set(
+        localRows
+          .filter((row) => row.source === "hf_cache" && row.modelFormat === "gguf" && !row.partial)
+          .map((row) => row.loadId),
+      ),
+    [localRows],
+  );
 
   const dedupedModelInventory = useMemo(
     () =>
@@ -547,25 +632,60 @@ export function useHubInventory(
     [cachedDatasetRows, localDatasetRows],
   );
 
-  const cachedRows = isDatasetMode
-    ? dedupedDatasetInventory.cachedRows
-    : dedupedModelInventory.cachedRows;
-  const effectiveLocalRows = isDatasetMode
-    ? dedupedDatasetInventory.localRows
-    : dedupedModelInventory.localRows;
+  const downloadingSet = useMemo(
+    () => activeDownloadRepoKeys(liveInventoryJobs),
+    [liveInventoryJobs],
+  );
+  const cachedRows = useMemo(
+    () =>
+      markDownloadingRows(
+        isDatasetMode
+          ? dedupedDatasetInventory.cachedRows
+          : dedupedModelInventory.cachedRows,
+        (row) => row.repoId,
+        downloadingSet,
+      ),
+    [
+      dedupedDatasetInventory.cachedRows,
+      dedupedModelInventory.cachedRows,
+      downloadingSet,
+      isDatasetMode,
+    ],
+  );
+  const effectiveLocalRows = useMemo(
+    () =>
+      markDownloadingRows(
+        isDatasetMode
+          ? dedupedDatasetInventory.localRows
+          : dedupedModelInventory.localRows,
+        (row) => row.repoId,
+        downloadingSet,
+      ),
+    [
+      dedupedDatasetInventory.localRows,
+      dedupedModelInventory.localRows,
+      downloadingSet,
+      isDatasetMode,
+    ],
+  );
 
   const availableSet = useMemo(() => {
     const set = new Set<string>();
-    for (const row of cachedRows) set.add(row.repoId.toLowerCase());
+    for (const row of cachedRows) {
+      if (!row.companionPrefetch) set.add(row.repoId.toLowerCase());
+    }
     for (const row of effectiveLocalRows) {
-      if (row.repoId) set.add(row.repoId.toLowerCase());
+      if (row.repoId && !row.companionPrefetch) set.add(row.repoId.toLowerCase());
     }
     return set;
   }, [cachedRows, effectiveLocalRows]);
 
   const partialSet = useMemo(() => {
     return partialSetFromRows(
-      [...cachedRows, ...effectiveLocalRows],
+      [
+        ...cachedRows.filter((row) => !row.companionPrefetch),
+        ...effectiveLocalRows.filter((row) => !row.companionPrefetch),
+      ],
       (row) => row.repoId,
     );
   }, [cachedRows, effectiveLocalRows]);
@@ -607,9 +727,14 @@ export function useHubInventory(
     await Promise.all([
       refreshModelInventory(),
       ...(includeLocal ? [refreshLocalModelInventory()] : []),
+      ...(includeLocal && includeUnslothModels
+        ? [refreshUnslothModelInventory().catch(() => undefined)]
+        : []),
     ]);
   }, [
     includeLocal,
+    includeUnslothModels,
+    refreshUnslothModelInventory,
     isDatasetMode,
     refreshDatasetInventory,
     refreshLocalDatasetInventory,
@@ -672,6 +797,12 @@ export function useHubInventory(
         INVENTORY_FRESHNESS_WINDOW_MS,
       ),
   );
+  const hubCacheStarts = isDatasetMode
+    ? [cachedDatasetsSource.refreshStartedAt]
+    : [cachedGgufSource.refreshStartedAt, cachedModelsSource.refreshStartedAt];
+  const hubCacheRefreshStartedAt = hubCacheStarts.some((start) => start === null)
+    ? null
+    : Math.min(...(hubCacheStarts as number[]));
   const { emptyRevalidationRequired, inventorySettled } =
     resolveInventorySettlement({
       downloadedReady,
@@ -695,12 +826,15 @@ export function useHubInventory(
   return {
     cachedRows,
     localRows: effectiveLocalRows,
+    hfCacheGgufLoadIds,
     availableSet,
     partialSet,
+    downloadingSet,
     downloadedReady,
     inventorySettled,
     inventoryError: inventoryFailed,
     inventoryWarning,
+    hubCacheRefreshStartedAt,
     refreshInventory,
     refreshInventoryIfOlderThan,
   };

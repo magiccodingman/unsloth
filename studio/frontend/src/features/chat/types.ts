@@ -20,11 +20,18 @@ export interface ProjectRecord {
   id: string;
   name: string;
   instructions?: string;
+  mcpServerIds?: string[] | null;
   rootPath?: string | null;
   sandboxPath?: string | null;
+  workingFolder?: string | null;
+  workingFolderStatus?: "ok" | "missing" | "replaced" | null;
+  workingFolderDisplay?: string | null;
+  workingFolderBranch?: string | null;
+  sandboxWorkingFolder?: boolean;
   archived: boolean;
   createdAt: number;
   updatedAt: number;
+  lastActivityAt?: number | null;
 }
 
 export interface ThreadRecord {
@@ -38,35 +45,18 @@ export interface ThreadRecord {
   archived: boolean;
   createdAt: number;
   updatedAt?: number;
-  /**
-   * OpenAI shell tool container id from a prior response. When set, the
-   * next turn reuses it via `environment.type="container_reference"` so
-   * the model can read files it wrote earlier; else auto-creates one.
-   *
-   * Containers expire after ~20 min idle; on a stale id the backend
-   * emits `_toolEvent.type="container_invalidated"` and the chat-adapter
-   * clears this field so the next turn falls back to auto-create.
-   */
+  /** OpenAI shell container from a prior response; cleared on `container_invalidated`. */
   openaiCodeExecContainerId?: string | null;
-  /**
-   * Anthropic code_execution container id from a prior response. When
-   * set, the next turn sends a top-level `container` on /v1/messages so
-   * filesystem state (files, packages, variables) persists; else auto-
-   * creates one.
-   *
-   * Containers expire after ~1 hour; on a stale id the backend emits
-   * `_toolEvent.type="container_invalidated"` and the chat-adapter
-   * clears this field so the next turn falls back to auto-create.
-   */
+  /** Anthropic code_execution container from a prior response; cleared on `container_invalidated`. */
   anthropicCodeExecContainerId?: string | null;
-  /**
-   * If this thread was created via fork-from-message, points back at
-   * the source thread + branch-point msg. Null/undefined for non-fork
-   * threads. Used by the sidebar "fork" badge and the parent thread's
-   * "N forks" indicator on the branch-point msg.
-   */
   forkedFromThreadId?: string | null;
   forkedFromMessageId?: string | null;
+  /** Null on forks made before the column existed, which show no divider. */
+  forkBoundaryMessageId?: string | null;
+  forkTitleBase?: string | null;
+  modifiedAt?: number | null;
+  /** The scheduled task whose run made this chat (server-set). */
+  scheduledTaskId?: string | null;
   /** this chat's own settings, applied when it is opened; absent means the global ones. */
   settings?:
     | import("./utils/thread-scoped-settings").ThreadScopedSettings
@@ -84,12 +74,12 @@ export interface MessageRecord {
   createdAt: number;
 }
 
-/** One conversation parsed out of an import file, before it is written to storage. */
 export interface ParsedConversation {
   title: string;
   threadId: string;
   messages: MessageRecord[];
-  /** Open WebUI exports carry the flag; other formats leave it unset. */
+  branchHeadId?: string;
   archived?: boolean;
   createdAt?: number;
+  thread?: Partial<Omit<ThreadRecord, "id" | "title" | "archived">>;
 }

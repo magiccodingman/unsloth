@@ -4,27 +4,24 @@
 import { LruMap } from "@/features/hub/lib/lru-map";
 import { fetchWithTimeout } from "@/features/hub/lib/network";
 import { fingerprintToken } from "@/features/hub/lib/token-fingerprint";
+import { getHfEndpoint } from "@/lib/hf-endpoint";
 import { defaultUrlTransform, type UrlTransform } from "streamdown";
 
 export type ReadmeKind = "model" | "dataset";
 
 export interface FetchedReadme {
   markdown: string;
-  branch: "main" | "master";
+  branch: string;
 }
 
 interface ReadmeCacheEntry {
   promise: Promise<FetchedReadme | null>;
-  // Epoch ms after which the result is refetched. 404s and transient failures
-  // are cached briefly (transient shorter) so absence/outage can recover;
-  // positive and pending results never expire within the session.
+  // Epoch ms to refetch; 404s and transient failures expire, positives last the session.
   staleAt: number;
 }
 
 const cache = new LruMap<string, ReadmeCacheEntry>(64);
 
-// Bound each request so a stalled HF connection aborts and surfaces as a
-// transient failure, matching the dataset-size and owner-avatar helpers.
 const README_FETCH_TIMEOUT_MS = 10_000;
 const README_NEGATIVE_TTL_MS = 5 * 60_000;
 const README_TRANSIENT_TTL_MS = 30_000;
@@ -36,23 +33,25 @@ function readmePrefix(kind: ReadmeKind): string {
 export function readmeBaseUrl(
   repoId: string,
   kind: ReadmeKind,
-  branch: "main" | "master" = "main",
+  branch = "main",
 ): string {
-  return `https://huggingface.co/${readmePrefix(kind)}${repoId}/resolve/${branch}/`;
+  return `${getHfEndpoint()}/${readmePrefix(kind)}${repoId}/resolve/${encodeURIComponent(branch)}/`;
 }
 
 async function fetchReadmeOnce(
   repoId: string,
   kind: ReadmeKind,
   token: string | null,
+  revision: string | null,
 ): Promise<FetchedReadme | null> {
   const prefix = readmePrefix(kind);
   const headers: HeadersInit = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   let transient = false;
-  for (const branch of ["main", "master"] as const) {
+  for (const branch of revision ? [revision] : ["main", "master"]) {
     try {
-      const url = `https://huggingface.co/${prefix}${repoId}/raw/${branch}/README.md`;
+      // /resolve, not /raw: /raw is a web route a mirror need not serve, and README.md is never LFS.
+      const url = `${getHfEndpoint()}/${prefix}${repoId}/resolve/${encodeURIComponent(branch)}/README.md`;
       const res = await fetchWithTimeout(
         url,
         {
@@ -79,8 +78,10 @@ export function fetchReadme(
   repoId: string,
   kind: ReadmeKind = "model",
   token: string | null = null,
+  revision: string | null = null,
 ): Promise<FetchedReadme | null> {
-  const key = `${kind}::${repoId}::${fingerprintToken(token)}`;
+  // Endpoint in the key: cards never expire, so a default-host entry would hide the mirror.
+  const key = `${getHfEndpoint()}::${kind}::${repoId}${revision ? `@${revision}` : ""}::${fingerprintToken(token)}`;
   const cached = cache.get(key);
   if (cached && Date.now() < cached.staleAt) return cached.promise;
 
@@ -88,7 +89,7 @@ export function fetchReadme(
     promise: Promise.resolve(null),
     staleAt: Number.POSITIVE_INFINITY,
   };
-  entry.promise = fetchReadmeOnce(repoId, kind, token)
+  entry.promise = fetchReadmeOnce(repoId, kind, token, revision)
     .then((result) => {
       if (result === null) entry.staleAt = Date.now() + README_NEGATIVE_TTL_MS;
       return result;
@@ -133,8 +134,7 @@ function isBlockedReadmeUrl(
   return String(node.tagName ?? "").toLowerCase() !== "img";
 }
 
-// Resolves relative asset URLs against the repo base, then delegates to
-// defaultUrlTransform so unsafe schemes (javascript:, etc.) stay stripped.
+// Delegates to defaultUrlTransform so unsafe schemes stay stripped.
 export function createReadmeUrlTransform(baseUrl: string): UrlTransform {
   return (url, key, node) => {
     const resolved = resolveAgainstBase(url, baseUrl);
@@ -161,11 +161,6 @@ export function stripFrontmatter(markdown: string): {
   return { body: markdown, frontmatter: null };
 }
 
-/**
- * Drop heading lines that duplicate the inspector's chrome (`# Model Card …`,
- * standalone `Details` / `Model Card` / `Dataset Card`, etc.), since the page
- * header already shows the repo name and section context.
- */
 export function stripChromeHeadings(markdown: string): string {
   const RE_HEADING = /^(#{1,6})\s+(.+?)\s*$/;
   const isChromeTitle = (text: string): boolean => {

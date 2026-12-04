@@ -1,19 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""What the kernel builder generates and what the launcher can read back.
-
-The transport, not the payloads: the generated driver and payload cells are
-EXECUTED here with Kaggle replaced by a stub, so a control-flow mistake in a
-cell that only runs on a Kaggle T4 is caught on a runner. No network call, no
-credential and no GPU -- `subprocess` is swapped out wholesale for the driver
-cells, and the payload cells executed stop before they reach torch.
-"""
+"""Runs the generated driver and payload cells with Kaggle stubbed, so T4-only bugs are caught in CI."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +17,15 @@ import types
 from pathlib import Path
 
 import pytest
+import yaml
+
+
+def _shared_setup_1(saved):
+    if saved is None:
+        sys.modules.pop("huggingface_hub", None)
+    else:
+        sys.modules["huggingface_hub"] = saved
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SMOKE_DIR = REPO_ROOT / "tests" / "kaggle" / "t4_smoke"
@@ -34,19 +37,24 @@ sys.path.insert(0, str(CI_DIR))
 import build_kernel  # noqa: E402
 import gate  # noqa: E402
 import launch  # noqa: E402
-from legs import LEGS  # noqa: E402
+from legs import KERNELS, LEGS  # noqa: E402
 
 
-# ------------------------------------------------------------------ driver
+class _StubKaggleApi:
+    """A client that can name its account, since launch.py refuses to push when the owner is unknown."""
+
+    CONFIG_NAME_USER = "username"
+
+    def __init__(self, username = "someuser"):
+        self.config_values = {self.CONFIG_NAME_USER: username}
+
+
+def _stub_api(*_args, **_kwargs):
+    return _StubKaggleApi()
 
 
 class _Stub:
-    """Stands in for `subprocess` while the generated driver cells run.
-
-    Answers the four commands the driver issues (GPU probe, `which uv`, venv
-    build, papermill) and records what papermill was handed, which is where the
-    per-payload isolation is either present or not.
-    """
+    """Stands in for subprocess and records the papermill calls, where per-payload isolation is checked."""
 
     def __init__(
         self,
@@ -57,6 +65,14 @@ class _Stub:
         self.gpus = gpus
         self.venv_ok = venv_ok
         self.papermill: list[dict] = []
+        # Every `pip install --target` command, in full, so guards can see what was installed.
+        self.overlay_installs: list[list[str]] = []
+        # Mixed pure-Python and native, so the driver's deny-list has something real to reject.
+        self.resolver_closure = [
+            ("transformers", "4.57.6"),
+            ("trl", "0.22.2"),
+            ("torch", "2.99.0"),
+        ]
         self.TimeoutExpired = subprocess.TimeoutExpired
         self.CalledProcessError = subprocess.CalledProcessError
         self.STDOUT = subprocess.STDOUT
@@ -70,6 +86,27 @@ class _Stub:
             return types.SimpleNamespace(returncode = 0, stdout = out, stderr = "")
         if cmd[0] == "which":
             return types.SimpleNamespace(returncode = 0, stdout = "/usr/bin/uv\n", stderr = "")
+        if "--report" in cmd:
+            # --dry-run --report writes the closure to FILE; an empty one makes the driver install
+            # nothing and the overlay guard pass vacuously.
+            report = Path(cmd[cmd.index("--report") + 1])
+            report.parent.mkdir(parents = True, exist_ok = True)
+            report.write_text(
+                json.dumps(
+                    {
+                        "install": [
+                            {"metadata": {"name": n, "version": v}}
+                            for n, v in self.resolver_closure
+                        ]
+                    }
+                ),
+                encoding = "utf-8",
+            )
+            return types.SimpleNamespace(returncode = 0, stdout = "", stderr = "")
+        if "--target" in cmd:
+            self.overlay_installs.append(list(cmd))
+            Path(cmd[cmd.index("--target") + 1]).mkdir(parents = True, exist_ok = True)
+            return types.SimpleNamespace(returncode = 0, stdout = "", stderr = "")
         if "papermill" in cmd:
             env = kw.get("env") or {}
             self.papermill.append(
@@ -78,6 +115,7 @@ class _Stub:
                     "cuda": env.get("CUDA_VISIBLE_DEVICES"),
                     "kernel": cmd[cmd.index("-k") + 1],
                     "compile_location": env.get("UNSLOTH_COMPILE_LOCATION"),
+                    "env": dict(env),
                 }
             )
             Path(cmd[cmd.index("papermill") + 2]).write_text("{}", encoding = "utf-8")
@@ -94,11 +132,7 @@ def _drive(
     gpus: int,
     venv_ok: bool = True,
 ) -> dict:
-    """Run the generated driver's setup and runner cells against the stub.
-
-    The only edit to the generated source is the `/kaggle/working` literal,
-    rewritten to a temp directory so the cells run off a Kaggle box.
-    """
+    """Runs the generated setup and runner cells, rewriting /kaggle/working to a temp directory."""
     driver = build_kernel.build_kernel(
         SMOKE_DIR,
         leg_names,
@@ -115,7 +149,12 @@ def _drive(
     raised = None
     try:
         for cell in driver["cells"][:2]:
-            source = "".join(cell["source"]).replace("/kaggle/working", str(tmp_path))
+            source = (
+                "".join(cell["source"])
+                # Venvs live on the large overlay, not /kaggle/working; rewrite both roots.
+                .replace("/tmp/t4ci_venvs", str(tmp_path / "venvs"))
+                .replace("/kaggle/working", str(tmp_path))
+            )
             try:
                 exec(compile(source, "<driver-cell>", "exec"), namespace)
             except SystemExit as exc:
@@ -132,12 +171,7 @@ def _drive(
 
 
 def test_a_gpu_shortfall_stands_the_kernel_down(tmp_path):
-    """A missing GPU is infrastructure, not a result.
-
-    `max(1, len(GPUS))` put both payloads on device 0, where each child still
-    sees one card and passes its own visibility assertion, so a contended OOM
-    came back looking like a code failure.
-    """
+    """A GPU shortfall is infrastructure; clamping to one card made contended OOMs read as code bugs."""
     driven = _drive(tmp_path, ["control", "canary"], gpus = -1)
     assert driven["stood_down"] is not None, "a 1-GPU allocation ran both payloads anyway"
     assert driven["papermill"] == []
@@ -150,22 +184,7 @@ def test_two_gpus_still_run_both_payloads_one_per_card(tmp_path):
 
 
 class _PackedStub(_Stub):
-    """`_Stub`, but observable in the two ways a PACKED kernel can go wrong.
-
-    A kernel now carries more legs than it has cards, so the legs queue. Two
-    things that used to be structurally impossible become possible and have to
-    be watched:
-
-    * two legs on the SAME card at the same time, which is the contended OOM
-      the shortfall guard was written for, reached by a route it cannot see;
-    * every leg's virtualenv alive at once, each carrying its own torch, on a
-      `/kaggle/working` that is not sized for it.
-
-    So papermill HOLDS for a moment (instant calls cannot overlap, and a test
-    that cannot observe the failure is not a test), `uv venv` really creates
-    its directory, and both the live-payload and live-venv counts are sampled
-    while the run is in flight.
-    """
+    """Packed legs can overlap on one card or keep every venv alive at once; the stub records both."""
 
     def __init__(
         self,
@@ -173,6 +192,7 @@ class _PackedStub(_Stub):
         gpus,
         durations = None,
         hold = 0.05,
+        vram = None,
     ):
         super().__init__(gpus = gpus)
         self.durations = durations or {}
@@ -180,27 +200,73 @@ class _PackedStub(_Stub):
         self._live_on_card: dict = {}
         self._lock = threading.Lock()
         self.same_card_overlaps: list = []
+        self.peak_card_gb: dict = {}
+        self.peak_card_legs: dict = {}
+        self.vram = vram or {}
         self.max_live_venvs = 0
         self.root: Path | None = None
+        self.venv_root: Path | None = None
+        self.venvs_created: list = []
 
     def run(self, cmd, **kw):
         cmd = [str(c) for c in cmd]
         if len(cmd) > 2 and cmd[1] == "venv":
+            # Recorded at creation: teardown removes venvs, so where they lived is lost afterwards.
+            self.venvs_created.append(Path(cmd[2]))
             Path(cmd[2]).mkdir(parents = True, exist_ok = True)
         if "papermill" in cmd:
             notebook = Path(cmd[cmd.index("papermill") + 1]).name
             card = (kw.get("env") or {}).get("CUDA_VISIBLE_DEVICES")
             with self._lock:
-                if self._live_on_card.get(card):
-                    self.same_card_overlaps.append((card, self._live_on_card[card], notebook))
-                self._live_on_card[card] = notebook
-                if self.root is not None:
-                    live = len(list(self.root.glob("venv_*")))
-                    self.max_live_venvs = max(self.max_live_venvs, live)
+                live = self._live_on_card.setdefault(card, set())
+                live.add(notebook)
+                # Two legs per card is legal when VRAM fits; the peak sum must stay under budget.
+                self.peak_card_gb[card] = max(
+                    self.peak_card_gb.get(card, 0.0),
+                    sum(self.vram.get(n, 1.0) for n in live),
+                )
+                self.peak_card_legs[card] = max(self.peak_card_legs.get(card, 0), len(live))
+                if len(live) > 1:
+                    self.same_card_overlaps.append((card, sorted(live)))
+                if self.venv_root is not None:
+                    self.max_live_venvs = max(
+                        self.max_live_venvs, len(list(self.venv_root.glob("venv_*")))
+                    )
             time.sleep(self.durations.get(notebook, self.hold))
             with self._lock:
-                self._live_on_card[card] = None
+                self._live_on_card[card].discard(notebook)
         return super().run(cmd, **kw)
+
+
+class _HubStub(types.ModuleType):
+    """Records snapshot_download calls in order; the hold stops an unjoined prefetch finishing first."""
+
+    def __init__(
+        self,
+        hold = 0.02,
+        fail_for = (),
+    ):
+        super().__init__("huggingface_hub")
+        self.calls: list = []
+        self.hold = hold
+        self.fail_for = set(fail_for)
+        self.hf_home_at_call: list = []
+        # Per-call filter patterns: computing them but never passing them looks identical.
+        self.patterns_at_call: list = []
+        self._lock = threading.Lock()
+
+    def snapshot_download(
+        self,
+        repo_id = None,
+        **kw,
+    ):
+        with self._lock:
+            self.calls.append(repo_id)
+            self.hf_home_at_call.append(os.environ.get("HF_HOME"))
+            self.patterns_at_call.append(kw.get("allow_patterns"))
+        time.sleep(self.hold)
+        if repo_id in self.fail_for:
+            raise RuntimeError(f"stub refuses {repo_id}")
 
 
 def _drive_packed(
@@ -209,6 +275,11 @@ def _drive_packed(
     *,
     gpus,
     durations = None,
+    studio = None,
+    prefetch_repos = (),
+    hub = None,
+    after_gpu_concurrent = False,
+    venv_fallback = False,
 ):
     driver = build_kernel.build_kernel(
         SMOKE_DIR,
@@ -218,81 +289,153 @@ def _drive_packed(
         extra_args = (),
         per_run_timeout = 60,
         skip_reference = True,
+        studio = studio,
+        prefetch_repos = prefetch_repos,
+        after_gpu_concurrent = after_gpu_concurrent,
     )
-    stub = _PackedStub(gpus = gpus, durations = durations)
+    stub = _PackedStub(
+        gpus = gpus,
+        durations = durations,
+        vram = {f"t4_{n}.ipynb": LEGS[n].vram_gb for n in leg_names},
+    )
     stub.root = tmp_path
+    # On the fallback path venvs land in WORK itself.
+    stub.venv_root = tmp_path if venv_fallback else tmp_path / "venvs"
+    hub = hub if hub is not None else _HubStub()
     saved = sys.modules["subprocess"]
+    saved_hub = sys.modules.get("huggingface_hub")
     sys.modules["subprocess"] = stub
+    sys.modules["huggingface_hub"] = hub
     namespace: dict = {}
     raised = None
     try:
         for cell in driver["cells"][:2]:
-            source = "".join(cell["source"]).replace("/kaggle/working", str(tmp_path))
+            source = (
+                "".join(cell["source"])
+                # Venvs live on the large overlay; rewrite both roots. venv_fallback points under a
+                # regular file so mkdir raises and the kernel's own fallback branch is tested.
+                .replace(
+                    "/tmp/t4ci_venvs",
+                    str(tmp_path / "blocked" / "t4ci_venvs")
+                    if venv_fallback
+                    else str(tmp_path / "venvs"),
+                )
+                .replace("/kaggle/working", str(tmp_path))
+            )
             try:
                 exec(compile(source, "<driver-cell>", "exec"), namespace)
             except SystemExit as exc:
                 raised = exc
                 break
+        # Join the prefetch lane: it resolves huggingface_hub at call time, so a still-running lane
+        # records into the next test's stub.
+        lane = namespace.get("prefetch_thread")
+        if lane is not None:
+            lane.join(30.0)
+            assert not lane.is_alive(), "the prefetch lane outlived its test"
     finally:
         sys.modules["subprocess"] = saved
-    return {"stood_down": raised, "stub": stub, "results": namespace.get("results") or {}}
+        if saved_hub is None:
+            sys.modules.pop("huggingface_hub", None)
+        else:
+            sys.modules["huggingface_hub"] = saved_hub
+    return {
+        "stood_down": raised,
+        "stub": stub,
+        "hub": hub,
+        "results": namespace.get("results") or {},
+        "card_load": namespace.get("card_load") or {},
+        "card_count": namespace.get("card_count") or {},
+    }
 
 
-ALL_FOUR = ["gptoss", "frontier", "canary", "control"]
+# Derived from KERNELS so it follows the registry. Includes all-card legs, because the
+# scheduling rules must hold for the set that actually ships.
+ALL_LEGS = list(KERNELS[0])
 
 
-def test_four_legs_on_two_cards_never_put_two_legs_on_one_card_at_once(tmp_path):
-    """The property that makes packing safe at all.
-
-    Four payloads across two T4s is only sound because a card takes its next
-    leg when the previous one has EXITED. If they overlapped, each child would
-    still pass its own `device_count() == 1` assertion and then fight for 15GB,
-    which is exactly the failure the shortfall guard was added to prevent and
-    exactly the one it cannot see from where it stands.
-    """
-    driven = _drive_packed(tmp_path, ALL_FOUR, gpus = 2)
+def test_losing_tmp_drops_the_kernel_back_to_one_leg_per_card(tmp_path):
+    """The venv fallback must drop to one leg per card; a constant MAX_LEGS_PER_CARD kept packing two."""
+    (tmp_path / "blocked").write_text("not a directory")
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, venv_fallback = True)
     assert driven["stood_down"] is None
     stub = driven["stub"]
-    assert stub.same_card_overlaps == [], stub.same_card_overlaps
-    assert len(stub.papermill) == 4, stub.papermill
-    # Both cards are used, and every leg ran. The SPLIT is deliberately not
-    # asserted: how many legs each card ends up with is a function of how long
-    # the legs take relative to the 5s venv stagger, not something the
-    # scheduler promises. Under the measured durations (gptoss 384.1s,
-    # frontier 312.2s, canary 265.3s, control 262.2s) the stagger is under 2%
-    # and the split is 2/2; under the sub-second stubs here the first card
-    # legitimately drains most of the queue before the second clears its
-    # stagger. Pinning 2/2 would be pinning the stub's timing.
-    assert set(p["cuda"] for p in stub.papermill) == {"0", "1"}, stub.papermill
+    assert stub.venv_root is not None
+    for card, count in stub.peak_card_legs.items():
+        assert count <= 1, (
+            f"card {card} ran {count} legs at once with the venvs back on "
+            f"/kaggle/working: {stub.same_card_overlaps}"
+        )
+    assert stub.max_live_venvs <= 2, stub.max_live_venvs
+    assert len(stub.papermill) == len(ALL_LEGS), stub.papermill
 
 
-def test_the_longest_leg_starts_first_so_the_schedule_can_balance_around_it(tmp_path):
-    """Start order is longest-first, and it is load bearing rather than tidy.
+def test_a_seeds_seat_is_taken_before_any_worker_can_look_at_the_card(tmp_path):
+    """A seed must take its seat before workers look at the card, or a second leg can overcommit it."""
+    driven = _drive_packed(
+        tmp_path,
+        ALL_LEGS,
+        gpus = 2,
+        durations = {
+            "t4_canary.ipynb": 2.0,
+            "t4_control.ipynb": 2.0,
+            "t4_frontier.ipynb": 0.2,
+            "t4_gptoss.ipynb": 7.0,
+        },
+    )
+    stub = driven["stub"]
+    for card, peak in stub.peak_card_gb.items():
+        assert peak <= 13.0, f"card {card} peaked at {peak} GB. Overlaps: {stub.same_card_overlaps}"
+    # gptoss nearly fills the budget, so it must run alone; check overlaps as well as the sum.
+    for card, live in stub.same_card_overlaps:
+        assert "t4_gptoss.ipynb" not in live, (card, live)
 
-    Measured on run 32607621452: gptoss 384.1s, frontier 312.2s, canary 265.3s,
-    control 262.2s. Longest-first packs those as 646.3s, which is the optimal
-    split of the four; `sorted(PAYLOADS)` would start gptoss LAST, and a greedy
-    scheduler cannot balance around the leg that sets the makespan if it picks
-    it up at the end.
-    """
-    driven = _drive_packed(tmp_path, ALL_FOUR, gpus = 2)
+
+def test_no_card_is_ever_asked_to_hold_more_than_it_has(tmp_path):
+    """Summed VRAM on a card must never exceed its budget; sharing is fine, overcommitting is not."""
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2)
+    assert driven["stood_down"] is None
+    stub = driven["stub"]
+    for card, peak in stub.peak_card_gb.items():
+        assert peak <= 13.0, f"card {card} peaked at {peak} GB: {stub.same_card_overlaps}"
+    for card, count in stub.peak_card_legs.items():
+        assert count <= 2, f"card {card} held {count} legs at once"
+    assert len(stub.papermill) == len(ALL_LEGS), stub.papermill
+    # The per-card split depends on stub timing, so it is not asserted. All-card legs are unpinned
+    # by design and inherit the ambient CUDA_VISIBLE_DEVICES.
+    pinned = [
+        p
+        for p in stub.papermill
+        if p["notebook"] not in {f"t4_{LEGS[n].name}.ipynb" for n in ALL_LEGS if LEGS[n].all_cards}
+    ]
+    assert set(p["cuda"] for p in pinned) == {"0", "1"}, stub.papermill
+    # Conditional: no all-card leg is wired today.
+    unpinned = [p for p in stub.papermill if p not in pinned]
+    if any(LEGS[n].all_cards for n in ALL_LEGS):
+        assert unpinned, "an all-card leg is wired and no unpinned payload ran"
+    else:
+        assert not unpinned, unpinned
+
+
+def test_gptoss_starts_in_the_second_wave_so_the_prefetch_has_a_window(tmp_path):
+    """gptoss is third in the order, the first pick of the second wave, so the prefetch has lead time."""
+    order = list(KERNELS[0])
+    assert order.index("gptoss") == 2, (
+        f"gptoss is at position {order.index('gptoss')} of {order}; first means "
+        "the prefetch has no window and second-wave is what buys the saving"
+    )
+    # Not last either: gptoss is the longest leg, so ending on it idles the other card.
+    assert order[-1] != "gptoss", order
+
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2)
     started = [p["notebook"] for p in driven["stub"].papermill]
-    assert started[0] == "t4_gptoss.ipynb", started
-    assert started != sorted(
-        started
-    ), "payloads are running in alphabetical order, so the longest leg is last"
+    assert started[0] != "t4_gptoss.ipynb", started
+    assert started != sorted(started), "payloads are running in alphabetical order"
 
 
 def test_each_leg_keeps_its_own_venv_compile_cache_and_ipykernel(tmp_path):
-    """Packing must not let two legs share an interpreter.
-
-    The legs exist to install DIFFERENT library sets. They are separated by a
-    per-payload virtualenv, a per-payload ipykernel spec and a per-payload
-    `UNSLOTH_COMPILE_LOCATION`; all three are keyed by the payload's index, so
-    an index reused across a wave would silently merge two legs' trees and the
-    last writer would win.
-    """
-    driven = _drive_packed(tmp_path, ALL_FOUR, gpus = 2)
+    """Each leg needs its own venv, ipykernel and UNSLOTH_COMPILE_LOCATION, or the legs merge."""
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2)
     calls = driven["stub"].papermill
     for field in ("kernel", "compile_location", "notebook"):
         values = [c[field] for c in calls]
@@ -300,43 +443,175 @@ def test_each_leg_keeps_its_own_venv_compile_cache_and_ipykernel(tmp_path):
 
 
 def test_a_finished_leg_gives_its_virtualenv_back(tmp_path):
-    """Otherwise four torch trees sit on /kaggle/working at once.
-
-    The tail cell prunes `venv_*`, but only after every payload has finished,
-    which was sufficient when a kernel held one payload per card. Packed, the
-    peak is what matters, and it has to stay at one venv per CARD rather than
-    one per LEG.
-    """
-    driven = _drive_packed(tmp_path, ALL_FOUR, gpus = 2)
+    """A finished leg frees its venv so peak disk stays bounded; venvs stay off /kaggle/working."""
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2)
     stub = driven["stub"]
+    ceiling = 2 * 2  # cards x MAX_LEGS_PER_CARD
     assert (
-        stub.max_live_venvs <= 2
-    ), f"{stub.max_live_venvs} virtualenvs were alive at once on a 2-card kernel"
-    assert list(tmp_path.glob("venv_*")) == [], "a payload left its virtualenv behind"
+        stub.max_live_venvs <= ceiling
+    ), f"{stub.max_live_venvs} virtualenvs were alive at once, ceiling {ceiling}"
+    assert list((tmp_path / "venvs").glob("venv_*")) == [], "a payload left its virtualenv behind"
+    assert stub.venvs_created, "no virtualenv was built at all"
+    for created in stub.venvs_created:
+        assert (tmp_path / "venvs") in created.parents, (
+            f"a virtualenv was built at {created}, on /kaggle/working -- which "
+            "is 19.5 GB and is also the artifact Kaggle ships home"
+        )
+
+
+STUDIO = {
+    "unsloth_ref": "main",
+    "repo_url": "https://github.com/unslothai/unsloth",
+    "payload_args": "--max-steps 8",
+}
+STUDIO_INSTALL = build_kernel.STUDIO_INSTALL_NOTEBOOK
+STUDIO_TEST = build_kernel.STUDIO_TEST_NOTEBOOK
+# A value no card index can be confused with, so unpinned and pinned are distinguishable.
+AMBIENT_CUDA = "0,1"
+
+
+def _drive_with_studio(
+    tmp_path,
+    monkeypatch,
+    leg_names,
+    *,
+    gpus = 2,
+    durations = None,
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", AMBIENT_CUDA)
+    return _drive_packed(tmp_path, leg_names, gpus = gpus, durations = durations, studio = STUDIO)
+
+
+def test_the_studio_install_never_takes_a_card_and_the_legs_never_wait_for_it(
+    tmp_path, monkeypatch
+):
+    """Studio's install touches no GPU, so it must run beside the legs and never queue for a card."""
+    driven = _drive_with_studio(
+        tmp_path,
+        monkeypatch,
+        ALL_LEGS,
+        durations = {f"t4_{LEGS[n].name}.ipynb": 0.30 for n in ALL_LEGS},
+    )
+    assert driven["stood_down"] is None
+    calls = {c["notebook"]: c for c in driven["stub"].papermill}
+    assert STUDIO_INSTALL in calls, sorted(calls)
+
+    # Unpinned: an installer that sees no device resolves a CPU-only torch.
+    assert calls[STUDIO_INSTALL]["cuda"] == AMBIENT_CUDA, calls[STUDIO_INSTALL]
+    # Every leg with a card is pinned to one card; the per-card split is unasserted by design.
+    unpinned = {f"t4_{LEGS[n].name}.ipynb" for n in ALL_LEGS if LEGS[n].all_cards}
+    leg_cards = [c["cuda"] for n, c in calls.items() if n.startswith("t4_") and n not in unpinned]
+    assert len(leg_cards) == len(ALL_LEGS) - len(unpinned), calls
+    assert set(leg_cards) == {"0", "1"}, leg_cards
+    # Without this the exclusion could cover a leg that never started.
+    for notebook in unpinned:
+        assert notebook in calls, sorted(calls)
+        assert calls[notebook]["cuda"] == AMBIENT_CUDA, calls[notebook]
+    # The summed VRAM on a card must never exceed what it has.
+    for card, peak in driven["stub"].peak_card_gb.items():
+        assert peak <= 13.0, (card, peak, driven["stub"].same_card_overlaps)
+
+
+def test_the_studio_assertions_wait_for_both_cards_rather_than_borrowing_one(tmp_path, monkeypatch):
+    """Studio keeps both T4s visible by design, so its GPU assertions run last, after the queue drains."""
+    driven = _drive_with_studio(tmp_path, monkeypatch, ALL_LEGS)
+    calls = [c["notebook"] for c in driven["stub"].papermill]
+    assert STUDIO_TEST in calls, calls
+    assert calls[-1] == STUDIO_TEST, calls
+    by_name = {c["notebook"]: c for c in driven["stub"].papermill}
+    assert by_name[STUDIO_TEST]["cuda"] == AMBIENT_CUDA, by_name[STUDIO_TEST]
+
+
+def test_a_failed_studio_install_skips_its_assertions_with_the_reason(tmp_path, monkeypatch):
+    """Skip Studio's assertions when its install failed, or a missing venv reads as a code regression."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", AMBIENT_CUDA)
+
+    class _InstallFails(_PackedStub):
+        def run(self, cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            if "papermill" in cmd and STUDIO_INSTALL in " ".join(cmd):
+                self.papermill.append(
+                    {
+                        "notebook": STUDIO_INSTALL,
+                        "cuda": None,
+                        "kernel": None,
+                        "compile_location": None,
+                    }
+                )
+                Path(cmd[cmd.index("papermill") + 2]).write_text("{}", encoding = "utf-8")
+                return types.SimpleNamespace(returncode = 1, stdout = "", stderr = "")
+            return super().run(cmd, **kw)
+
+    driver = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ALL_LEGS,
+        unsloth_ref = "main",
+        zoo_ref = "main",
+        extra_args = (),
+        per_run_timeout = 60,
+        skip_reference = True,
+        studio = STUDIO,
+    )
+    stub = _InstallFails(gpus = 2)
+    stub.root = tmp_path
+    stub.venv_root = tmp_path / "venvs"
+    saved = sys.modules["subprocess"]
+    sys.modules["subprocess"] = stub
+    namespace: dict = {}
+    try:
+        for cell in driver["cells"][:2]:
+            source = (
+                "".join(cell["source"])
+                # Venvs live on the large overlay, not /kaggle/working; rewrite both roots.
+                .replace("/tmp/t4ci_venvs", str(tmp_path / "venvs"))
+                .replace("/kaggle/working", str(tmp_path))
+            )
+            exec(compile(source, "<driver-cell>", "exec"), namespace)
+    finally:
+        sys.modules["subprocess"] = saved
+
+    ran = [c["notebook"] for c in stub.papermill]
+    assert STUDIO_TEST not in ran, ran
+    # A broken Studio install must not take the notebook legs down.
+    assert sorted(n for n in ran if n.startswith("t4_")) == sorted(
+        f"t4_{LEGS[leg].name}.ipynb" for leg in ALL_LEGS
+    )
+    recorded = (namespace.get("results") or {}).get(STUDIO_TEST)
+    assert recorded is not None, "the skip was not recorded at all"
+    assert recorded["returncode"] is None
+    assert "install lane did not succeed" in recorded["error"]
+
+
+def test_studio_is_not_in_the_card_queue(tmp_path, monkeypatch):
+    """ORDER is the legs. Either Studio half in it would be handed a card."""
+    driver = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ALL_LEGS,
+        unsloth_ref = "main",
+        zoo_ref = "main",
+        extra_args = (),
+        per_run_timeout = 60,
+        skip_reference = True,
+        studio = STUDIO,
+    )
+    setup = "".join(driver["cells"][0]["source"])
+    order = next(l for l in setup.splitlines() if l.startswith("ORDER = "))
+    assert STUDIO_INSTALL not in order, order
+    assert STUDIO_TEST not in order, order
+    assert order.count("t4_") == len(ALL_LEGS), order
+    payloads = set(driver["metadata"]["kaggle_t4_ci"]["payloads"])
+    assert {STUDIO_INSTALL, STUDIO_TEST} <= payloads, sorted(payloads)
 
 
 def test_a_one_card_allocation_still_stands_a_packed_kernel_down(tmp_path):
-    """The shortfall guard survives the change that made it stop counting legs.
-
-    It used to compare GPUs against the payload count. There are deliberately
-    more payloads than cards now, so that comparison would stand every healthy
-    run down; it compares against the width the packing was built for instead.
-    What must NOT change is that a genuinely short allocation is still called
-    infrastructure, because one card silently serialises the whole kernel and
-    doubles its wall clock while looking like a slow but healthy run.
-    """
-    driven = _drive_packed(tmp_path, ALL_FOUR, gpus = 1)
+    """The shortfall guard compares GPUs to the packing width, so a single card must still stand down."""
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 1)
     assert driven["stood_down"] is not None, "a 1-GPU allocation ran the packed kernel anyway"
     assert driven["stub"].papermill == []
 
 
 def test_a_payload_whose_venv_failed_is_not_run_in_the_system_kernel(tmp_path):
-    """Falling back to `python3` puts both legs' installs in one tree.
-
-    The legs deliberately install different library sets, so a shared
-    site-packages destroys the comparison rather than merely risking
-    corruption, and the resulting import error reads as a code regression.
-    """
+    """A failed venv must not fall back to python3: shared site-packages would destroy the comparison."""
     driven = _drive(tmp_path, ["control", "canary"], gpus = 2, venv_ok = False)
     assert [
         p["kernel"] for p in driven["papermill"]
@@ -347,12 +622,7 @@ def test_a_payload_whose_venv_failed_is_not_run_in_the_system_kernel(tmp_path):
 
 
 def test_each_payload_compiles_into_its_own_cache(tmp_path):
-    """Concurrent legs must not share `unsloth_compiled_cache`.
-
-    It is a relative path resolved against the working directory that both
-    papermill children inherit, and the legs compile the same modules against
-    deliberately different transformers/TRL versions.
-    """
+    """Concurrent legs must not share unsloth_compiled_cache, a relative path resolved against the cwd."""
     driven = _drive(tmp_path, ["control", "canary"], gpus = 2)
     locations = [p["compile_location"] for p in driven["papermill"]]
     assert all(locations), "no per-payload UNSLOTH_COMPILE_LOCATION was set"
@@ -360,18 +630,11 @@ def test_each_payload_compiles_into_its_own_cache(tmp_path):
 
 
 def test_the_prune_still_reaches_the_per_payload_directories():
-    """Whatever the per-payload names are, the tail cell must still drop them.
-
-    `kernels output` ships the whole of /kaggle/working back over the wire, and
-    a sweep that missed the venvs once shipped 371MB.
-    """
+    """The tail cell must still prune per-payload directories, which kernels output would ship home."""
     driver = build_kernel.build_driver({"t4_control.ipynb": {"cells": []}}, 60)
     tail = "".join(driver["cells"][2]["source"])
     assert '"unsloth_compiled_cache*"' in tail or "'unsloth_compiled_cache*'" in tail
     assert '"t4_smoke_src*"' in tail or "'t4_smoke_src*'" in tail
-
-
-# ----------------------------------------------------------------- payload
 
 
 def _payload_cells(leg, **kw) -> list[str]:
@@ -382,12 +645,7 @@ def _payload_cells(leg, **kw) -> list[str]:
 
 
 def test_each_payload_materialises_into_its_own_directory():
-    """Two payloads writing one directory can truncate a file the other reads.
-
-    `write_bytes` truncates first and the legs carry byte-identical copies of
-    the same sources, so the loser of that race imports a partial file and dies
-    for a reason unrelated to the commit.
-    """
+    """Payloads sharing a directory can truncate each other's files, since write_bytes truncates first."""
     roots = set()
     for name in ("control", "canary"):
         materialise = _payload_cells(LEGS[name])[0]
@@ -396,29 +654,18 @@ def test_each_payload_materialises_into_its_own_directory():
 
 
 def test_a_shared_argument_does_not_override_a_legs_own_option():
-    """`--smoke-args` is shared so control and canary stay comparable.
-
-    It must not reach a leg that already sets that option: the gpt-oss leg's 3
-    steps are a measured fit for a 16GB card, and argparse takes the LAST value,
-    so appending the SFT legs' 10 silently retrained the 20B leg.
-    """
+    """A shared --smoke-args must not override a leg's own option; argparse keeps the last value."""
     run_cell = _payload_cells(LEGS["gptoss"], extra_args = ("--max-steps", "10"))[3]
     argv = run_cell.split("cmd += [")[1].split("]")[0]
     assert argv.count('"--max-steps"') == 1, argv
     assert '"3"' in argv and '"10"' not in argv
 
-    # A leg that does NOT set it still receives the shared value.
     canary = _payload_cells(LEGS["canary"], extra_args = ("--max-steps", "10"))[3]
     assert '"--max-steps", "10"' in canary.split("cmd += [")[1]
 
 
 def test_a_probe_failure_is_reported_as_a_failed_payload(tmp_path, monkeypatch):
-    """A commit that breaks `import unsloth` must not exit green.
-
-    The probe raises before the run cell can write a report, so without one of
-    its own the launcher extracts nothing, calls the run `infra` and passes on a
-    deterministic import regression.
-    """
+    """An import failure must still write a report, or the launcher calls the run infra and passes."""
     monkeypatch.setattr(build_kernel, "KERNEL_ROOT", str(tmp_path / "src"))
     leg = LEGS["control"]
     broken = type(leg)(
@@ -439,7 +686,6 @@ def test_a_probe_failure_is_reported_as_a_failed_payload(tmp_path, monkeypatch):
         outputs.append(proc.stdout + proc.stderr)
     assert "KAGGLE_T4_CI_PAYLOAD MISSING" in outputs[1]
 
-    # What Kaggle brings back, and what the launcher makes of it.
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     (evidence / "t4_control_output.ipynb").write_text(
@@ -461,9 +707,7 @@ def test_a_probe_failure_is_reported_as_a_failed_payload(tmp_path, monkeypatch):
         "unsloth_module_the_broken_commit_cannot_import" in f for f in reports[0]["failures"]
     )
 
-    # The resolved versions are printed one line above the failure, and
-    # report.version_table reads them off the REPORT rather than the log, so
-    # without them the summary cannot say which release the red leg had.
+    # report.version_table reads versions from the report, not the log.
     import report as report_module
 
     assert report_module.resolved_versions(reports[0]), reports[0].keys()
@@ -474,12 +718,7 @@ def test_a_probe_failure_is_reported_as_a_failed_payload(tmp_path, monkeypatch):
 
 
 def test_an_install_that_cannot_be_resolved_is_reported_as_a_failed_payload(tmp_path, monkeypatch):
-    """Three exhausted pip attempts used to raise without reporting anything.
-
-    The launcher then sees a leg with no report, calls the run `partial` or
-    `infra` and exits GREEN, so the job added to catch a broken distribution
-    could not fail on one.
-    """
+    """Exhausted pip retries must report a failed payload, or the launcher exits green with no report."""
     monkeypatch.setattr(build_kernel, "KERNEL_ROOT", str(tmp_path / "src"))
     install = _payload_cells(LEGS["control"])[1]
     script = tmp_path / "install.py"
@@ -507,26 +746,14 @@ def test_an_install_that_cannot_be_resolved_is_reported_as_a_failed_payload(tmp_
 
 
 def test_the_install_backs_off_between_attempts():
-    """Three immediate retries all land inside the same upstream blip.
-
-    The third failure is what the failed-payload report above rests on, so it
-    has to mean "this cannot be resolved" rather than "one bad minute".
-    """
+    """Pip retries sleep 15 * attempt seconds between tries, so three failures outlast one upstream blip."""
     install = _payload_cells(LEGS["control"])[1]
     assert "time.sleep(15 * attempt)" in install
 
 
-# ------------------------------------------------------------------ launcher
-
-
 @pytest.mark.parametrize("plain", [False, True])
 def test_a_report_reaches_the_launcher_through_kaggles_structured_log(tmp_path, plain):
-    """The log fallback exists for the run whose notebook never came back.
-
-    Kaggle hands the log over as a JSON array of stream records, so scanning it
-    as text finds no line starting with the report prefix and files a real
-    failure as `infra`.
-    """
+    """Kaggle's log is a JSON array of stream records; scanning it as text misses the report prefix."""
     payload = {
         "label": "control",
         "model": "unsloth/Qwen2.5-0.5B",
@@ -573,18 +800,8 @@ def test_a_log_record_that_splits_the_report_is_still_read(tmp_path):
 
 
 def test_every_push_attempt_gets_its_own_slug(tmp_path, monkeypatch):
-    """Retrying onto one slug pushes a SECOND session and hides the first.
-
-    A push to an existing id creates a new VERSION and starts another batch
-    session rather than superseding the running one, and `kernels/output` and
-    `kernels status` never pass a version label, so they answer for the latest
-    session only. A retry after a lost response therefore reads the wrong
-    execution's evidence while the first keeps billing unseen.
-    """
-    # The accepted push records its slug in the in-flight registry, so point
-    # that at the tmp dir: otherwise this test files a kernel that does not
-    # exist into the real registry and every later launcher's orphan sweep
-    # tries, and fails, to delete it.
+    """A retry onto an existing slug starts a second session and hides the first; each attempt needs one."""
+    # Redirect the in-flight registry, or this test files a fake kernel into the real one.
     monkeypatch.setattr(launch, "INFLIGHT", tmp_path / "inflight.json")
     attempts: list[list[str]] = []
     deleted: list[str] = []
@@ -609,13 +826,10 @@ def test_every_push_attempt_gets_its_own_slug(tmp_path, monkeypatch):
     assert len(slugs) == 3, slugs
     assert len(set(slugs)) == 3, f"every retry reused one slug: {slugs}"
     assert pushed["ok"] and pushed["slug"] == slugs[-1]
-    # Each earlier attempt may have landed despite its error, so it is deleted
-    # before the next adds a second concurrent session.
+    # Each earlier attempt may have landed, so it is deleted before the next push.
     assert deleted == [s for s in slugs[:-1]]
     assert pushed["attempts"] == slugs
-    # Only the accepted attempt is left for release to reclaim; the discarded
-    # ones are gone, and registering those would leave the next launcher
-    # sweeping for kernels that never existed.
+    # Only the accepted attempt remains registered for release.
     assert [e["slug"] for e in launch._inflight_read()] == [slugs[-1]]
 
 
@@ -628,23 +842,14 @@ def _drive_main(
     extra_argv = (),
     api_seconds = 0.0,
 ):
-    """Run `launch.main()` end to end with Kaggle replaced by stubs.
-
-    Returns the per-kernel wait budgets, the slugs deleted on the way out and
-    the launch result. The clock is fake, so a push can burn arbitrary wall
-    time without the test taking any.
-
-    ``api_seconds`` is what authentication costs. It is not free: with
-    KAGGLE_API_TOKEN set, which is the only credential the workflow passes,
-    `authenticate()` introspects the token over the network.
-    """
+    """Runs launch.main() with Kaggle stubbed and a fake clock; api_seconds is the authentication cost."""
     clock = {"t": 1_000_000.0}
     monkeypatch.setattr(launch.time, "time", lambda: clock["t"])
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
 
-    def fake_api():
+    def fake_api(*_args, **_kwargs):
         clock["t"] += api_seconds
-        return object()
+        return _StubKaggleApi()
 
     monkeypatch.setattr(launch, "_api", fake_api)
 
@@ -656,10 +861,10 @@ def _drive_main(
         kernel_timeout_sec,
         accelerator = "NvidiaTeslaT4",
         attempted = None,
+        **kwargs,
     ):
         clock["t"] += push_seconds
         outcome = outcomes.pop(0)
-        # Like the real one: the caller's list is filled as the slugs are filed.
         if attempted is not None:
             attempted.extend(outcome.get("attempts") or [])
         return outcome
@@ -727,16 +932,7 @@ _TWO_PUSHES = [
 
 
 def test_the_launcher_will_not_push_what_it_may_not_live_to_delete(monkeypatch, tmp_path):
-    """A window one second short of the worst case pushes nothing.
-
-    The job that runs this launcher is killed at a fixed time and killing it
-    takes release() with it, so a kernel pushed with less than the launcher's
-    own worst case left can be left up billing quota to its own ceiling. The
-    steps before it -- a checkout, a pip install, the harness suite -- have no
-    deadline of their own, so the job timeout leaving room for them is an
-    assumption rather than a fact about the run; this measures what is actually
-    left.
-    """
+    """A window one second short of the worst case must push nothing, or a killed job leaves kernels up."""
     _, deleted, result = _drive_main(
         monkeypatch,
         tmp_path,
@@ -754,14 +950,7 @@ def test_the_launcher_will_not_push_what_it_may_not_live_to_delete(monkeypatch, 
 
 
 def test_a_window_that_fits_still_launches(monkeypatch, tmp_path):
-    """The guard has to stand down for a short window and ONLY for one.
-
-    One second more than the worst case is the whole of it, so this is the
-    ordinary run: a guard that refused here, or that read the deadline as an
-    absolute duration rather than the moment the job dies, would stand every
-    invocation down and the workflow would never test anything again -- green
-    every time, which is exactly how it would go unnoticed.
-    """
+    """A window one second above the worst case must still launch, or the guard stands down every run."""
     waits, _, result = _drive_main(
         monkeypatch,
         tmp_path,
@@ -778,16 +967,7 @@ def test_a_window_that_fits_still_launches(monkeypatch, tmp_path):
 
 
 def test_the_window_is_measured_again_after_authenticating(monkeypatch, tmp_path):
-    """Authentication sits between the guard and the first push, and costs time.
-
-    `_api()` calls `KaggleApi.authenticate()`, and the only credential this
-    workflow passes is KAGGLE_API_TOKEN, so kaggle 2.2.4 takes the access-token
-    branch: `_authenticate_with_access_token` -> `_introspect_token`, an HTTP
-    round trip whose only bound is the process-wide SOCKET_TIMEOUT_SEC. Checked
-    once, before that call, a window that fitted by less than the timeout is
-    already gone by the time the first kernel is pushed, and being killed during
-    release() is what leaves kernels billing.
-    """
+    """Re-measure the window after authenticating; that round trip is bounded only by SOCKET_TIMEOUT_SEC."""
     _, deleted, result = _drive_main(
         monkeypatch,
         tmp_path,
@@ -806,13 +986,7 @@ def test_the_window_is_measured_again_after_authenticating(monkeypatch, tmp_path
 
 
 def test_a_window_that_survives_authentication_still_launches(monkeypatch, tmp_path):
-    """The recheck must cost the ordinary run nothing.
-
-    Authentication that returns well inside the slack leaves the worst case
-    covered, and a second guard that stood down here would make every run green
-    without testing anything, which is the failure mode this whole guard is
-    least able to notice.
-    """
+    """The recheck after authentication must not stand down a window that still covers the worst case."""
     _, _, result = _drive_main(
         monkeypatch,
         tmp_path,
@@ -829,12 +1003,7 @@ def test_a_window_that_survives_authentication_still_launches(monkeypatch, tmp_p
 
 
 def test_no_deadline_is_no_guard(monkeypatch, tmp_path):
-    """Run by hand, with no job to be killed by, there is nothing to check.
-
-    The flag defaults to 0 and the launcher then pushes exactly as it always
-    did, so a local reproduction does not have to invent a deadline to get a
-    kernel.
-    """
+    """No deadline (the default 0) means no window check, so a local run needs no invented deadline."""
     _, _, result = _drive_main(
         monkeypatch,
         tmp_path,
@@ -845,13 +1014,7 @@ def test_no_deadline_is_no_guard(monkeypatch, tmp_path):
 
 
 def test_the_deletion_deadline_covers_the_time_spent_pushing(monkeypatch, tmp_path):
-    """A kernel bills from the moment Kaggle accepts it, not from the last push.
-
-    Started after the push loop, the deadline gave the first kernel --max-wait
-    on top of the SECOND push's retries: 45 minutes of throttling turned a 90
-    minute ceiling into 135 minutes of billing, past the budget the gate
-    reserved for the run.
-    """
+    """The deletion deadline must start before the pushes, since a kernel bills from acceptance."""
     waits, _, _ = _drive_main(
         monkeypatch,
         tmp_path,
@@ -874,20 +1037,12 @@ def test_the_deletion_deadline_covers_the_time_spent_pushing(monkeypatch, tmp_pa
 
 
 def test_every_slug_a_push_filed_is_deleted_on_the_way_out(monkeypatch, tmp_path):
-    """An attempt whose response was lost may be running, and is untracked.
-
-    `push()` records every slug it filed because Kaggle answers an accepted push
-    with a 5xx or a reset connection often enough to be a known issue. Cleanup
-    read only the ACCEPTED slug, so a failed final attempt (which has none) and
-    any earlier attempt whose discard was refused kept a session slot and billed
-    quota unseen.
-    """
+    """Cleanup must delete every slug a push filed, including attempts whose response was lost."""
     _, deleted, result = _drive_main(
         monkeypatch,
         tmp_path,
         push_seconds = 0.0,
         pushes = [
-            # Accepted on the third attempt; the first two may still be up.
             {
                 "ok": True,
                 "slug": "someuser/unsloth-t4-ci-cccc",
@@ -897,8 +1052,6 @@ def test_every_slug_a_push_filed_is_deleted_on_the_way_out(monkeypatch, tmp_path
                     "someuser/unsloth-t4-ci-cccc",
                 ],
             },
-            # Never accepted, so no `slug`, and the last attempt is the
-            # ambiguous one.
             {
                 "ok": False,
                 "reason": "push_failed",
@@ -926,13 +1079,7 @@ def test_the_temp_dir_is_left_alone_when_the_log_is_not_json(tmp_path):
 
 
 def test_a_push_that_runs_out_of_wall_clock_is_a_recorded_failure(monkeypatch):
-    """`subprocess.run(timeout=...)` RAISES; it does not return a bad result.
-
-    That exception used to leave `push()` entirely, taking the slugs it had
-    filed. Those are the most ambiguous slugs there are, the client having been
-    killed mid-call so that whether Kaggle accepted the kernel is unknowable,
-    and losing them means nothing can delete the session one may have started.
-    """
+    """A subprocess timeout raises rather than returning, so push() must still record the slugs it filed."""
     deleted: list[str] = []
 
     def fake_run(cmd, **kw):
@@ -947,24 +1094,15 @@ def test_a_push_that_runs_out_of_wall_clock_is_a_recorded_failure(monkeypatch):
 
     pushed = launch.push(Path(__file__), "someuser", 3600)
     assert pushed["ok"] is False
-    # A timeout is Kaggle under load, so it retries like any throttle, and every
-    # slug filed comes back for the caller to reconcile.
+    # A timeout is treated as a throttle and retried; every filed slug is returned.
     assert len(pushed["attempts"]) == launch.PUSH_ATTEMPTS
     assert len(set(pushed["attempts"])) == launch.PUSH_ATTEMPTS
     assert "timed out" in pushed["detail"]
-    # Each attempt discards the previous one before adding another session.
     assert deleted == pushed["attempts"][:-1]
 
 
 def test_a_push_that_times_out_does_not_abandon_the_kernel_already_accepted(monkeypatch, tmp_path):
-    """The case that costs quota: kernel 1 is up when kernel 2's push hangs.
-
-    Nothing caught that exception, so `main()` exited without `release()` and
-    without writing launch_result.json, and the workflow has no cleanup step of
-    its own. The accepted kernel then billed to its ceiling with nobody reading
-    its result, and Kaggle's push-time timeout has been measured not to stop a
-    wedged one.
-    """
+    """A hung push must not skip release() for an accepted kernel, which then bills to its ceiling."""
     deleted: list[str] = []
     pushes = {"n": 0}
 
@@ -982,7 +1120,7 @@ def test_a_push_that_times_out_does_not_abandon_the_kernel_already_accepted(monk
 
     monkeypatch.setattr(launch.subprocess, "run", fake_run)
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(launch, "_api", lambda: object())
+    monkeypatch.setattr(launch, "_api", _stub_api)
     monkeypatch.setattr(launch, "wait", lambda api, slug, poll_every, max_wait: "COMPLETE")
     monkeypatch.setattr(
         launch, "fetch_evidence", lambda slug, outdir, **kw: {"notebooks": [], "log": None}
@@ -1017,8 +1155,7 @@ def test_a_push_that_times_out_does_not_abandon_the_kernel_already_accepted(monk
     result = json.loads((tmp_path / "ev" / "launch_result.json").read_text(encoding = "utf-8"))
     accepted = result["kernels"][0]["slug"]
     assert accepted and accepted in deleted
-    # Including every slug the timed-out push filed, any of which may be the
-    # session Kaggle accepted and never reported.
+    # Any slug the timed-out push filed may be the session Kaggle accepted.
     for slug in result["kernels"][1]["attempted"]:
         assert slug in deleted, slug
     assert all(k["released"] for k in result["kernels"])
@@ -1027,11 +1164,8 @@ def test_a_push_that_times_out_does_not_abandon_the_kernel_already_accepted(monk
 @pytest.mark.parametrize(
     "boom",
     [
-        # `text=True` wraps the pipes in a TextIOWrapper with STRICT error
-        # handling, so one byte the locale encoding cannot decode raises out of
-        # `subprocess.run` itself, after the request was filed.
+        # `text=True` decodes strictly, so a bad byte raises after the request was filed.
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
-        # And the runner's own answers, which are not the foreseen ones either.
         OSError("cannot allocate memory"),
         MemoryError("the runner ran out"),
     ],
@@ -1040,17 +1174,7 @@ def test_a_push_that_times_out_does_not_abandon_the_kernel_already_accepted(monk
 def test_a_push_that_raises_outside_the_timeout_still_gives_up_its_slug(
     monkeypatch, tmp_path, boom
 ):
-    """The slug is filed BEFORE `kaggle kernels push` is invoked.
-
-    So the failure that loses it is not the push reporting an error -- that is
-    reported and reconciled -- but the push raising something the retry loop
-    does not handle. Only `TimeoutExpired` was, and every other raise unwound
-    past the line that filed the entry, so `release()` iterated a list with no
-    entry for this notebook at all and a kernel Kaggle may have accepted was
-    left billing to its own ceiling with nobody reading it.
-
-    Reconciliation must therefore not depend on `push()` RETURNING.
-    """
+    """Slugs are filed before the push runs, so a raise other than TimeoutExpired must not lose them."""
     deleted: list[str] = []
     pushes = {"n": 0}
 
@@ -1068,7 +1192,7 @@ def test_a_push_that_raises_outside_the_timeout_still_gives_up_its_slug(
 
     monkeypatch.setattr(launch.subprocess, "run", fake_run)
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(launch, "_api", lambda: object())
+    monkeypatch.setattr(launch, "_api", _stub_api)
     monkeypatch.setattr(launch, "wait", lambda api, slug, poll_every, max_wait: "COMPLETE")
     monkeypatch.delenv("GITHUB_OUTPUT", raising = False)
     (tmp_path / "k0.ipynb").write_text("{}", encoding = "utf-8")
@@ -1099,19 +1223,13 @@ def test_a_push_that_raises_outside_the_timeout_still_gives_up_its_slug(
     assert raised_on["attempted"], "the slug that push filed was lost with the exception"
     for slug in raised_on["attempted"]:
         assert slug in deleted, slug
-    # And the kernel already accepted goes too, as it did for the timeout.
     assert result["kernels"][0]["slug"] in deleted
     assert all(k["released"] for k in result["kernels"])
     assert result["unreleased"] == []
 
 
 def _accepting_push(slug: str):
-    """A `push` stub Kaggle accepted, with the real one's calling convention.
-
-    Including `attempted`, the caller-owned list the real push fills as it files
-    each slug: a stub that only returned the slugs would let a caller that never
-    reads the return value pass here and leak a kernel on Kaggle.
-    """
+    """Stub push that fills the caller-owned attempted list as the real one does, not just return slugs."""
 
     def fake_push(
         notebook,
@@ -1119,6 +1237,7 @@ def _accepting_push(slug: str):
         kernel_timeout_sec,
         accelerator = "NvidiaTeslaT4",
         attempted = None,
+        **kwargs,
     ):
         if attempted is not None:
             attempted.append(slug)
@@ -1128,13 +1247,7 @@ def _accepting_push(slug: str):
 
 
 def test_an_abort_anywhere_in_the_launcher_still_deletes_what_it_pushed(monkeypatch, tmp_path):
-    """The outer guard, not the timeout specifically.
-
-    Every line after the first push can leave a kernel running if it raises, and
-    the runner is the only thing that would delete it. An abort is `infra` by
-    this file's contract, nothing having been learned about the code under test,
-    so it exits 0 rather than colouring a pull request red.
-    """
+    """Any abort after the first push must still delete what was pushed; an abort is infra and exits 0."""
 
     def boom(outdir):
         raise MemoryError("the runner ran out")
@@ -1147,7 +1260,7 @@ def test_an_abort_anywhere_in_the_launcher_still_deletes_what_it_pushed(monkeypa
             deleted.append(cmd[3])
         return types.SimpleNamespace(returncode = 0, stdout = "", stderr = "")
 
-    monkeypatch.setattr(launch, "_api", lambda: object())
+    monkeypatch.setattr(launch, "_api", _stub_api)
     monkeypatch.setattr(launch, "push", _accepting_push("someuser/unsloth-t4-ci-abcd"))
     monkeypatch.setattr(launch, "wait", lambda api, slug, poll_every, max_wait: "COMPLETE")
     monkeypatch.setattr(
@@ -1179,16 +1292,9 @@ def test_an_abort_anywhere_in_the_launcher_still_deletes_what_it_pushed(monkeypa
     assert "MemoryError" in result["reason"]
 
 
-# --------------------------------------------------------- kernel cleanup
-
-
 def _drive_one_kernel(monkeypatch, tmp_path, fake_run):
-    """`main()` over one kernel that pushes, completes and reports.
-
-    Everything but the delete calls is stubbed, so what comes back reads the
-    release path and nothing else.
-    """
-    monkeypatch.setattr(launch, "_api", lambda: object())
+    """Runs main() over one kernel with all but the delete calls stubbed, so only release is exercised."""
+    monkeypatch.setattr(launch, "_api", _stub_api)
     monkeypatch.setattr(launch, "push", _accepting_push("someuser/unsloth-t4-ci-abcd"))
     monkeypatch.setattr(launch, "wait", lambda api, slug, poll_every, max_wait: "COMPLETE")
     monkeypatch.setattr(
@@ -1242,15 +1348,7 @@ def _refusing_run(
 
 
 def test_a_delete_kaggle_refused_does_not_count_as_released(monkeypatch, tmp_path, capsys):
-    """`subprocess.run` does not raise on a nonzero exit.
-
-    So the release loop used to record every slug as released whatever came
-    back, while cleanup is the budget control rather than a tidy-up. The refusal
-    below is the one that was live: the client the workflow pinned had no
-    `kernels delete` subcommand at all, so argparse answered every delete with
-    exit 2 and the run still reported the kernel released while it billed on to
-    its own ceiling.
-    """
+    """A nonzero kernels delete exit is a refusal, not a release; subprocess.run does not raise on it."""
     fake_run, calls = _refusing_run(
         2, "kaggle kernels: error: argument command: invalid choice: 'delete'"
     )
@@ -1261,7 +1359,6 @@ def test_a_delete_kaggle_refused_does_not_count_as_released(monkeypatch, tmp_pat
     assert entry["released"] is False
     assert entry["released_slugs"] == []
     assert result["unreleased"] == ["someuser/unsloth-t4-ci-abcd"]
-    # And it is said out loud, or nobody goes and deletes it by hand.
     out = capsys.readouterr().out
     assert "::warning title=Kaggle kernels may still be running::" in out
     assert "someuser/unsloth-t4-ci-abcd" in out
@@ -1309,18 +1406,7 @@ def test_a_delete_that_never_ran_is_not_a_deletion(monkeypatch, tmp_path):
 def test_a_kernel_kaggle_says_is_not_there_is_a_freed_slot_not_a_leak(
     monkeypatch, tmp_path, capsys
 ):
-    """Most slugs release() reconciles were never accepted, or already went.
-
-    push() files a fresh slug per attempt and keeps every one, and a retry's
-    _discard() deletes the previous attempt without recording that it worked,
-    so reconciliation asks Kaggle a second time about a kernel that is gone.
-    Reading that as a failed cleanup spends DELETE_ATTEMPTS on an absent kernel
-    -- ahead of the accepted one, which is the only one still billing -- and
-    then tells a human to go and delete a slug that does not exist.
-
-    The stderr below is what the pinned client prints for a 404: kagglesdk
-    calls `raise_for_status`, and cli.py prints the HTTPError and exits 1.
-    """
+    """A 404 from the Kaggle delete means the kernel is already gone: a freed slot, not a leak."""
     fake_run, calls = _refusing_run(
         1,
         "404 Client Error: Not Found for url: "
@@ -1338,14 +1424,7 @@ def test_a_kernel_kaggle_says_is_not_there_is_a_freed_slot_not_a_leak(
 
 @pytest.mark.parametrize("marker", list(gate.GONE_MARKERS))
 def test_cleanup_reads_a_missing_kernel_in_the_gate_s_words(monkeypatch, marker):
-    """One vocabulary, taken FROM the gate rather than copied beside it.
-
-    Both files ask the same account the same question through the same client:
-    the gate to tell a deleted kernel from an unreadable one before it spends
-    quota, cleanup to tell a freed slot from one still billing. A second list
-    would drift out of agreement with the first without either being wrong on
-    its own, so this parametrises over the gate's own tuple.
-    """
+    """Cleanup reads a missing kernel with the gate's own tuple of words, so the two cannot drift apart."""
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kw):
@@ -1360,12 +1439,7 @@ def test_cleanup_reads_a_missing_kernel_in_the_gate_s_words(monkeypatch, marker)
 
 
 def test_a_nonzero_delete_that_is_not_a_missing_kernel_still_retries(monkeypatch):
-    """The other half of the same branch.
-
-    A 5xx, a reset connection or an argparse refusal says nothing about whether
-    the kernel is up, so trusting the exit code alone would turn a transient
-    into a silently abandoned session.
-    """
+    """Other nonzero deletes still retry: a 5xx says nothing about whether the kernel is up."""
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kw):
@@ -1380,13 +1454,7 @@ def test_a_nonzero_delete_that_is_not_a_missing_kernel_still_retries(monkeypatch
 
 
 def test_a_payload_that_cannot_see_its_gpu_reports_instead_of_vanishing(tmp_path, monkeypatch):
-    """A CPU-only torch wheel must not exit this job green.
-
-    `device_count() == 0` used to abort the verify cell with a bare assert. The
-    run cell is the only other thing that emits a report and is never reached
-    from there, so the launcher extracted nothing and called the run `infra`,
-    which exits 0, making a dependency regression that breaks CUDA invisible.
-    """
+    """A payload with no visible GPU must still report, or the launcher calls it infra and exits green."""
     monkeypatch.setattr(build_kernel, "KERNEL_ROOT", str(tmp_path / "src"))
     leg = LEGS["control"]
     # Import probe satisfied, so the cell reaches the GPU check.
@@ -1398,7 +1466,6 @@ def test_a_payload_that_cannot_see_its_gpu_reports_instead_of_vanishing(tmp_path
     )
     cells = _payload_cells(trivial)
 
-    # A torch that installed and imports, and sees no card.
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "torch.py").write_text(
@@ -1447,14 +1514,7 @@ def test_a_payload_that_cannot_see_its_gpu_reports_instead_of_vanishing(tmp_path
 
 
 def test_a_payload_that_writes_malformed_utf8_still_reports(tmp_path, monkeypatch):
-    """Bytes that are not UTF-8 are output, not a reason to lose the verdict.
-
-    `subprocess.run(text=True)` decodes strictly, so one malformed byte from a
-    native crash handler raises UnicodeDecodeError inside the run cell, before
-    the synthetic report below it is printed. Papermill then aborts the cell,
-    the launcher extracts no report for this leg and calls the run `partial` or
-    `infra`, both of which are green -- on a payload that died.
-    """
+    """Malformed UTF-8 from a payload must not abort the run cell before its report is written."""
     monkeypatch.setattr(build_kernel, "KERNEL_ROOT", str(tmp_path / "src"))
     leg = LEGS["control"]
     root = Path(build_kernel._kernel_root(leg))
@@ -1501,21 +1561,12 @@ def test_a_payload_that_writes_malformed_utf8_still_reports(tmp_path, monkeypatc
     assert reports[0]["returncode"] == 134
 
 
-# ------------------------------------------------------- evidence budget
-#
-# The phase between the last poll and release(). The kernels are still billing
-# here and nothing else deletes them, so a collection that outlasts the job
-# deadline is how a runner gets killed with kernels up. What follows is that
-# bound, exercised rather than restated.
+# Kernels still bill between the last poll and release(), so evidence collection must stay
+# within the job deadline.
 
 
 class _SlowPages:
-    """A `kernels/output` endpoint that paginates forever and answers slowly.
-
-    Both halves of the worst case in one stub: `hasNextPageToken` never clears,
-    so the listing walks its whole page limit, and every call sits until its
-    OWN timeout expires, which is what a socket at Kaggle's ceiling does.
-    """
+    """An output listing that never stops paginating and answers slowly; each call waits out its timeout."""
 
     def __init__(self, clock):
         self.clock = clock
@@ -1535,12 +1586,7 @@ class _SlowPages:
 
 
 class _Response:
-    """A whole body, in one piece, however it is asked for.
-
-    ``read(amt)`` and ``read1`` are what an ``HTTPResponse`` offers and what the
-    chunked reader uses; a fake that only answers ``read()`` would make the
-    reader untestable rather than the code wrong.
-    """
+    """Fake response with read(amt) and read1, as HTTPResponse offers and the chunked reader calls."""
 
     def __init__(self, body: bytes):
         self.body = body
@@ -1579,14 +1625,7 @@ class _Clock:
 
 
 def test_a_paginating_output_endpoint_cannot_outlast_the_evidence_budget(monkeypatch, tmp_path):
-    """The P1 this constant exists for.
-
-    Unbounded, one kernel's listing is OUTPUT_PAGE_LIMIT pages at the socket
-    ceiling -- 2400s -- and two kernels are 4800s against the 600s the job
-    deadline budgets for the whole phase. The runner is then killed here,
-    taking finish() -> release() with it, and the kernels it pushed keep
-    billing: the single outcome that deadline exists to prevent.
-    """
+    """The output listing must fit the evidence budget, or the runner dies before release() deletes."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     monkeypatch.setenv("KAGGLE_API_TOKEN", "not-a-real-token")
@@ -1601,19 +1640,14 @@ def test_a_paginating_output_endpoint_cannot_outlast_the_evidence_budget(monkeyp
     assert (
         spent <= launch.EVIDENCE_BUDGET_SEC
     ), f"the listing spent {spent}s against a {launch.EVIDENCE_BUDGET_SEC}s budget"
-    # Unbounded this is OUTPUT_PAGE_LIMIT x 120s; the budget is what stopped it.
+    # Unbounded this is OUTPUT_PAGE_LIMIT x 120s.
     assert len(slow.calls) < launch.OUTPUT_PAGE_LIMIT
     assert all(t <= 120 for t in slow.calls)
     assert listing["truncated"] is True, "an incomplete listing must say so"
 
 
 def test_the_evidence_budget_is_shared_by_every_kernel(monkeypatch, tmp_path):
-    """One budget for the phase, not one per kernel.
-
-    Per kernel the term scales with the kernel count, and the job deadline is
-    derived from a single number; the second kernel of a run whose first
-    kernel spent the budget collects nothing rather than doubling the bound.
-    """
+    """One evidence budget for the whole phase, shared by every kernel, rather than one per kernel."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     monkeypatch.setenv("KAGGLE_API_TOKEN", "not-a-real-token")
@@ -1627,12 +1661,7 @@ def test_the_evidence_budget_is_shared_by_every_kernel(monkeypatch, tmp_path):
 
 
 def test_a_slow_notebook_download_cannot_outlast_the_evidence_budget(monkeypatch, tmp_path):
-    """Downloads are the other half: Kaggle caps neither their size nor count.
-
-    Each executed notebook is a 300s call and the listing decides how many
-    there are, so an endpoint offering twenty of them is 6000s of downloads
-    with nothing to stop them.
-    """
+    """Notebook downloads are unbounded in size and count, so they too must fit the evidence budget."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     monkeypatch.setenv("KAGGLE_API_TOKEN", "not-a-real-token")
@@ -1671,14 +1700,7 @@ class _Socket:
 
 
 class _Trickle:
-    """A response that keeps returning bytes instead of stalling.
-
-    The case a socket timeout cannot see. `urlopen(timeout=...)` bounds each
-    blocking socket operation, so an endpoint that answers every read -- slowly,
-    but with data -- renews it forever and never trips it. Each chunk here
-    advances the clock by `per_chunk`; a whole-body `read()` advances by all of
-    them at once, which is what one unbounded `resp.read()` costs.
-    """
+    """A body that trickles bytes renews the socket timeout forever, so reads must be bounded per chunk."""
 
     def __init__(self, clock, body: bytes, chunks: int, per_chunk: float):
         self.clock = clock
@@ -1691,8 +1713,6 @@ class _Trickle:
 
     def read(self, amt = None):
         if amt is None or amt < 0:
-            # The unbounded read: the socket kept feeding it, so it returned
-            # only once the whole body was through.
             self.clock.advance(self.per_chunk * (len(self.body) / self.size))
             self.pos = len(self.body)
             return self.body
@@ -1722,20 +1742,12 @@ def _trickled_listing(
     per_chunk = 60.0,
 ):
     body = json.dumps({"files": files, "log": "x"}).encode()
-    # JSON tolerates trailing whitespace, so padding buys chunks without
-    # changing what parses.
+    # JSON tolerates trailing whitespace, so padding adds chunks without changing the parse.
     return _Trickle(clock, body + b" " * (chunks * len(body)), chunks, per_chunk)
 
 
 def test_a_trickling_output_listing_cannot_outlast_the_evidence_budget(monkeypatch, tmp_path):
-    """The deadline has to hold DURING the read, not only before it.
-
-    Every check was on the near side of `urlopen`, and the timeout it takes is
-    a per-socket-operation one, so a body arriving slowly enough renews it
-    indefinitely: 20 chunks a minute apart is 1200s of `resp.read()` against a
-    600s budget, spent before release() gets to delete anything. The kernels
-    bill for all of it.
-    """
+    """The evidence deadline must hold during the read, not only before it, since socket timeouts renew."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     monkeypatch.setenv("KAGGLE_API_TOKEN", "not-a-real-token")
@@ -1750,21 +1762,14 @@ def test_a_trickling_output_listing_cannot_outlast_the_evidence_budget(monkeypat
     assert spent <= launch.EVIDENCE_BUDGET_SEC, f"the listing read spent {spent}s"
     assert listing["truncated"] is True, "an abandoned listing must say it is incomplete"
     assert resp.pos < len(resp.body), "the read was abandoned, not completed"
-    # And the live socket was re-clamped as the budget drained, so a read that
-    # starts just inside the deadline cannot block for a full socket timeout
-    # past it.
+    # The socket timeout is re-clamped as the budget drains, so a read cannot overrun the deadline.
     clamps = resp.fp.raw._sock.timeouts
     assert clamps and all(t <= launch.EVIDENCE_BUDGET_SEC for t in clamps), clamps
     assert clamps == sorted(clamps, reverse = True), clamps
 
 
 def test_a_trickling_notebook_download_cannot_outlast_the_evidence_budget(monkeypatch, tmp_path):
-    """The same hole on the download, where the bodies are unbounded.
-
-    Kaggle caps neither the size nor the count of a kernel's outputs, so this
-    is the read most able to run long, and a partial file must not be published
-    as evidence either.
-    """
+    """The deadline must cover notebook downloads too; a partial file must not be published as evidence."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     monkeypatch.setenv("KAGGLE_API_TOKEN", "not-a-real-token")
@@ -1790,13 +1795,7 @@ def test_a_trickling_notebook_download_cannot_outlast_the_evidence_budget(monkey
 
 
 def test_main_bounds_the_whole_evidence_phase_it_is_budgeted_for(monkeypatch, tmp_path):
-    """main() must actually hand the budget down, on the real call path.
-
-    A deadline the collection loop does not pass through is the bug with a
-    constant added to it, and release() runs AFTER this loop: every second
-    overspent here is a second the kernels keep billing with the job deadline
-    approaching.
-    """
+    """main() must pass the evidence deadline into the collection loop, since release() runs after it."""
     clock = _Clock()
     monkeypatch.setattr(launch.time, "time", clock)
     seen: list[float | None] = []
@@ -1808,14 +1807,13 @@ def test_main_bounds_the_whole_evidence_phase_it_is_budgeted_for(monkeypatch, tm
         deadline = None,
     ):
         seen.append(deadline)
-        # Spend the whole budget on the first kernel.
         clock.advance(launch.EVIDENCE_BUDGET_SEC)
         return {"notebooks": [], "log": None, "truncated": True}
 
     monkeypatch.setattr(
         launch,
         "push",
-        lambda nb, user, t, accelerator = "NvidiaTeslaT4", attempted = None: (
+        lambda nb, user, t, accelerator = "NvidiaTeslaT4", attempted = None, **kwargs: (
             attempted.append(f"{user}/s{len(attempted)}"),
             {"ok": True, "slug": attempted[-1], "attempts": list(attempted)},
         )[1],
@@ -1827,7 +1825,7 @@ def test_main_bounds_the_whole_evidence_phase_it_is_budgeted_for(monkeypatch, tm
         "extract_reports",
         lambda outdir: [{"label": "control", "model": "m", "passed": True}],
     )
-    monkeypatch.setattr(launch, "_api", lambda: object())
+    monkeypatch.setattr(launch, "_api", _stub_api)
     monkeypatch.setattr(launch, "delete_kernel", lambda slug: True)
     monkeypatch.delenv("GITHUB_OUTPUT", raising = False)
     monkeypatch.setattr(
@@ -1853,3 +1851,657 @@ def test_main_bounds_the_whole_evidence_phase_it_is_budgeted_for(monkeypatch, tm
     assert seen[0] is not None, "main() never handed the collection a deadline"
     assert seen[0] == seen[1], "the two kernels must share ONE budget, not get one each"
     assert seen[0] - started <= launch.EVIDENCE_BUDGET_SEC
+
+
+NOTEBOOK_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "kaggle-t4-notebook-ci.yml"
+
+
+def test_the_merged_kernel_runs_both_reporters():
+    """The merged kernel must run both reporters, since dropping the Studio one would still go green."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    assert ".github/scripts/kaggle_t4_ci/report.py" in source
+    assert ".github/scripts/kaggle_studio_ci/report.py" in source
+    assert ".github/scripts/kaggle_studio_ci/collect_evidence.py" in source
+
+
+def test_the_shared_wheels_are_the_specs_every_leg_holds_in_common():
+    """Shared wheels come only from specs every leg holds, derived from the legs so SHAs cannot drift."""
+    common = build_kernel._shared_vcs_specs(
+        {
+            "a": [["unsloth_zoo @ git+u@S1"], ["transformers==5.5.0"]],
+            "b": [["unsloth_zoo @ git+u@S1"], ["--upgrade", "transformers"]],
+        }
+    )
+    assert common == ("unsloth_zoo @ git+u@S1",), common
+
+    # Different refs for the same package share nothing.
+    assert (
+        build_kernel._shared_vcs_specs(
+            {
+                "a": [["unsloth @ git+u@S1"]],
+                "b": [["unsloth @ git+u@S2"]],
+            }
+        )
+        == ()
+    )
+
+    assert build_kernel._shared_vcs_specs(
+        {
+            "a": [["x @ git+u@S1"], ["y @ git+u@S9"]],
+            "b": [["x @ git+u@S1"]],
+        }
+    ) == ("x @ git+u@S1",)
+
+    driver = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ALL_LEGS,
+        unsloth_ref = "PRSHA",
+        zoo_ref = "MAINSHA",
+        extra_args = (),
+        per_run_timeout = 60,
+        skip_reference = True,
+        shared_wheels = True,
+    )
+    src = "".join("".join(c["source"]) for c in driver["cells"])
+    specs = re.search(r"SHARED_WHEEL_SPECS = (.+)", src).group(1)
+    assert "unsloth @ git+" in specs and "unsloth_zoo @ git+" in specs, specs
+    assert "PRSHA" in specs and "MAINSHA" in specs, specs
+    # Built before any leg starts: legs begin installing at t=0.
+    assert src.index('"pip", "wheel"') < src.index(
+        "threads = []"
+    ), "the wheels are built after the leg workers start, so no leg can use them"
+
+
+def test_every_leg_gets_its_own_torch_and_triton_cache(tmp_path):
+    """torch and triton caches key off TMPDIR, not the interpreter, so each leg needs its own cache dir."""
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2)
+    seen: dict[str, set] = {}
+    for call in driven["stub"].papermill:
+        env = call.get("env") or {}
+        for key in (
+            "TORCHINDUCTOR_CACHE_DIR",
+            "TRITON_CACHE_DIR",
+            "TMPDIR",
+            "UNSLOTH_COMPILE_LOCATION",
+        ):
+            assert env.get(key), f"{call['notebook']} has no {key}"
+            seen.setdefault(key, set()).add(env[key])
+    for key, values in seen.items():
+        assert len(values) == len(
+            driven["stub"].papermill
+        ), f"{key} is shared between legs: {sorted(values)}"
+
+
+def test_two_dispatches_can_hold_the_two_kaggle_slots_at_once():
+    """One concurrency group cancels the first pending run, so the slot input must offer exactly two."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    workflow = yaml.safe_load(source)
+    slot = workflow[True]["workflow_dispatch"]["inputs"]["slot"]
+    assert slot["type"] == "choice", slot
+    assert slot["options"] == ["1", "2"], (
+        f"the slot input offers {slot['options']}, so the account could be "
+        f"asked for more than its 2 concurrent sessions"
+    )
+    assert slot.get("default") == "1", slot
+
+    # Both levels: a shared workflow-level group still discards a pending dispatch.
+    for scope, block in (
+        ("workflow", workflow["concurrency"]),
+        ("job", workflow["jobs"]["t4-smoke"]["concurrency"]),
+    ):
+        group = block["group"]
+        assert "inputs.slot" in group, f"{scope}: {group}"
+        # Non-dispatch events must share one slot, or every push gets its own session.
+        assert "'1'" in group, f"{scope}: {group}"
+        assert block["cancel-in-progress"] is False, scope
+
+
+def _build_step_body(source):
+    """Slices by step name: a comment naming build_kernel.py must not move the window."""
+    return source.split("- name: Build the kernel notebooks")[1].split("- name:")[0]
+
+
+def test_the_shared_wheel_build_is_opt_in():
+    """Shared wheels default to False because one measured run could not attribute its gains or losses."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    workflow = yaml.safe_load(source)
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert inputs["shared_wheels"].get("default") is False, inputs["shared_wheels"]
+    build = _build_step_body(source)
+    assert "$SHARED_WHEELS" in build, build
+    assert "'--shared-wheels'" in source
+
+    off = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ALL_LEGS,
+        unsloth_ref = "R",
+        zoo_ref = "R",
+        extra_args = (),
+        per_run_timeout = 60,
+        skip_reference = True,
+    )
+    src = "".join("".join(c["source"]) for c in off["cells"])
+    assert "SHARED_WHEEL_SPECS = ()" in src, (
+        "wheels are off but the kernel still carries specs, so it would spend "
+        "the build time and change nothing"
+    )
+
+
+def test_the_workflow_can_actually_reach_studio_concurrent():
+    """A flag nothing passes is dead code: the workflow input must reach --studio-concurrent end to end."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    workflow = yaml.safe_load(source)
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert "studio_concurrent" in inputs, sorted(inputs)
+    # On by default to take Studio's GPU half off the critical path; the one-card cost is recorded
+    # by the payload (see test_studio_server_flags.py).
+    assert inputs["studio_concurrent"].get("default") is True, inputs["studio_concurrent"]
+    assert 'inputs.studio_concurrent }}" = "false"' in source, (
+        "nothing reads the input as a way to turn sharing off, so a dispatch "
+        "asking for the two-card coverage would silently get the shared shape"
+    )
+
+    build = _build_step_body(source)
+    assert "$STUDIO_CONCURRENT" in build, (
+        "the build command does not interpolate STUDIO_CONCURRENT, so the "
+        "input cannot reach the kernel no matter what it is set to"
+    )
+    assert "inputs.studio_concurrent" in source
+    assert "'--studio-concurrent'" in source or '"--studio-concurrent"' in source
+
+    # The flag the workflow passes must be one the CLI accepts.
+    cli = (CI_DIR / "build_kernel.py").read_text(encoding = "utf-8")
+    assert '"--studio-concurrent"' in cli, "build_kernel.py does not define the flag"
+
+
+def test_the_t4_reporter_is_told_the_leg_count_not_the_payload_count():
+    """The T4 reporter takes the leg count: payloads counts Studio, which this reporter filters out."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    reporter = source.split(".github/scripts/kaggle_t4_ci/report.py")[1].split("- name:")[0]
+    assert "steps.build.outputs.legs" in reporter
+    assert "steps.build.outputs.payloads" not in reporter
+
+
+@pytest.mark.parametrize(
+    ("label", "reporter", "expect_red"),
+    [
+        ("control", "kaggle_t4_ci", True),
+        ("control", "kaggle_studio_ci", False),
+        ("studio-gpu", "kaggle_t4_ci", False),
+        ("studio-gpu", "kaggle_studio_ci", True),
+    ],
+)
+def test_a_failing_payload_only_reddens_the_reporter_that_owns_it(
+    tmp_path, label, reporter, expect_red
+):
+    """Only the reporter owning a failed payload goes red; the launcher's verdict spans two experiments."""
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    reports = [
+        {"label": "control", "passed": label != "control", "steps": []},
+        {"label": "studio-gpu", "passed": label != "studio-gpu", "assertions": []},
+    ]
+    (evidence / "launch_result.json").write_text(
+        json.dumps(
+            {
+                "verdict": "fail",
+                "reason": "1 of 2 payload(s) failed their assertions",
+                "slug": "u/s",
+                "kernel_state": "COMPLETE",
+                "reports": reports,
+            }
+        )
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / ".github" / "scripts" / reporter / "report.py"),
+            "--evidence",
+            str(evidence),
+            "--expect",
+            "1",
+        ],
+        capture_output = True,
+        text = True,
+    )
+    assert (proc.returncode == 1) is expect_red, proc.stdout
+
+
+def test_the_build_step_actually_packs_studio_in():
+    """Build must pass --with-studio, or Studio reads NOT RUN while the job stays green."""
+    source = NOTEBOOK_WORKFLOW.read_text(encoding = "utf-8")
+    build = source.split("- name: Build the kernel notebooks")[1].split("- name:")[0]
+    assert "--with-studio" in build
+    assert "--studio-args" in build
+
+
+def test_the_prefetch_lane_never_takes_a_card(tmp_path):
+    """The prefetch lane never takes a card: holding one would idle it and break the two-lane packing."""
+    hub = _HubStub()
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, prefetch_repos = ("a/big", "b/small"), hub = hub)
+    assert driven["stood_down"] is None
+    assert hub.calls == ["a/big", "b/small"], hub.calls
+    # The prefetch is not a papermill leg, so it cannot have been given CUDA_VISIBLE_DEVICES.
+    assert len(driven["stub"].papermill) == len(ALL_LEGS), driven["stub"].papermill
+    # The summed VRAM on a card must never exceed what it has.
+    for card, peak in driven["stub"].peak_card_gb.items():
+        assert peak <= 13.0, (card, peak, driven["stub"].same_card_overlaps)
+
+
+def test_the_leg_prefetch_does_not_redirect_hf_home(tmp_path):
+    """Prefetch must leave HF_HOME alone: legs read the default cache, and a private root fails silently."""
+    hub = _HubStub()
+    before = os.environ.get("HF_HOME")
+    _drive_packed(tmp_path, ALL_LEGS, gpus = 2, prefetch_repos = ("a/big",), hub = hub)
+    assert hub.hf_home_at_call == [before], hub.hf_home_at_call
+    assert os.environ.get("HF_HOME") == before
+
+
+def test_a_failing_prefetch_does_not_fail_the_kernel(tmp_path):
+    """A failed prefetch must not fail the kernel: the leg downloads the model itself, costing seconds."""
+    hub = _HubStub(fail_for = ("a/big", "b/small"))
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, prefetch_repos = ("a/big", "b/small"), hub = hub)
+    assert driven["stood_down"] is None
+    assert len(driven["stub"].papermill) == len(ALL_LEGS), driven["stub"].papermill
+    assert all(r.get("returncode") == 0 for r in driven["results"].values()), driven["results"]
+
+
+def test_no_prefetch_repos_leaves_the_schedule_exactly_as_it_was(tmp_path):
+    """The lane is opt-in at the call site, and off means OFF: no thread, no
+    huggingface_hub import, no behaviour change for a kernel built without it."""
+    hub = _HubStub()
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, prefetch_repos = (), hub = hub)
+    assert hub.calls == [], hub.calls
+    assert driven["stood_down"] is None
+    assert len(driven["stub"].papermill) == len(ALL_LEGS)
+
+
+def test_the_prefetch_list_matches_the_models_the_legs_actually_load():
+    """Prefetch list must match what legs load after LOAD_REDIRECTS, not the name they request."""
+    from legs import LEGS, LOAD_REDIRECTS, PREFETCH_REPOS
+
+    # The model walk lives in test_prefetch_covers_the_wired_legs.py; this file keeps the
+    # redirect-provenance half.
+    from test_prefetch_covers_the_wired_legs import models_for
+
+    loaded = set()
+    for leg in LEGS.values():
+        loaded |= models_for(leg)
+    stray = sorted(set(PREFETCH_REPOS) - loaded)
+    assert not stray, f"prefetching {stray}, which no leg loads even after LOAD_REDIRECTS"
+
+    # Every LOAD_REDIRECTS entry must be real: either named in a payload source, or citing the
+    # kernel report that measured it (the Qwen remap is derived at load time).
+    sources = "".join(path.read_text(encoding = "utf-8") for path in sorted(SMOKE_DIR.glob("*.py")))
+    legs_src = (Path(build_kernel.__file__).parent / "legs.py").read_text(encoding = "utf-8")
+    for declared, actual in LOAD_REDIRECTS.items():
+        if actual in sources:
+            continue
+        assert re.search(rf"#[^\n]*{re.escape(actual)}", legs_src) or any(
+            actual in line and line.lstrip().startswith("#") for line in legs_src.splitlines()
+        ), (
+            f"LOAD_REDIRECTS says {declared} loads as {actual}, no payload "
+            f"mentions {actual}, and no comment in legs.py cites the run that "
+            f"measured it -- so the redirect is asserted and not observed"
+        )
+    # Qwen first: the small model gates three legs, while gpt-oss serves one slow-starting leg.
+    assert "Qwen" in PREFETCH_REPOS[0], PREFETCH_REPOS
+    assert "gpt-oss" in PREFETCH_REPOS[-1], PREFETCH_REPOS
+
+
+def test_the_generated_prefetch_cell_runs_not_merely_compiles():
+    """The generated prefetch cell must run, not just compile; json.dumps turned None into null."""
+    prefetch = build_kernel._prefetch_builder()
+    hub = _HubStub(hold = 0.0)
+    saved = sys.modules.get("huggingface_hub")
+    sys.modules["huggingface_hub"] = hub
+    try:
+        for hf_home in (None, "/tmp/somewhere"):
+            source = prefetch.prefetch_cell(
+                ["a/b"], hf_home = hf_home, attempt_timeout = 2, total_timeout = 5
+            )
+            exec(compile(source, "<prefetch>", "exec"), {"__name__": "prefetch"})
+    finally:
+        _shared_setup_1(saved)
+    assert hub.calls == ["a/b", "a/b"], hub.calls
+
+
+def test_a_repos_allow_patterns_reach_the_hub_and_a_bare_repo_stays_unfiltered():
+    """Each repo's allow_patterns must reach snapshot_download; a bare repo must stay unfiltered."""
+    prefetch = build_kernel._prefetch_builder()
+    hub = _HubStub(hold = 0.0)
+    saved = sys.modules.get("huggingface_hub")
+    sys.modules["huggingface_hub"] = hub
+    try:
+        source = prefetch.prefetch_cell(
+            [("big/gguf", ["*UD-Q4_K_XL*"]), "small/model"],
+            attempt_timeout = 2,
+            total_timeout = 5,
+        )
+        exec(compile(source, "<prefetch>", "exec"), {"__name__": "prefetch"})
+    finally:
+        _shared_setup_1(saved)
+
+    assert hub.calls == ["big/gguf", "small/model"], hub.calls
+    assert hub.patterns_at_call == [["*UD-Q4_K_XL*"], None], hub.patterns_at_call
+
+
+def test_the_last_prefetch_attempt_falls_back_to_classic_http():
+    """Last attempt sets HF_HUB_DISABLE_XET: retrying a stalling Xet transport just repeats the stall."""
+    prefetch = build_kernel._prefetch_builder()
+    seen: list = []
+
+    class _Recording(_HubStub):
+        def snapshot_download(
+            self,
+            repo_id = None,
+            **kw,
+        ):
+            seen.append(os.environ.get("HF_HUB_DISABLE_XET"))
+            raise RuntimeError("always")
+
+    saved = sys.modules.get("huggingface_hub")
+    before = os.environ.get("HF_HUB_DISABLE_XET")
+    sys.modules["huggingface_hub"] = _Recording(hold = 0.0)
+    try:
+        source = prefetch.prefetch_cell(["a/b"], attempt_timeout = 1, total_timeout = 30)
+        exec(compile(source, "<prefetch>", "exec"), {"__name__": "prefetch"})
+    finally:
+        _shared_setup_1(saved)
+    assert seen[-1] == "1", seen
+    assert seen[:-1] == [None] * (len(seen) - 1), seen
+    assert os.environ.get("HF_HUB_DISABLE_XET") == before
+
+
+def test_the_studio_prefetch_lands_in_studios_own_cache():
+    """Studio prefetch must follow Studio's private HF_HOME; the install inherits it from setup."""
+    studio = build_kernel._studio_builder()
+    notebook = studio.build_payload_notebook(
+        unsloth_ref = "x",
+        repo_url = "https://h/r",
+        payload_args = "--max-steps 8",
+        phase = "install",
+    )
+    sources = ["".join(cell["source"]) for cell in notebook["cells"]]
+    sets_home = [i for i, src in enumerate(sources) if 'os.environ["HF_HOME"]' in src]
+    prefetches = [i for i, src in enumerate(sources) if "KAGGLE_CI_PREFETCH" in src]
+    assert sets_home, "the install phase never exports Studio's HF_HOME"
+    assert prefetches, "the install phase carries no prefetch"
+    assert min(sets_home) < min(prefetches), (
+        f"HF_HOME is exported at cell {min(sets_home)} but the prefetch runs at "
+        f"{min(prefetches)}, so it would warm the image default instead"
+    )
+    assert "_HF_HOME = None" in sources[min(prefetches)], sources[min(prefetches)][:400]
+
+
+def test_the_studio_prefetch_follows_the_dispatched_models():
+    """Studio prefetch follows the dispatched --chat-model, --train-model and --chat-variant inputs."""
+    studio = build_kernel._studio_builder()
+    chat, train = studio._models_from("--chat-model a/b --train-model c/d")
+    assert chat == ("a/b", ["*UD-Q4_K_XL*"]), chat
+    assert train == "c/d", train
+    assert studio._models_from("--chat-model=e/f")[0][0] == "e/f"
+
+    # The filter follows the dispatched variant, not the default.
+    picked, patterns = studio._models_from("--chat-variant Q8_0")[0]
+    assert patterns == ["*Q8_0*"], patterns
+
+    # Wildcards at both ends so split GGUF shards (`...-00001-of-00002.gguf`) also match.
+    assert patterns[0].startswith("*") and patterns[0].endswith("*"), patterns
+
+    defaults = studio._models_from("--max-steps 8")
+    flat = [entry[0] if isinstance(entry, tuple) else entry for entry in defaults]
+    payload = (SMOKE_DIR.parent / "studio_gpu" / "run_studio_gpu.py").read_text(encoding = "utf-8")
+    for flag in ("--chat-model", "--train-model", "--chat-variant"):
+        declared = re.search(rf'ap\.add_argument\("{flag}", default = "([^"]+)"\)', payload)
+        assert declared, f"{flag} default not found in run_studio_gpu.py"
+        if flag == "--chat-variant":
+            assert defaults[0][1] == [f"*{declared.group(1)}*"], defaults[0]
+        else:
+            assert declared.group(1) in flat, (declared.group(1), flat)
+
+
+def test_the_report_shows_what_the_prefetch_achieved(tmp_path):
+    """The number the leg order is arranged around has to be readable without
+    downloading an artifact -- including when it says the lane did not help."""
+    import report as t4_report
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "kernel.log").write_text(
+        'KAGGLE_CI_PREFETCH {"repo": "unsloth/gpt-oss-20b", "ok": true, "seconds": 141.0, '
+        '"download_seconds": 141.0, "bytes": 12000000000, "mb_per_s": 85.1, '
+        '"transport": "auto", "attempts": 1}\n'
+        'KAGGLE_CI_PREFETCH {"repo": "unsloth/Qwen2.5-0.5B-Instruct", "ok": false, '
+        '"seconds": 9.0, "download_seconds": null, "bytes": 0, "mb_per_s": null, '
+        '"transport": "http", "attempts": 3, "error": "nope"}\n',
+        encoding = "utf-8",
+    )
+    lines = "\n".join(t4_report.prefetch_table(evidence))
+    assert "unsloth/gpt-oss-20b" in lines
+    assert "141.0" in lines and "85.1" in lines and "12.0" in lines
+    assert "**NO**" in lines, "a failed prefetch must be visible, not rounded away"
+    assert "fallback" in lines, "a failed prefetch must say what it costs the schedule"
+    # No lane means no section, not a table of zeroes.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "kernel.log").write_text("nothing to see", encoding = "utf-8")
+    assert t4_report.prefetch_table(bare) == []
+
+    # Drive main(): calling the renderer directly passes even if nothing appends its output.
+    (evidence / "launch_result.json").write_text(
+        json.dumps(
+            {
+                "verdict": "pass",
+                "reason": "all 1 payload(s) passed",
+                "slug": "u/s",
+                "kernel_state": "COMPLETE",
+                "reports": [{"label": "control", "passed": True, "steps": []}],
+            }
+        ),
+        encoding = "utf-8",
+    )
+    summary = tmp_path / "summary.md"
+    proc = subprocess.run(
+        [sys.executable, str(CI_DIR / "report.py"), "--evidence", str(evidence), "--expect", "1"],
+        capture_output = True,
+        text = True,
+        env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary)},
+    )
+    assert proc.returncode == 0, proc.stdout
+    rendered = summary.read_text(encoding = "utf-8")
+    assert "model prefetch" in rendered, rendered
+    assert "unsloth/gpt-oss-20b" in rendered, rendered
+
+
+def test_gptoss_never_shares_a_card(tmp_path):
+    """gptoss never shares a card: at 12.78 GB it is alone by VRAM arithmetic, not by a special case."""
+    durations = {f"t4_{n}.ipynb": 0.4 for n in ALL_LEGS}
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, durations = durations)
+    for card, together in driven["stub"].same_card_overlaps:
+        assert "t4_gptoss.ipynb" not in together, (card, together)
+
+
+def test_two_small_legs_do_share_a_card(tmp_path):
+    """Asserts that small legs actually share a card, since the other guards are bounds that a
+    scheduler co-scheduling nothing would also satisfy."""
+    durations = {f"t4_{n}.ipynb": 0.4 for n in ALL_LEGS}
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, durations = durations)
+    assert driven[
+        "stub"
+    ].same_card_overlaps, "no card ever held two legs at once, so the VRAM budget bought nothing"
+    assert max(driven["stub"].peak_card_legs.values()) == 2
+    # The admission ledger must balance, or a leaked reservation surfaces only with a fifth leg.
+    assert driven["card_load"] and all(abs(v) < 1e-9 for v in driven["card_load"].values()), driven[
+        "card_load"
+    ]
+    assert all(v == 0 for v in driven["card_count"].values()), driven["card_count"]
+
+
+def test_the_declared_vram_matches_what_the_legs_reported():
+    """Leg.vram_gb decides card sharing but nothing checks it at runtime, so it must match measured
+    peaks."""
+    measured = json.loads(
+        (Path(__file__).parent / "t4_smoke" / "measured_vram.json").read_text(encoding = "utf-8")
+    )
+    for name, peak in measured["peak_reserved_gb"].items():
+        declared = LEGS[name].vram_gb
+        assert declared >= peak, (
+            f"{name} declares {declared} GB but peaked at {peak} GB, so the "
+            "admission check would let something share a card with it that "
+            "does not fit"
+        )
+        assert declared <= peak + 1.5, (name, declared, peak)
+    assert measured["card_total_gb"] > 13.0, measured
+
+
+def test_studio_waits_for_the_queue_by_default(tmp_path, monkeypatch):
+    """Studio waits for the leg queue by default, keeping both T4s visible; sharing must be opted into."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", AMBIENT_CUDA)
+    durations = {f"t4_{n}.ipynb": 0.4 for n in ALL_LEGS}
+    durations[STUDIO_INSTALL] = 0.1
+    driven = _drive_packed(tmp_path, ALL_LEGS, gpus = 2, studio = STUDIO, durations = durations)
+    calls = {c["notebook"]: c for c in driven["stub"].papermill}
+    assert calls[STUDIO_TEST]["cuda"] == AMBIENT_CUDA, calls[STUDIO_TEST]
+    legs = [
+        (c["notebook"], c["cuda"])
+        for c in driven["stub"].papermill
+        if c["notebook"].startswith("t4_")
+    ]
+    assert len(legs) == len(ALL_LEGS)
+
+
+def test_studio_concurrent_takes_a_card_gptoss_is_not_on(tmp_path):
+    """Studio under --studio-concurrent is pinned to a card and VRAM-checked, never beside gptoss."""
+    driven = _drive_packed(
+        tmp_path,
+        ["gptoss"],
+        gpus = 2,
+        studio = STUDIO,
+        durations = {"t4_gptoss.ipynb": 4.0, STUDIO_INSTALL: 0.05},
+        after_gpu_concurrent = True,
+    )
+    calls = {c["notebook"]: c for c in driven["stub"].papermill}
+    assert STUDIO_TEST in calls, sorted(calls)
+    assert calls[STUDIO_TEST]["cuda"] in ("0", "1"), calls[STUDIO_TEST]
+    assert calls["t4_gptoss.ipynb"]["cuda"] in ("0", "1"), calls["t4_gptoss.ipynb"]
+    assert calls[STUDIO_TEST]["cuda"] != calls["t4_gptoss.ipynb"]["cuda"], (
+        f"Studio was put on the same card as gptoss "
+        f"({calls[STUDIO_TEST]['cuda']}): 12.78 + 2.2 GB on a 13.0 GB budget"
+    )
+    for card, peak in driven["stub"].peak_card_gb.items():
+        assert peak <= 13.0, (card, peak, driven["stub"].same_card_overlaps)
+
+
+def test_studio_concurrent_still_skips_when_its_install_failed(tmp_path):
+    """The concurrent path re-implements the install gate, so a failed install still skips assertions."""
+
+    class _InstallFails(_PackedStub):
+        def run(self, cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            if "papermill" in cmd and STUDIO_INSTALL in " ".join(cmd):
+                self.papermill.append(
+                    {
+                        "notebook": STUDIO_INSTALL,
+                        "cuda": None,
+                        "kernel": None,
+                        "compile_location": None,
+                    }
+                )
+                Path(cmd[cmd.index("papermill") + 2]).write_text("{}", encoding = "utf-8")
+                return types.SimpleNamespace(returncode = 1, stdout = "", stderr = "")
+            return super().run(cmd, **kw)
+
+    driver = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ALL_LEGS,
+        unsloth_ref = "main",
+        zoo_ref = "main",
+        extra_args = (),
+        per_run_timeout = 60,
+        skip_reference = True,
+        studio = STUDIO,
+        after_gpu_concurrent = True,
+    )
+    stub = _InstallFails(gpus = 2, durations = {f"t4_{n}.ipynb": 0.3 for n in ALL_LEGS})
+    stub.root = tmp_path
+    stub.venv_root = tmp_path / "venvs"
+    saved = sys.modules["subprocess"]
+    sys.modules["subprocess"] = stub
+    namespace: dict = {}
+    try:
+        for cell in driver["cells"][:2]:
+            source = (
+                "".join(cell["source"])
+                .replace("/tmp/t4ci_venvs", str(tmp_path / "venvs"))
+                .replace("/kaggle/working", str(tmp_path))
+            )
+            exec(compile(source, "<driver-cell>", "exec"), namespace)
+    finally:
+        sys.modules["subprocess"] = saved
+    results = namespace.get("results") or {}
+    assert STUDIO_TEST in results, sorted(results)
+    assert results[STUDIO_TEST]["returncode"] is None, results[STUDIO_TEST]
+    assert "install lane did not succeed" in results[STUDIO_TEST]["error"]
+    assert STUDIO_TEST not in [c["notebook"] for c in stub.papermill]
+
+
+def test_a_legs_overlay_reaches_its_payload_and_never_carries_torch(tmp_path):
+    """The overlay must reach PYTHONPATH and never carry torch, which would shadow the loaded CUDA torch."""
+    leg = "canary"
+    overlay = ("transformers==4.57.6", "trl~=0.22.0")
+    original = LEGS[leg].overlay
+    object.__setattr__(LEGS[leg], "overlay", overlay)
+    try:
+        stub = _drive_packed(tmp_path, [leg], gpus = 2)["stub"]
+    finally:
+        object.__setattr__(LEGS[leg], "overlay", original)
+
+    installs = [c for c in stub.overlay_installs if "--target" in c]
+    assert installs, "the leg declared an overlay and nothing was installed into one"
+    target = installs[0][installs[0].index("--target") + 1]
+    assert f"overlay_t4_{leg}" in target, target
+
+    installed = " ".join(installs[0]).lower()
+    assert "transformers==4.57.6" in installed, installed
+    assert (
+        "torch==" not in installed
+    ), f"the overlay installed torch, which shadows the base one: {installed}"
+
+    record = [p for p in stub.papermill if p["notebook"] == f"t4_{leg}.ipynb"]
+    assert record, [p["notebook"] for p in stub.papermill]
+    pythonpath = record[0]["env"].get("PYTHONPATH", "")
+    assert target in pythonpath.split(os.pathsep), (
+        f"the overlay was built at {target} but the payload's PYTHONPATH is "
+        f"{pythonpath!r}, so the child would import the base versions"
+    )
+
+
+def test_a_leg_with_no_overlay_gets_no_pythonpath(tmp_path):
+    """A leg with no overlay must get no PYTHONPATH, or the overlay check passes by setting it always."""
+    stub = _drive_packed(tmp_path, ["control"], gpus = 2)["stub"]
+    assert not [
+        c for c in stub.overlay_installs if "--target" in c
+    ], "a leg declaring no overlay had one built for it"
+    record = [p for p in stub.papermill if p["notebook"] == "t4_control.ipynb"]
+    assert record
+    assert "overlay_" not in record[0]["env"].get("PYTHONPATH", "")
+
+
+def test_every_leg_installs_bitsandbytes_and_probes_that_it_imports():
+    """Every leg must install bitsandbytes and probe its import; git-SHA installs omit it."""
+    for name, leg in LEGS.items():
+        flat = [spec for group in leg.install for spec in group]
+        assert any("bitsandbytes" in spec for spec in flat), (
+            f"leg {name!r} never installs bitsandbytes; on the Kaggle image it "
+            f"would fail inside from_pretrained after the model download"
+        )
+        assert "bitsandbytes" in leg.imports, (
+            f"leg {name!r} does not probe bitsandbytes, so a broken or missing "
+            f"copy surfaces minutes later as a model-loading error"
+        )
+
+
+def test_the_inflight_registry_is_private_to_the_test(tmp_path):
+    """A stale registry entry outside the test made the delete-retry tests count an extra slug."""
+    assert launch.INFLIGHT == tmp_path / "logs" / "kaggle_inflight.json"

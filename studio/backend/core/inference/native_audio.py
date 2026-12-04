@@ -14,17 +14,12 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Native Transformers/Diffusers audio generation backends.
-
-This module intentionally has no ML imports at module import time. The worker uses
-``is_native_audio_model`` before choosing its MLX or Unsloth runtime, including on
-Apple Silicon, and imports torch/transformers only after the normal version and
-remote-code security gates have run.
-"""
+"""No ML imports at load; torch/transformers load only after version and remote-code security gates."""
 
 from __future__ import annotations
 
 import gc
+from utils.gpu_memory_events import invalidates_gpu_memory as _invalidates_gpu_memory
 import io
 import json
 import logging
@@ -33,7 +28,7 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -55,7 +50,10 @@ NATIVE_AUDIO_MODEL_TYPES = {
     "minimax_music3": "minimax_music3",
 }
 
-NATIVE_AUDIO_TYPES = frozenset(NATIVE_AUDIO_MODEL_TYPES.values())
+# audio.cpp speech and music models ride the same worker path; their weights run in audiocpp_server.
+from core.inference.audio_cpp_models import AUDIO_CPP_AUDIO_TYPES  # noqa: E402
+
+NATIVE_AUDIO_TYPES = frozenset(NATIVE_AUDIO_MODEL_TYPES.values()) | AUDIO_CPP_AUDIO_TYPES
 REMOTE_CODE_AUDIO_TYPES = frozenset(("moss_tts_local", "moss_tts_nano", "higgs_tts3"))
 PYTHON310_AUDIO_TYPES = frozenset(("higgs_tts2", "higgs_tts3", "minimax_music3"))
 MOSS_LOCAL_CODEC_REPO = "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2"
@@ -92,20 +90,141 @@ def _minimax_lyrics_for_pipeline(lyrics: str) -> str:
     return "\n".join(normalized)
 
 
-_MINIMAX_DOWNLOAD_COMPONENTS = frozenset(
-    (
-        "condition_encoder",
-        "language_model",
-        "rvq_depth_decoder",
-        "scheduler",
-        "tokenizer",
-        "transformer",
-        "vocoder",
-    )
-)
+_MINIMAX_COMPONENT_SPECS = {
+    "condition_encoder": ("diffusers", "MiniMaxMusic3ConditionEncoder", "diffusion_pytorch_model"),
+    "language_model": ("transformers", "Qwen3ForCausalLM", "model"),
+    "rvq_depth_decoder": (
+        "diffusers",
+        "MiniMaxMusic3RVQDepthDecoder",
+        "diffusion_pytorch_model",
+    ),
+    "scheduler": ("diffusers", "FlowMatchEulerDiscreteScheduler", None),
+    "tokenizer": ("transformers", "Qwen2Tokenizer", None),
+    "transformer": (
+        "diffusers",
+        "MiniMaxMusic3Transformer1DModel",
+        "diffusion_pytorch_model",
+    ),
+    "vocoder": ("diffusers", "MiniMaxMusic3Vocoder", "diffusion_pytorch_model"),
+}
+_MINIMAX_DOWNLOAD_COMPONENTS = frozenset(_MINIMAX_COMPONENT_SPECS)
 _MOSS_CONFIG_COMPAT_LOCK = threading.Lock()
 _MOSS_NANO_SAVE_LOCK = threading.Lock()
 _MAX_AUDIO_METADATA_BYTES = 1_000_000
+_MAX_MINIMAX_TOKENIZER_BYTES = 32 * 1024 * 1024
+
+
+def _minimax_component_has_weights(directory: Path, weight_stem: str) -> bool:
+    try:
+        index_path = directory / f"{weight_stem}.safetensors.index.json"
+        indexes = (index_path,) if index_path.is_file() else ()
+    except OSError:
+        return False
+    for index_path in indexes:
+        try:
+            if (
+                index_path.stat().st_size <= 0
+                or index_path.stat().st_size > _MAX_AUDIO_METADATA_BYTES
+            ):
+                continue
+            index = json.loads(index_path.read_text(encoding = "utf-8-sig"))
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                continue
+            shards = set(weight_map.values())
+            if not all(isinstance(shard, str) and shard for shard in shards):
+                continue
+            complete = True
+            for shard in shards:
+                posix = PurePosixPath(shard.replace("\\", "/"))
+                windows = PureWindowsPath(shard)
+                if (
+                    posix.is_absolute()
+                    or ".." in posix.parts
+                    or windows.is_absolute()
+                    or windows.drive
+                    or posix.suffix.lower() != ".safetensors"
+                ):
+                    complete = False
+                    break
+                target = directory.joinpath(*posix.parts)
+                if not target.is_file() or target.stat().st_size <= 0:
+                    complete = False
+                    break
+            if complete:
+                return True
+        except (OSError, TypeError, ValueError, RecursionError):
+            continue
+    if indexes:
+        return False
+    try:
+        weights = directory / f"{weight_stem}.safetensors"
+        return weights.is_file() and weights.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def higgs_tts2_codec_local_complete(codec_path: str) -> bool:
+    try:
+        root = Path(codec_path).expanduser()
+        if root.is_file():
+            root = root.parent
+        config = _read_local_audio_metadata(root, "config.json", reject_oversized = True)
+        return str(
+            config.get("model_type") or ""
+        ).lower() == "higgs_audio_v2_tokenizer" and _minimax_component_has_weights(root, "model")
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def minimax_music3_local_components_complete(model_path) -> bool:
+    try:
+        root = Path(model_path).expanduser()
+        if root.is_file():
+            root = root.parent
+        index = _read_local_audio_metadata(root, "modular_model_index.json")
+        for component in _MINIMAX_DOWNLOAD_COMPONENTS:
+            entry = index.get(component)
+            expected_library, expected_class, weight_stem = _MINIMAX_COMPONENT_SPECS[component]
+            metadata = (
+                next(
+                    (part for part in entry if isinstance(part, dict)),
+                    None,
+                )
+                if isinstance(entry, list)
+                else None
+            )
+            if (
+                not isinstance(entry, list)
+                or len(entry) < 3
+                or entry[:2] != [expected_library, expected_class]
+                or not isinstance(metadata, dict)
+                or metadata.get("subfolder") != component
+            ):
+                return False
+            directory = root / component
+            if weight_stem is not None:
+                if not _read_local_audio_metadata(directory, "config.json", reject_oversized = True):
+                    return False
+                if not _minimax_component_has_weights(directory, weight_stem):
+                    return False
+            elif component == "scheduler":
+                if not _read_local_audio_metadata(
+                    directory, "scheduler_config.json", reject_oversized = True
+                ):
+                    return False
+            elif not _read_local_audio_metadata(
+                directory, "tokenizer_config.json", reject_oversized = True
+            ) or not _read_local_audio_metadata(
+                directory,
+                "tokenizer.json",
+                reject_oversized = True,
+                max_bytes = _MAX_MINIMAX_TOKENIZER_BYTES,
+            ):
+                return False
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 class _AudioMetadataTooLarge(ValueError):
@@ -117,16 +236,17 @@ def _read_local_audio_metadata(
     filename: str,
     *,
     reject_oversized: bool = False,
+    max_bytes: int = _MAX_AUDIO_METADATA_BYTES,
 ) -> dict[str, Any]:
     metadata_path = path / filename
     if not metadata_path.is_file():
         return {}
     with metadata_path.open("rb") as handle:
-        raw = handle.read(_MAX_AUDIO_METADATA_BYTES + 1)
-    if len(raw) > _MAX_AUDIO_METADATA_BYTES:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         if reject_oversized:
             raise _AudioMetadataTooLarge(
-                f"{filename} exceeds the {_MAX_AUDIO_METADATA_BYTES}-byte security inspection limit."
+                f"{filename} exceeds the {max_bytes}-byte security inspection limit."
             )
         return {}
     value = json.loads(raw.decode("utf-8-sig"))
@@ -227,6 +347,39 @@ def _higgs_tts3_codec_target(model_name: str, hf_token: Optional[str] = None) ->
     return HIGGS_TTS3_CODEC_REPO
 
 
+def _moss_local_audio_tokenizer_target(
+    model_name: str, hf_token: Optional[str] = None
+) -> Optional[str]:
+    """The codec ``audio_tokenizer_config.json`` names; the processor loads it by itself."""
+    audio_tokenizer_config = _read_audio_metadata(
+        model_name, "audio_tokenizer_config.json", hf_token, reject_oversized = True
+    )
+    candidate = audio_tokenizer_config.get("audio_tokenizer_name_or_path")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate.strip()
+    return None
+
+
+_CURATED_AUDIO_COMPANIONS = frozenset(
+    repo for repos in NATIVE_AUDIO_COMPANION_REPOS.values() for repo in repos
+)
+
+
+def _companion_adapter_base(companion: str, hf_token: Optional[str] = None) -> Optional[str]:
+    """The base ``from_pretrained`` loads in place of a companion that is a PEFT adapter."""
+    if companion in _CURATED_AUDIO_COMPANIONS:
+        return None
+    local = Path(companion).expanduser()
+    if local.is_dir() and (local / "config.json").is_file():
+        # Transformers only swaps a local folder for its base when it has no config.json.
+        return None
+    adapter_config = _read_audio_metadata(
+        companion, "adapter_config.json", hf_token, reject_oversized = True
+    )
+    base = adapter_config.get("base_model_name_or_path")
+    return base.strip() if isinstance(base, str) and base.strip() else None
+
+
 def native_audio_type_from_local_path(model_name: str) -> Optional[str]:
     """Recognize a local native-audio checkpoint from bounded metadata files."""
     normalized = str(model_name or "").strip()
@@ -257,15 +410,31 @@ def _native_audio_type(model_name: str) -> Optional[str]:
     curated = NATIVE_AUDIO_MODEL_IDS.get(normalized.lower())
     if curated:
         return curated
+    audio_cpp_type = audio_cpp_audio_type(normalized)
+    if audio_cpp_type:
+        return audio_cpp_type
     return native_audio_type_from_local_path(normalized)
 
 
-def is_native_audio_model(model_name: str) -> bool:
-    """Whether ``model_name`` belongs in the portable native-audio worker.
+def audio_cpp_audio_type(model_name: str) -> Optional[str]:
+    """Looks only at umbrella, legacy or already-resolved ids, so ordinary model names cost nothing."""
+    from core.inference.audio_cpp_models import looks_like_audio_cpp, resolve
 
-    Curated Hub IDs are answered without network access. Local checkpoints are
-    recognized from small metadata files; model weights are not opened.
-    """
+    if not looks_like_audio_cpp(model_name):
+        return None
+    try:
+        model = resolve(model_name, network = False)
+    except Exception:  # noqa: BLE001 - a probe never fails its caller
+        return None
+    return model.audio_type if model is not None else None
+
+
+def is_audio_cpp_audio_model(model_name: str) -> bool:
+    return audio_cpp_audio_type(model_name) is not None
+
+
+def is_native_audio_model(model_name: str) -> bool:
+    """Curated Hub ids need no network, and local checkpoints are judged from metadata, never weights."""
     return _native_audio_type(model_name) is not None
 
 
@@ -275,16 +444,44 @@ def native_audio_security_targets(
     hf_token: Optional[str] = None,
 ) -> list[str]:
     """Repositories whose code or weights are loaded for this audio model."""
+    from core.inference.audio_cpp_models import AUDIO_CPP_AUDIO_TYPES, looks_like_audio_cpp, repo_of
+
+    if audio_type in AUDIO_CPP_AUDIO_TYPES or looks_like_audio_cpp(model_name):
+        # An umbrella id names a subfolder; the weights, and so the scan, belong to the repo that holds it.
+        return [repo_of(model_name) or model_name]
     targets = [model_name]
     resolved_type = audio_type or _native_audio_type(model_name)
     if resolved_type == "moss_tts_local":
         targets.append(_moss_local_codec_target(model_name, hf_token))
+        audio_tokenizer = _moss_local_audio_tokenizer_target(model_name, hf_token)
+        if audio_tokenizer and audio_tokenizer not in targets:
+            targets.append(audio_tokenizer)
     elif resolved_type == "higgs_tts2":
         targets.append(_higgs_tts2_codec_target(model_name, hf_token))
     elif resolved_type == "higgs_tts3":
         targets.append(_higgs_tts3_codec_target(model_name, hf_token))
     else:
         targets.extend(NATIVE_AUDIO_COMPANION_REPOS.get(resolved_type, ()))
+    from utils.datasets.remote_images import is_network_share
+
+    # Hub repo ids only: touching a share makes Windows sign in to its host (NTLM); a local folder is the user's own.
+    hub_named = not Path(str(model_name).strip()).expanduser().exists()
+
+    def _refuse_share(target: str) -> str:
+        if hub_named and is_network_share(target):
+            raise ValueError(
+                f"{model_name} names a companion model on a network share ({target!r}). "
+                "Download it and load the model from a local folder instead."
+            )
+        return target
+
+    for companion in targets[1:]:
+        _refuse_share(companion)
+    # A companion that is only an adapter loads its base instead, so the gates must see that base.
+    for companion in targets[1:]:
+        base = _companion_adapter_base(companion, hf_token)
+        if base and base not in targets:
+            targets.append(_refuse_share(base))
     return targets
 
 
@@ -341,16 +538,7 @@ def native_audio_kv_memory_gb(
 
 
 def _moss_transformers5_config_compat(codec_source: str, token_kwargs: dict[str, Any]) -> None:
-    """Import a MOSS codec config with the pre-Transformers-5 subclass contract.
-
-    Transformers 5 turns every ``PreTrainedConfig`` subclass into a dataclass.
-    The published MOSS codec configs have required fields (including
-    ``sampling_rate``) after inherited default fields, which Python dataclasses
-    reject before any model weights are read. The remote configs already own
-    their constructors, so briefly suppressing only that automatic conversion
-    restores the contract they were published against. The base hook is always
-    restored before the actual model load begins.
-    """
+    """Turns off Transformers 5 dataclass conversion for MOSS configs, which put required fields after defaults; restore the base hook before model load"""
     import transformers
 
     try:
@@ -538,21 +726,47 @@ def _native_audio_repo_files(
     return required
 
 
-def native_audio_download_plan(model_name: str, hf_token: Optional[str] = None) -> dict[str, Any]:
-    """Return uncached Hub files for an Audio-page TTS load.
+_GGUF_FLOAT_LABEL = re.compile(r"(?:^|[-_.])(fp(?:8|16|32))$")
+_GGUF_BPW = re.compile(r"-\d+(?:\.\d+)?bpw")
 
-    Native models add their companion codec repositories and MiniMax excludes
-    legacy weights its modular index never references. Other TTS repositories
-    use a full snapshot, matching Chat's safe generic fallback.
-    """
+
+def _gguf_quants(siblings: list[Any]) -> dict[str, set[str]]:
+    """Quant labels per GGUF model, parsed like the Hub: split parts count once, mmproj never, a codec/VAE is its own model."""
+    from hub.utils.gguf import _gguf_stem, quant_token_with_bpw
+
+    models: dict[str, set[str]] = {}
+    for sibling in siblings:
+        path = str(getattr(sibling, "rfilename", "")).strip().replace("\\", "/")
+        if not path.lower().endswith(".gguf") or "mmproj" in path.lower():
+            continue
+        stem = _gguf_stem(path).lower()
+        quant = (quant_token_with_bpw(path) or "").lower()
+        if not quant and (floating := _GGUF_FLOAT_LABEL.search(stem)):
+            quant = floating.group(1)
+        token, model = _GGUF_BPW.sub("", quant), _GGUF_BPW.sub("", stem)
+        at = model.rfind(token) if token else -1
+        if at >= 0:
+            model = model[:at] + model[at + len(token) :]
+        models.setdefault(model.strip("-_."), set()).add(quant)
+    return models
+
+
+def native_audio_download_plan(model_name: str, hf_token: Optional[str] = None) -> dict[str, Any]:
+    """Native models add companion codec repos, and MiniMax skips legacy weights its index never names."""
     normalized = str(model_name or "").strip()
     if not normalized:
         raise ValueError("A model repository is required.")
+    from core.inference.audio_cpp_models import looks_like_audio_cpp
+
+    if looks_like_audio_cpp(normalized):
+        raise ValueError(
+            "This is a GGUF model: download it as a GGUF variant from the model picker or the Model Hub."
+        )
     local_checkpoint = Path(normalized).expanduser().exists()
     audio_type = _native_audio_type(normalized)
     if audio_type in PYTHON310_AUDIO_TYPES and sys.version_info < (3, 10):
         family = "Higgs TTS" if audio_type.startswith("higgs_") else "MiniMax Music 3"
-        raise ValueError(f"{family} requires Python 3.10 or newer in Studio.")
+        raise ValueError(f"{family} requires Python 3.10 or newer in Unsloth.")
     if local_checkpoint and audio_type is None:
         return {
             "entries": [],
@@ -585,6 +799,14 @@ def native_audio_download_plan(model_name: str, hf_token: Optional[str] = None) 
         )
         if not siblings:
             raise ValueError(f"{repo_id} does not publish files required by its audio loader.")
+        # No audio loader names this repo, so its plan is every file: for a multi-quant GGUF repo, every quant.
+        # Refused even beside a checkpoint: ModelConfig.from_identifier loads a GGUF from such a repo, not the checkpoint.
+        if audio_type is None and any(
+            len(quants) > 1 for quants in _gguf_quants(siblings).values()
+        ):
+            raise ValueError(
+                f"{repo_id} publishes several GGUF quants: pick one of its GGUF files instead of downloading all of them."
+            )
         revision = str(getattr(info, "sha", "") or "") or None
         missing_files = []
         missing_bytes = 0
@@ -671,10 +893,15 @@ def _as_wav_bytes(audio, sample_rate: int) -> bytes:
 class NativeAudioBackend:
     """One-model backend for the five curated native audio architectures."""
 
-    def __init__(self) -> None:
+    def __init__(self, device_preference: Optional[str] = None) -> None:
         import torch
 
-        if torch.cuda.is_available():
+        from core.inference.audio_device import audio_device_forces_cpu
+
+        self.device_preference = device_preference
+        if audio_device_forces_cpu(device_preference):
+            self.device = "cpu"
+        elif torch.cuda.is_available():
             self.device = "cuda"
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             self.device = "xpu"
@@ -688,7 +915,9 @@ class NativeAudioBackend:
         self.loading_models: set[str] = set()
 
     @staticmethod
-    def _token_kwargs(hf_token: Optional[str]) -> dict[str, str]:
+    def _token_kwargs(hf_token: Optional[str] | bool) -> dict[str, str | bool]:
+        if hf_token is False:
+            return {"token": False}
         token = str(hf_token or "").strip()
         return {"token": token} if token else {}
 
@@ -696,8 +925,12 @@ class NativeAudioBackend:
         import torch
 
         if self.device == "cuda":
-            if getattr(torch.version, "hip", None):
-                supports_bf16 = torch.cuda.is_bf16_supported()
+            from .rocm_bf16 import is_rocm_torch, rocm_bf16_supported
+            if is_rocm_torch(torch):
+                try:
+                    supports_bf16 = rocm_bf16_supported(torch)
+                except Exception:
+                    supports_bf16 = False
             else:
                 try:
                     major, _minor = torch.cuda.get_device_capability()
@@ -772,6 +1005,7 @@ class NativeAudioBackend:
         torch.backends.cuda.enable_math_sdp(True)
         torch.backends.cuda.enable_cudnn_sdp(False)
 
+    @_invalidates_gpu_memory("audio load")
     def load_model(
         self,
         config,
@@ -798,6 +1032,14 @@ class NativeAudioBackend:
                 "multi-GPU sharding is not supported yet."
             )
         if audio_type == "minimax_music3" and self.device != "cuda":
+            # Chosen, not missing: the generic message sends users hunting for a card.
+            from core.inference.audio_device import audio_device_forces_cpu
+            if audio_device_forces_cpu(self.device_preference):
+                raise RuntimeError(
+                    "MiniMax Music 3 cannot be loaded into CPU RAM: its official local "
+                    "runtime requires an NVIDIA CUDA GPU. Set the audio device back to "
+                    "Auto (or GPU) to load this model."
+                )
             raise RuntimeError(
                 "MiniMax Music 3 currently requires an NVIDIA CUDA GPU in its official "
                 "local runtime. It is not available on CPU, Apple Silicon, AMD, or Intel XPU."
@@ -810,7 +1052,7 @@ class NativeAudioBackend:
                     "its official local runtime does not support AMD ROCm."
                 )
         if audio_type == "minimax_music3" and sys.version_info < (3, 10):
-            raise RuntimeError("MiniMax Music 3 requires Python 3.10 or newer in Studio.")
+            raise RuntimeError("MiniMax Music 3 requires Python 3.10 or newer in Unsloth.")
 
         if model_name in self.models:
             self.active_model_name = model_name
@@ -893,6 +1135,14 @@ class NativeAudioBackend:
     def _load_moss_nano(
         self, entry: dict[str, Any], source: str, hf_token: Optional[str], trust_remote_code: bool
     ) -> None:
+        # Read the guard's sentinel, not sys.platform: the env var overrides the platform default.
+        if "sentencepiece" in sys.modules and sys.modules["sentencepiece"] is None:
+            raise RuntimeError(
+                "MOSS-TTS-Nano requires SentencePiece, which is disabled in this Unsloth "
+                "process. Restart Unsloth with UNSLOTH_DISABLE_SENTENCEPIECE=0 to enable "
+                "its native tokenizer."
+            )
+
         from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
         token_kwargs = self._token_kwargs(hf_token)
@@ -959,8 +1209,11 @@ class NativeAudioBackend:
         from diffusers import ModularPipeline
 
         token_kwargs = self._token_kwargs(hf_token)
-        pipeline = ModularPipeline.from_pretrained(source, **token_kwargs)
-        pipeline.load_components(
+        pipeline = ModularPipeline.from_pretrained(source, trust_remote_code = False, **token_kwargs)
+        from .diffusion_component_fetch import load_components_strict
+
+        load_components_strict(
+            pipeline,
             pretrained_model_name_or_path = source,
             dtype = self._dtype(),
             **token_kwargs,
@@ -1306,6 +1559,7 @@ class NativeAudioBackend:
                 cancel_hook.remove()
         return audio, entry["sample_rate"]
 
+    @_invalidates_gpu_memory("audio unload")
     def unload_model(self, model_name: str) -> bool:
         entry = self.models.pop(model_name, None)
         if entry is not None:

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import type { DownloadKind } from "../download-manager/constants";
+import { downloadInventoryHintKind } from "../download-manager/download-manager-types";
 import type { CachedInventoryRow, LocalInventoryRow } from "./types";
 
 function repoFormatKey(
@@ -16,6 +18,49 @@ function repoFormatKey(
 
 function repoKey(repoId: string | null | undefined): string | null {
   return repoId?.trim().toLowerCase() || null;
+}
+
+export type PartialFormatFamily = "gguf" | "model";
+
+function partialFormatFamily(
+  modelFormat: CachedInventoryRow["modelFormat"],
+): PartialFormatFamily | null {
+  if (modelFormat === "unknown") return null;
+  return modelFormat === "gguf" ? "gguf" : "model";
+}
+
+/**
+ * Family an unclassified partial row can be proven to belong to, or null. An absent transport
+ * does not mean GGUF: snapshot partials without a marker report none too.
+ */
+export function provenUnknownPartialFamily(
+  row: Pick<CachedInventoryRow | LocalInventoryRow, "partialTransport">,
+): PartialFormatFamily | null {
+  return row.partialTransport ? "model" : null;
+}
+
+function addPartialFormatFamily(
+  familiesByRepo: Map<string, Set<PartialFormatFamily>>,
+  repoId: string | null | undefined,
+  modelFormat: CachedInventoryRow["modelFormat"],
+): void {
+  const repo = repoKey(repoId);
+  const family = partialFormatFamily(modelFormat);
+  if (!repo || !family) return;
+  const families = familiesByRepo.get(repo) ?? new Set<PartialFormatFamily>();
+  families.add(family);
+  familiesByRepo.set(repo, families);
+}
+
+function knownFamiliesMatchUnknownRow(
+  row: Pick<CachedInventoryRow | LocalInventoryRow, "partialTransport" | "partial">,
+  families: ReadonlySet<PartialFormatFamily> | undefined,
+): boolean {
+  if (!families?.size) return false;
+  if (families.size > 1) return true;
+  // A complete row has no transport, so any known family shadows it.
+  if (!row.partial) return true;
+  return families.has(row.partialTransport ? "model" : "gguf");
 }
 
 export function findCompleteHfCacheLocalRow(
@@ -34,6 +79,62 @@ export function findCompleteHfCacheLocalRow(
         repoFormatKey(row.repoId, row.modelFormat) === key,
     ) ?? null
   );
+}
+
+export function activeDownloadRepoKeys(
+  jobs: readonly {
+    kind?: DownloadKind;
+    repoId: string;
+    variant?: string | null;
+    inventoryKind?: "model" | "gguf";
+    state: string;
+  }[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (const job of jobs) {
+    if (job.state !== "running" && job.state !== "cancelling") continue;
+    const key = repoKey(job.repoId);
+    if (!key) continue;
+    keys.add(key);
+    const hint = job.kind
+      ? downloadInventoryHintKind(job.kind, job.variant ?? null, job.inventoryKind)
+      : null;
+    if (hint === "gguf" || hint === "model") {
+      keys.add(`${key}\0${hint}`);
+    } else {
+      keys.add(`${key}\0gguf`);
+      keys.add(`${key}\0model`);
+    }
+  }
+  return keys;
+}
+
+// Returns `rows` itself when nothing changes, so memoized consumers keep their identity.
+export function markDownloadingRows<
+  T extends {
+    partial?: boolean;
+    downloading?: boolean;
+    modelFormat?: CachedInventoryRow["modelFormat"];
+  },
+>(
+  rows: T[],
+  getRepoId: (row: T) => string | null | undefined,
+  downloadingRepoKeys: ReadonlySet<string>,
+): T[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    const key = repoKey(getRepoId(row));
+    const family = row.modelFormat ? partialFormatFamily(row.modelFormat) : null;
+    const downloading = Boolean(
+      row.partial &&
+        key &&
+        downloadingRepoKeys.has(family ? `${key}\0${family}` : key),
+    );
+    if (Boolean(row.downloading) === downloading) return row;
+    changed = true;
+    return { ...row, downloading };
+  });
+  return changed ? next : rows;
 }
 
 export function partialSetFromRows<T extends { partial?: boolean }>(
@@ -101,27 +202,37 @@ export function dedupeSameSourceHubCacheRows({
   localRows: LocalInventoryRow[];
 } {
   const uniqueCachedRows = dedupeCachedRows(cachedRows);
-  const completeCachedRepos = new Set<string>();
-  const partialGgufRepos = new Set<string>();
+  const completeCachedFormatFamilies = new Map<
+    string,
+    Set<PartialFormatFamily>
+  >();
+  const partialFormatFamilies = new Map<string, Set<PartialFormatFamily>>();
   for (const row of uniqueCachedRows) {
-    if (row.partial && row.modelFormat === "gguf") {
-      const repo = repoKey(row.repoId);
-      if (repo) partialGgufRepos.add(repo);
+    if (row.partial && row.modelFormat !== "unknown") {
+      addPartialFormatFamily(
+        partialFormatFamilies,
+        row.repoId,
+        row.modelFormat,
+      );
     }
     if (row.partial) {
       continue;
     }
-    const repo = repoKey(row.repoId);
-    if (repo) {
-      completeCachedRepos.add(repo);
-    }
+    addPartialFormatFamily(
+      completeCachedFormatFamilies,
+      row.repoId,
+      row.modelFormat,
+    );
   }
 
   const completeHfCacheLocalKeys = new Set<string>();
   for (const row of localRows) {
-    if (row.partial && row.modelFormat === "gguf") {
-      const repo = repoKey(row.repoId);
-      if (repo) partialGgufRepos.add(repo);
+    if (row.partial && row.modelFormat !== "unknown") {
+      addPartialFormatFamily(
+        partialFormatFamilies,
+        row.repoId,
+        row.modelFormat,
+      );
     }
     if (row.source !== "hf_cache" || row.partial) {
       continue;
@@ -139,7 +250,7 @@ export function dedupeSameSourceHubCacheRows({
       !row.liveDownload &&
       row.modelFormat === "unknown" &&
       repo &&
-      partialGgufRepos.has(repo)
+      knownFamiliesMatchUnknownRow(row, partialFormatFamilies.get(repo))
     ) {
       return false;
     }
@@ -168,14 +279,17 @@ export function dedupeSameSourceHubCacheRows({
         row.partial &&
         row.modelFormat === "unknown" &&
         repo &&
-        partialGgufRepos.has(repo)
+        knownFamiliesMatchUnknownRow(row, partialFormatFamilies.get(repo))
       ) {
         return false;
       }
       if (
         row.modelFormat === "unknown" &&
         repo &&
-        completeCachedRepos.has(repo)
+        knownFamiliesMatchUnknownRow(
+          row,
+          completeCachedFormatFamilies.get(repo),
+        )
       ) {
         return false;
       }

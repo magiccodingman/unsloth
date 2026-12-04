@@ -5,20 +5,27 @@
 
 from __future__ import annotations
 
+
 import json
+import os
 import asyncio
+import contextvars
+import functools
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from pathlib import Path
 from typing import NamedTuple, Optional
 
 from loggers import get_logger
+from utils.scan_memo import in_scan_memo
 
 from hub.schemas.inventory import ModelFormat
 from hub.utils import inventory_scan as hf_cache_scan
 from hub.utils import download_manifest, download_registry
 from hub.utils.hf_cache_state import snapshot_selection_key
+from hub.utils.host_paths import scrub_paths
 from hub.utils.snapshot_filters import (
     snapshot_download_blob_hashes,
     snapshot_download_size,
@@ -26,6 +33,7 @@ from hub.utils.snapshot_filters import (
 from hub.services.models.common import (
     _capabilities_for_format,
     _classify_non_gguf_model_format,
+    _diffusers_pipeline_artifact_kind,
     _gguf_variant_state_summary,
     _is_adapter_weight_name,
     _is_checkpoint_weight_name,
@@ -41,17 +49,16 @@ from hub.services.models.common import (
     _runtime_for_format,
 )
 
-# Imported at module scope (not inside the per-repo scan loop) so a broken
-# import surfaces at startup instead of silently emptying the inventory: the
-# scan loop swallows per-repo exceptions and would drop every repo. Lives under
-# ``utils`` (not ``utils.models``) to avoid the eager model-config/checkpoint
-# imports in ``utils/models/__init__.py``.
+# Imported at module scope so a broken import surfaces at startup instead of silently emptying the inventory: the scan loop swallows per-repo exceptions. Lives under utils, not utils.models, to avoid the eager model-config imports in utils/models/__init__.py.
 from utils.paths.path_utils import is_appledouble_metadata
 from utils.audio_tokens import detect_local_tts_audio_type
 from utils.hidden_models import (
+    is_audio_cpp_repo_id,
     is_curated_stt_repo_id,
     is_curated_tts_repo_id,
+    is_decision_api_model,
     is_hidden_model,
+    is_selected_embedder,
 )
 
 logger = get_logger(__name__)
@@ -76,15 +83,32 @@ _cached_inventory_flights: dict[
     tuple[asyncio.AbstractEventLoop, tuple[str, int]], asyncio.Task[list[dict]]
 ] = {}
 
-# Retrying a superseded scan is only worth it while invalidations are occasional;
-# past this the endpoint has to answer instead of restarting the walk forever.
+# Own pool: on the default executor a cold walk queued every asyncio.to_thread caller (#14038).
+_CACHED_INVENTORY_POOL = ThreadPoolExecutor(
+    max_workers = 2, thread_name_prefix = "cached-inventory-scan"
+)
+
+
+async def _inventory_scan_thread(fn, /, *args):
+    """``asyncio.to_thread`` on the inventory pool, context variables carried along."""
+    loop = asyncio.get_running_loop()
+    call = functools.partial(contextvars.copy_context().run, fn, *args)
+    return await loop.run_in_executor(_CACHED_INVENTORY_POOL, call)
+
+
+# Retrying a superseded scan is only worth it while invalidations are occasional; past this the endpoint has to answer instead of restarting the walk forever.
 _INVENTORY_SCAN_MAX_ATTEMPTS = 8
 # Last scan per inventory name that confirmed its epoch, served when the cap is hit.
 _last_confirmed_inventory: dict[str, list[dict]] = {}
 
-# Identity for a cached file with no HF blob (Windows without Developer Mode: hf
-# moves the blob into snapshots/ and leaves blobs/ empty).
+# Identity for a cached file with no HF blob: on Windows without Developer Mode hf moves the blob into snapshots/ and leaves blobs/ empty.
 _LOCAL_SIZE_IDENTITY_PREFIX = "size:"
+
+
+def _account_access():
+    """Imported on use: the CLI reads this inventory without FastAPI, which account_access needs."""
+    from hub.services.models import account_access
+    return account_access
 
 
 def get_repo_snapshot_metadata_cached(
@@ -134,8 +158,96 @@ def get_repo_snapshot_metadata_cached(
     return total, blob_hashes
 
 
+_mlx_plan_cache: OrderedDict = OrderedDict()
+
+
+def _cached_mlx_siblings(repo_id):
+    from huggingface_hub.hf_api import RepoSibling
+
+    # The raw tree retains LFS SHA256s, not just Git pointer IDs.
+    from huggingface_hub._tree_cache import read_tree_cache
+    from hub.utils.hf_cache_state import preferred_repo_cache_dirs
+
+    for entry in preferred_repo_cache_dirs("model", repo_id):
+        snapshot = hf_cache_scan.default_ref_snapshot(entry)
+        tree = read_tree_cache(str(entry), snapshot.name) if snapshot is not None else None
+        if tree:
+            return [
+                RepoSibling(rfilename = path, size = item.size, blob_id = item.lfs_sha256 or item.blob_id)
+                for path, item in tree.items()
+            ]
+    return []
+
+
+def get_mlx_load_plan_cached(repo_id: str, hf_token: Optional[str] = None):
+    from hub.utils.snapshot_filters import blob_hashes_for_siblings, mlx_load_siblings
+    from huggingface_hub import HfApi
+
+    key = (repo_id, hf_cache_scan.token_fingerprint(hf_token))
+    with _repo_size_cache_lock:
+        cached = _mlx_plan_cache.get(key)
+        if cached is not None and time.monotonic() - cached[1] < _REPO_SIZE_POS_TTL:
+            _mlx_plan_cache.move_to_end(key)
+            return cached[0]
+    try:
+        siblings = (
+            HfApi(token = hf_token)
+            .model_info(
+                repo_id,
+                files_metadata = True,
+                timeout = _MODEL_METADATA_TIMEOUT_SECONDS,
+            )
+            .siblings
+        )
+    except Exception:
+        try:
+            siblings = _cached_mlx_siblings(repo_id)
+        except Exception:
+            siblings = []
+    siblings = mlx_load_siblings(siblings)
+    files = tuple(
+        download_manifest.ExpectedFile(
+            path = item.rfilename,
+            size = int(item.size or 0),
+            sha256 = getattr(getattr(item, "lfs", None), "sha256", None),
+        )
+        for item in siblings
+    )
+    plan = (sum(file.size for file in files), blob_hashes_for_siblings(siblings), files)
+    if not siblings and cached is not None:
+        plan = cached[0]
+    with _repo_size_cache_lock:
+        _mlx_plan_cache[key] = (plan, time.monotonic())
+        _mlx_plan_cache.move_to_end(key)
+        while len(_mlx_plan_cache) > _REPO_SIZE_CACHE_MAX:
+            _mlx_plan_cache.popitem(last = False)
+    return plan
+
+
 def all_hf_cache_scans():
     return hf_cache_scan.all_hf_cache_scans()
+
+
+def _blob_key(file_obj, fallback: str) -> str:
+    """Key existing files by inode: no-symlink snapshot paths are their own blob_path, and reuse hard links them."""
+    blob_path = getattr(file_obj, "blob_path", None)
+    if not blob_path:
+        return fallback
+    try:
+        st = Path(blob_path).stat()
+    except OSError:
+        return str(blob_path)
+    return f"inode:{st.st_dev}:{st.st_ino}" if st.st_ino else str(blob_path)
+
+
+def repo_unique_size_bytes(repo_info) -> int:
+    """Every file across revisions, each stored copy counted once (see ``_blob_key``)."""
+    unique: dict[str, int] = {}
+    for revision in repo_info.revisions:
+        rev_id = getattr(revision, "commit_hash", None) or str(id(revision))
+        for f in cached_repo_files(revision):
+            unique[_blob_key(f, f"{rev_id}:{f.file_name}")] = int(f.size_on_disk or 0)
+    return sum(unique.values())
 
 
 def _repo_gguf_size_bytes(repo_info) -> int:
@@ -147,12 +259,7 @@ def _repo_gguf_size_bytes(repo_info) -> int:
             # Snapshot-relative: only the directory marks an MTP/ drafter as a companion.
             name = _cached_repo_file_name(f)
             if _is_main_gguf_filename(name):
-                blob_path = getattr(f, "blob_path", None)
-                size = f.size_on_disk or 0
-                if blob_path:
-                    unique_blobs[str(blob_path)] = size
-                else:
-                    unique_blobs[f"{rev_id}:{name}"] = size
+                unique_blobs[_blob_key(f, f"{rev_id}:{name}")] = f.size_on_disk or 0
     return sum(unique_blobs.values())
 
 
@@ -187,9 +294,7 @@ def _repo_gguf_last_modified(repo_info) -> float:
 
 
 def _repo_has_mmproj(repo_info) -> bool:
-    # An mmproj file only makes a repo vision-capable when it is an actual GGUF
-    # projector; a non-GGUF sidecar (e.g. mmproj_config.json) does not, and the
-    # runtime's projector detection is GGUF-only.
+    # Only an actual GGUF projector makes a repo vision-capable; a non-GGUF sidecar (e.g. mmproj_config.json) does not, and the runtime's projector detection is GGUF-only.
     return any(
         _is_gguf_filename(f.file_name) and _is_mmproj_filename(f.file_name)
         for revision in repo_info.revisions
@@ -212,13 +317,7 @@ def _cached_repo_file_name(file_obj) -> str:
 
 
 def cached_repo_files(revision) -> list:
-    """``revision.files`` without the Finder metadata companions.
-
-    Every classification below reads these by name, and a "._" companion carries the described
-    file's own name, so it answers each one the way the real file does.
-    """
-    # The "._" name is on the snapshot entry, the bytes are in the content-addressed blob whose
-    # own name carries no prefix -- but the entry is a symlink to it, so one open reads both.
+    """``revision.files`` without the Finder metadata companions. Every classification below reads these by name, and a "._" companion carries the described file's own name, so it answers each one the way the real file does."""
     return [
         f
         for f in getattr(revision, "files", ()) or ()
@@ -227,49 +326,31 @@ def cached_repo_files(revision) -> list:
 
 
 def _is_real_cache_blob(blob: Optional[Path], repo_dir: Optional[Path]) -> bool:
-    """True only for a real cache blob at ``<repo_dir>/blobs/<etag>``.
-
-    A no-symlink ``snapshots/`` file (name is the filename, not an etag) or a
-    repo's own ``blobs/`` subdir is not the cache blob store.
-    """
+    """True only for a real cache blob at ``<repo_dir>/blobs/<etag>``. A no-symlink ``snapshots/`` file (name is the filename, not an etag) or a repo's own ``blobs/`` subdir is not the cache blob store."""
     if blob is None or repo_dir is None:
         return False
     try:
-        return blob.parent.resolve(strict = False) == (repo_dir / "blobs").resolve(strict = False)
+        parent = blob.parent.resolve(strict = False)
+        store = (repo_dir / "blobs").resolve(strict = False)
+        return parent == store or parent.samefile(store)
     except OSError:
         return False
 
 
 def _cached_blob_hash(blob_path, repo_path = None) -> Optional[str]:
-    """The cache blob hash (etag) for a cached file, or None when there is no blob.
-
-    Only a real blob under the repo's ``blobs/`` dir has name == hash; a moved
-    no-symlink ``snapshots/`` file is "no blob", so the caller uses a size identity.
-    """
+    """The cache blob hash (etag) for a cached file, or None when there is no blob. Only a real blob under the repo's ``blobs/`` dir has name == hash; a moved no-symlink ``snapshots/`` file is "no blob", so the caller uses a size identity."""
     path = Path(blob_path)
     repo_dir = Path(repo_path) if repo_path is not None else None
     return path.name if _is_real_cache_blob(path, repo_dir) else None
 
 
 def local_size_identity(size: int) -> str:
-    """Identity for a cached file whose blob hash is unknowable: its size.
-
-    Re-hashing multi-GB GGUFs on the inventory hot path is not viable, and a
-    ``size:`` token never collides with a hex hash.
-    """
+    """Identity for a cached file whose blob hash is unknowable: its size. Re-hashing multi-GB GGUFs on the inventory hot path is not viable, and a ``size:`` token never collides with a hex hash."""
     return f"{_LOCAL_SIZE_IDENTITY_PREFIX}{int(size)}"
 
 
 def _repo_gguf_blob_map(repo_info, *, include_companions: bool = False) -> dict[str, set[str]]:
-    """Map each cached GGUF file's repo-relative name to the SET of its local
-    identities across all revisions.
-
-    An identity is the file's blob hash, or a size identity when the cache holds no
-    blob (Windows without Developer Mode). BOTH old and new revision blobs are kept
-    (a set), so the diff treats the file as current when the remote ``main`` blob is
-    in any cached revision. Main GGUF only by default; update checks opt into
-    companions to compare a shared mmproj/MTP blob too.
-    """
+    """Map each cached GGUF file's repo-relative name to the SET of its local identities across all revisions. An identity is the file's blob hash, or a size identity when the cache holds no blob (Windows without Developer Mode). BOTH old and new revision blobs are kept (a set), so the diff treats the file as current when the remote ``main`` blob is in any cached revision. Main GGUF only by default; update checks opt into companions to compare a shared mmproj/MTP blob too."""
     blob_map: dict[str, set[str]] = {}
     repo_path = getattr(repo_info, "repo_path", None)
     for revision in repo_info.revisions:
@@ -308,11 +389,7 @@ def _prefer_cache_row(candidate: dict, existing: Optional[dict]) -> bool:
 
 
 class _LoadIdentity(NamedTuple):
-    """A row's load target and the directory it lands in.
-
-    *load_snapshot* is not always ``Path(load_id)``: a *load_id* left as the repo id resolves
-    through ``refs/main``, so the row describes THAT snapshot.
-    """
+    """A row's load target and the directory it lands in. *load_snapshot* is not always ``Path(load_id)``: a *load_id* left as the repo id resolves through ``refs/main``, so the row describes THAT snapshot."""
 
     load_id: str
     active_cache: bool
@@ -327,13 +404,7 @@ def _resolve_load_identity(
     active_hub_cache: Optional[Path] = None,
     payload_snapshots: Optional[frozenset[str]] = None,
 ) -> _LoadIdentity:
-    """Single answer to "what will this row load, and from which directory".
-
-    The partial flag, the metadata probe and the load id must agree on one directory, so resolve it
-    once here. *snapshot_path* becomes the load identity whenever the repo id will not resolve, so
-    pass a snapshot holding this row's payload, not merely the newest. *payload_snapshots* is every
-    snapshot that does; None means the caller does not track them, so *snapshot_path* is trusted.
-    """
+    """Single answer to "what will this row load, and from which directory". The partial flag, the metadata probe and the load id must agree on one directory, so resolve it once here. *snapshot_path* becomes the load identity whenever the repo id will not resolve, so pass a snapshot holding this row's payload, not merely the newest. *payload_snapshots* is every snapshot that does; None means the caller does not track them, so *snapshot_path* is trusted."""
     load_id = repo_id
     active_cache = True
     if repo_path is not None:
@@ -349,7 +420,6 @@ def _resolve_load_identity(
         except (OSError, RuntimeError, ValueError):
             active_cache = False
             load_id = str(snapshot_path or repo_path)
-    # Only pin a snapshot known to hold the payload; the newest may be unusable.
     default_snapshot: Optional[Path] = None
     if (
         load_id == repo_id
@@ -372,7 +442,6 @@ def _resolve_load_identity(
             )
         ):
             load_id = str(snapshot_path)
-    # Keeping the repo id lets refs/main decide, possibly an older payload snapshot.
     load_snapshot = (default_snapshot or snapshot_path) if load_id == repo_id else snapshot_path
     return _LoadIdentity(load_id, active_cache, load_snapshot)
 
@@ -395,12 +464,7 @@ def _cache_inventory_fields(
     stt_only: bool = False,
     tts_only: bool = False,
 ) -> dict:
-    """Load identity plus the capability block for one cache row.
-
-    The SOLE producer of a row's ``capabilities``: every flag is derived from the snapshot this row
-    describes, so add new flags here rather than patching them on afterwards. *identity* is accepted
-    already resolved so it cannot be resolved twice to different answers.
-    """
+    """Load identity plus the capability block for one cache row. The SOLE producer of a row's ``capabilities``: every flag is derived from the snapshot this row describes, so add new flags here rather than patching them on afterwards. *identity* is accepted already resolved so it cannot be resolved twice to different answers."""
     if identity is None:
         identity = _resolve_load_identity(
             repo_id,
@@ -409,8 +473,7 @@ def _cache_inventory_fields(
             active_hub_cache = active_hub_cache,
             payload_snapshots = payload_snapshots,
         )
-    # The directory this row loads from: the non-GGUF scan passes only
-    # *identity*, so snapshot_path alone classified nothing.
+    # The directory this row loads from: the non-GGUF scan passes only identity, so snapshot_path alone classified nothing.
     classify_snapshot = identity.load_snapshot or snapshot_path
     can_chat_override = None
     if classify_snapshot is not None:
@@ -425,35 +488,24 @@ def _cache_inventory_fields(
         requires_variant = requires_variant,
         # cached encoders classify their config; adapters classify the selected snapshot's exact base.
         can_chat_override = can_chat_override,
+        gguf_path = (gguf_snapshot or classify_snapshot) if model_format == "gguf" else None,
     ).model_dump()
-    # The loader's companion search never leaves the quants' snapshot.
     if model_format == "gguf" and (
         hf_cache_scan.snapshot_has_gguf_projector(gguf_snapshot)
         if gguf_snapshot is not None
         else repo_info is not None and _repo_has_mmproj(repo_info)
     ):
         capabilities["supports_vision"] = True
-    # Qwen3-ASR's required mmproj is an audio projector, not a vision
-    # projector. Curated STT rows are visible only to task-scoped consumers and
-    # must never become eligible for chat auto-load.
-    # ``stt_only`` covers any repo whose config sniffs as Whisper, curated or not: a
-    # third-party checkpoint or a user's own fine-tune is just as unchattable, and can_chat
-    # is what auto-load and the chat picker filter on, neither of which looks at the task.
-    if stt_only or is_curated_stt_repo_id(repo_id):
+    # Qwen3-ASR's required mmproj is an audio projector, not a vision one, and stt_only covers any repo whose config sniffs as Whisper, curated or not: a third-party checkpoint or a user's own fine-tune is just as unchattable. can_chat is what auto-load and the chat picker filter on, neither of which looks at the task, so task-scoping alone would leave curated STT rows eligible for chat auto-load.
+    if stt_only or is_curated_stt_repo_id(repo_id) or is_audio_cpp_repo_id(repo_id):
         capabilities["supports_vision"] = False
         capabilities["can_chat"] = False
-    # Same rule for the speech-emitting half of the Audio page. The codec probe in
-    # _local_transformers_can_chat covers uncurated safetensors copies; native audio
-    # architectures are also passed explicitly. A GGUF repo ships no tokenizer_config
-    # to probe, so the curated ids answer for those.
+    # The codec probe covers uncurated safetensors copies and native audio architectures are passed explicitly; a GGUF repo ships no tokenizer_config to probe, so the curated ids answer for those.
     if tts_only or is_curated_tts_repo_id(repo_id):
         capabilities["can_chat"] = False
     if hidden_infra:
         capabilities["can_chat"] = False
-    # A VAE / text-encoder mirror holds no language model, so it cannot chat whatever its weight
-    # format says. Set HERE rather than left to the row's companion flag alone: startup auto-load
-    # filters on capabilities.can_chat (isChattableCachedRepo), not on that flag, so a row that
-    # only carried the flag was still auto-loadable as a chat model.
+    # A VAE / text-encoder mirror holds no language model. Set HERE rather than left to the row's companion flag alone: startup auto-load filters on capabilities.can_chat, not on that flag.
     if companion:
         capabilities["can_chat"] = False
     return {
@@ -472,19 +524,12 @@ def invalidate_hf_cache_scans() -> None:
 
 
 def _is_hidden_infra_repo(*values: str | None) -> bool:
-    """True for infra-only repos (the RAG embedder and the llama.cpp install
-    validation probe) that are cached as a side effect of Unsloth itself and are
-    not usable chat models."""
+    """True for infra-only repos (the RAG embedder, the llama.cpp install validation probe, Decision API models) that are cached as a side effect of Unsloth itself and are not usable chat models."""
     return is_hidden_model(*values)
 
 
 def _cached_row_companion(repo_id: str, snapshot: Optional[Path] = None) -> bool:
-    """Whether this row is infrastructure for another load, not a checkpoint.
-
-    Same classifier the models API uses. The chat picker is backed by THIS endpoint, so a flag set
-    only on the legacy route arrives as undefined here and the filter never fires -- the same trap
-    ``single_file`` fell into below. Best-effort: a classification failure never hides a row.
-    """
+    """Whether this row is infrastructure for another load, not a checkpoint. Same classifier the models API uses. The chat picker is backed by THIS endpoint, so a flag set only on the legacy route arrives as undefined here and the filter never fires, the same trap ``single_file`` fell into below. Best-effort: a classification failure never hides a row."""
     try:
         from core.inference.diffusion_families import sd_cpp_companion_only_repo_ids
 
@@ -502,9 +547,7 @@ def _cached_row_companion(repo_id: str, snapshot: Optional[Path] = None) -> bool
         if normalized in native_companions:
             return True
 
-        # MOSS Local may name a different compatible tokenizer in its processor
-        # config. Classify the codec architecture too, so that dynamically
-        # resolved companion cannot surface as a chat checkpoint after download.
+        # MOSS Local may name a different compatible tokenizer, so classify the codec architecture too or that dynamically resolved companion surfaces as a chat checkpoint.
         config = _read_json_object(snapshot / "config.json") if snapshot is not None else {}
         model_type = str(config.get("model_type") or "").strip().lower()
         if model_type in {
@@ -524,20 +567,27 @@ def _cached_row_companion(repo_id: str, snapshot: Optional[Path] = None) -> bool
         return False
 
 
+_AUDIO_ONLY_GGUF_TASKS = frozenset(
+    {
+        "text-to-speech",
+        "text-to-audio",
+        "automatic-speech-recognition",
+        "audio-to-audio",
+        # Foreign ASR GGUFs (parakeet.cpp): not chat, and no Unsloth page can load them (#16273).
+        "speech-recognition-unsupported",
+    }
+)
+
+
 def _cached_row_task(
     repo_info,
     *,
     gguf: bool,
     selected: Optional[Path] = None,
 ) -> Optional[str]:
-    """Pipeline task for a cached row, from the same classifiers the models API uses.
-
-    The Images/Video pickers filter On Device rows on this and the chat picker routes a diffusion
-    pick by it, so a row that arrives without one is dropped from those lists entirely.
-    """
+    """Pipeline task for a cached row, from the same classifiers the models API uses. The Images/Video pickers filter On Device rows on this and the chat picker routes a diffusion pick by it, so a row that arrives without one is dropped from those lists entirely."""
     try:
-        # Module-qualified: rebinding these names here re-points a load that resolved to
-        # routes.models before the move, which verify_import_hoist.py blocks.
+        # Module-qualified: rebinding these names re-points a load that resolved to routes.models before the move, which verify_import_hoist.py blocks.
         from hub.services.models import catalog_classification
         return (
             catalog_classification._repo_gguf_task(repo_info, selected)
@@ -581,18 +631,12 @@ def _scan_cached_gguf(
             active_hub_cache = active_hub_cache,
         )
     except Exception as e:
-        # Symmetric with _scan_cached_models below. The index is built once for the
-        # whole scan and outside the per-repository try, so one malformed repo
-        # identity anywhere in the cache took the endpoint with it: a cache
-        # directory name holding a byte the filesystem encoding cannot decode
-        # arrives as a lone surrogate, hashing it for the repo key raises, and
-        # /api/hub/cached-gguf answers 500 with every valid row hidden. Falling
-        # back to the per-repo reads this replaced costs speed on a broken cache
-        # and nothing else.
-        logger.warning("Could not build shared cached-GGUF state index: %s", e)
+        # The index is built once for the whole scan and outside the per-repository try, so one undecodable cache directory name, hashed for the repo key, answered 500 with every valid row hidden.
+        logger.warning("Could not build shared cached-GGUF state index: %s", scrub_paths(e))
         variant_states = None
 
     seen_lower: dict[str, dict] = {}
+    repo_cache_roots: dict[str, set[Path]] = {}
     for hf_cache in cache_scans:
         for repo_info in hf_cache.repos:
             try:
@@ -621,21 +665,21 @@ def _scan_cached_gguf(
                     str(repo_path),
                     str(snapshot_path) if snapshot_path is not None else None,
                 )
-                is_curated_stt = is_curated_stt_repo_id(repo_id)
-                # Hide infra repos unless the user downloaded a variant via
-                # the Hub; variant state only exists for user downloads. Exact
-                # curated STT repos are still emitted as management rows and
-                # the frontend's task allowlist keeps them out of Chat.
-                if is_hidden_infra and not is_curated_stt and not has_variant_state:
+                is_curated_stt = is_curated_stt_repo_id(repo_id) or is_audio_cpp_repo_id(repo_id)
+                # Hide infra repos unless the user downloaded a variant (variant state only exists for user downloads); curated STT, Decision API and Settings-picked embedder repos stay as management rows.
+                if (
+                    is_hidden_infra
+                    and not is_curated_stt
+                    and not has_variant_state
+                    and not is_decision_api_model(repo_id)
+                    and not is_selected_embedder(repo_id)
+                ):
                     continue
                 if total_size == 0 and not has_variant_state:
                     continue
                 # Must run after the skips above and before the partial walk it scopes.
                 gguf_snapshot, gguf_payload_snapshots = _repo_gguf_payload_snapshots(repo_info)
-                # Resolved before the row is classified, not inside _cache_inventory_fields
-                # below: a load_id left as the repo id resolves through refs/main, which can
-                # name an older revision than the newest payload snapshot. Classifying the
-                # newest then described a revision the load never reads.
+                # Resolved before the row is classified: a load_id left as the repo id resolves through refs/main, which can name an older revision than the newest payload snapshot.
                 gguf_identity = _resolve_load_identity(
                     repo_id,
                     repo_path = repo_path,
@@ -660,28 +704,46 @@ def _scan_cached_gguf(
                     selected = gguf_identity.load_snapshot or gguf_snapshot,
                 )
                 row_audio_type = None
-                if row_task == "text-to-speech":
+                row_audio_workflows = None
+                if row_task in ("text-to-speech", "audio-to-audio"):
                     try:
                         from hub.services.models import catalog_classification
+
                         row_audio_type = catalog_classification._repo_gguf_audio_type(
                             repo_info, gguf_identity.load_snapshot or gguf_snapshot
                         )
+                        if row_task == "audio-to-audio" and row_audio_type != "audiocpp_sep":
+                            row_audio_type = None
+                        if row_audio_type in ("audiocpp_tts", "audiocpp_sep"):
+                            row_audio_workflows = catalog_classification._gguf_path_audio_workflows(
+                                gguf_identity.load_snapshot
+                                or gguf_snapshot
+                                or Path(repo_info.repo_path),
+                                (repo_id,),
+                            )
                     except Exception:
                         pass
+                row_size = max(total_size, variant_state_size)
+                # An artifact mirror's diffusers folders IN THIS ROOT are listed nowhere else (see
+                # _scan_cached_models), and this row's whole-repo delete removes them, so the row counts them. A copy
+                # in another root is that root's own companion row: a delete is scoped to one cache root, so counting
+                # it here would promise bytes this row's delete never frees.
+                if _hosts_artifacts(repo_id):
+                    row_size += artifact_folder_bytes(repo_path)
                 row = {
                     "repo_id": repo_id,
-                    "size_bytes": max(total_size, variant_state_size),
+                    "size_bytes": row_size,
                     "cache_path": str(repo_info.repo_path),
                     "task": row_task,
                     "audio_type": row_audio_type,
                     "partial": partial,
-                    # A marker-only sibling moves neither size nor mtime.
                     "has_variant_state": has_variant_state,
-                    # GGUF row-level transport is ambiguous (variants may differ);
-                    # per-variant detail lives on GgufVariantDetail.
+                    # GGUF row-level transport is ambiguous, since variants may differ; per-variant detail lives on GgufVariantDetail.
                     "partial_transport": None,
                     "partial_resumable": False,
                 }
+                if row_audio_workflows is not None:
+                    row["audio_workflows"] = row_audio_workflows
                 last_modified = max(last_modified, (existing or {}).get("last_modified", 0.0))
                 if last_modified > 0:
                     row["last_modified"] = last_modified
@@ -695,26 +757,98 @@ def _scan_cached_gguf(
                         partial = bool(row["partial"]),
                         requires_variant = True,
                         payload_snapshots = gguf_payload_snapshots,
-                        # Same identity the task was classified on, so the two cannot disagree.
                         identity = gguf_identity,
-                        # Scopes the row's vision flag to one directory.
                         gguf_snapshot = gguf_snapshot,
                         repo_info = repo_info,
-                        # Visible infra variants remain management-only.
                         hidden_infra = is_hidden_infra,
-                        tts_only = row_task == "text-to-speech",
+                        # Only the audio runtime serves these, standalone repos included (Yue2, MiniMax).
+                        tts_only = row_task in _AUDIO_ONLY_GGUF_TASKS,
                     )
                 )
-                # Only the winning cache root loads, so the loser's vision flag must not carry over.
+                # refs/main can be stale; only multi-root repos need repo-wide resolution.
+                repo_cache_roots.setdefault(key, set()).add(repo_path.parent)
                 if _prefer_cache_row(row, existing):
                     seen_lower[key] = row
                 elif last_modified > existing.get("last_modified", 0.0):
                     existing["last_modified"] = last_modified
             except Exception as e:
                 repo_label = getattr(repo_info, "repo_id", "<unknown>")
-                logger.warning(f"Skipping cached GGUF repo {repo_label}: {e}")
+                logger.warning("Skipping cached GGUF repo %s: %s", repo_label, scrub_paths(e))
                 continue
-    return sorted(seen_lower.values(), key = lambda c: c["repo_id"])
+    from hub.utils.gguf_sources import CHAT_GGUF_TASKS
+
+    for key, row in seen_lower.items():
+        if (
+            len(repo_cache_roots.get(key, ())) > 1
+            and not row["partial"]
+            and row["task"] in CHAT_GGUF_TASKS
+        ):
+            row["load_id"] = row["repo_id"]
+    rows = list(seen_lower.values())
+    umbrella = next((row for row in rows if is_audio_cpp_repo_id(row["repo_id"])), None)
+    if umbrella is not None:
+        rows.extend(_umbrella_folder_rows(umbrella, cache_scans, active_hub_cache))
+    return sorted(rows, key = lambda c: c["repo_id"])
+
+
+def _umbrella_folder_rows(umbrella: dict, cache_scans, active_hub_cache) -> list[dict]:
+    """One row per downloaded folder of the audio.cpp umbrella repo, so an Audio page can list its own
+    models On Device. Flagged ``umbrella_folder``: the Model Hub keeps managing the repo as one row."""
+    try:
+        from core.inference import audio_cpp_models as acm
+
+        active = Path(active_hub_cache).resolve(strict = False)
+        repo_info = next(
+            (
+                repo
+                for scan in cache_scans
+                for repo in scan.repos
+                if str(repo.repo_type) == "model"
+                and is_audio_cpp_repo_id(repo.repo_id)
+                and Path(repo.repo_path).parent.resolve(strict = False) == active
+            ),
+            None,
+        )
+        if repo_info is None:
+            return []
+        sizes: dict[str, int] = {}
+        seen_blobs: set[str] = set()
+        for rev in repo_info.revisions:
+            for f in rev.files:
+                try:
+                    folder = Path(f.file_path).relative_to(rev.snapshot_path).parts[0]
+                except (ValueError, IndexError):
+                    continue
+                blob = str(getattr(f, "blob_path", "") or f.file_path)
+                if blob in seen_blobs:
+                    continue
+                seen_blobs.add(blob)
+                sizes[folder.lower()] = sizes.get(folder.lower(), 0) + (f.size_on_disk or 0)
+        rows: dict[str, dict] = {}
+        for model in acm.downloaded_models():
+            # A companion with no page of its own (the forced aligner) stays under the repo row.
+            if not acm.is_umbrella_id(model.id) or not model.workflows or model.id.lower() in rows:
+                continue
+            row = {
+                **umbrella,
+                "repo_id": model.id,
+                "load_id": model.id,
+                "inventory_id": _local_inventory_id("cache", "gguf", model.id),
+                "cache_path": str(repo_info.repo_path),
+                "size_bytes": sizes.get(model.folder.lower(), 0),
+                "task": model.hub_task,
+                "audio_type": model.audio_type,
+                "audio_workflows": list(model.workflows),
+                "partial": False,
+                "has_variant_state": False,
+                "capabilities": {**umbrella["capabilities"], "can_chat": False},
+                "umbrella_folder": True,
+            }
+            rows[model.id.lower()] = row
+        return list(rows.values())
+    except Exception as e:  # noqa: BLE001 - never hide the umbrella row itself
+        logger.warning("Could not list audio.cpp folder rows: %s", scrub_paths(e))
+        return []
 
 
 class _CacheSourceChanged(RuntimeError):
@@ -729,9 +863,7 @@ def _scan_cached_inventory_snapshot(scanner, expected_epoch: int) -> list[dict]:
     if hf_cache_scan.hf_cache_scans_epoch() != expected_epoch:
         raise _CacheSourceChanged
     rows = scanner(cache_scans = cache_scans, active_hub_cache = active_hub_cache)
-    # The walk itself takes seconds, so a delete or a finished download landing
-    # during it supersedes these rows just as surely as one landing before it:
-    # without this a repo deleted mid-scan is still listed in the response.
+    # The walk itself takes seconds, so a delete or finished download landing during it supersedes these rows as surely as one landing before it: without this a repo deleted mid-scan is still listed in the response.
     if hf_cache_scan.hf_cache_scans_epoch() != expected_epoch:
         raise _CacheSourceChanged
     return rows
@@ -744,7 +876,7 @@ async def _shared_cached_inventory_scan(name: str, scanner) -> _CachedInventoryS
             rows = await hf_cache_scan.shared_scan(
                 _cached_inventory_flights,
                 (name, epoch),
-                lambda expected_epoch = epoch: asyncio.to_thread(
+                lambda expected_epoch = epoch: _inventory_scan_thread(
                     _scan_cached_inventory_snapshot, scanner, expected_epoch
                 ),
             )
@@ -752,9 +884,7 @@ async def _shared_cached_inventory_scan(name: str, scanner) -> _CachedInventoryS
             continue
         _last_confirmed_inventory[name] = rows
         return _CachedInventoryScan(rows, True)
-    # Invalidations are arriving faster than the walk completes, so no scan will
-    # confirm as current. Answer with the last one that did rather than spin a
-    # full cache walk per epoch forever.
+    # Invalidations are arriving faster than the walk completes, so answer with the last scan that confirmed rather than spin a full cache walk per epoch forever.
     logger.warning(
         "Cached %s inventory kept racing cache invalidations; serving the last confirmed scan",
         name,
@@ -762,11 +892,17 @@ async def _shared_cached_inventory_scan(name: str, scanner) -> _CachedInventoryS
     return _CachedInventoryScan(_last_confirmed_inventory.get(name, []), False)
 
 
+@in_scan_memo
 async def list_cached_gguf_response(hf_token: Optional[str] = None):
     """List GGUF repos downloaded to HF cache, legacy Unsloth cache, and HF default cache."""
     try:
         scan = await _shared_cached_inventory_scan("gguf", _scan_cached_gguf)
-        return {"cached": scan.rows, "scan_confirmed": scan.confirmed}
+        rows = (
+            await asyncio.to_thread(_account_access().filter_model_rows, scan.rows)
+            if _account_access().managed_account()
+            else scan.rows
+        )
+        return {"cached": rows, "scan_confirmed": scan.confirmed}
     except Exception as e:
         from fastapi import HTTPException
         logger.error(
@@ -800,11 +936,7 @@ _PAYLOAD_FLAGS = (
 
 
 def _newest_snapshot_dir(candidates) -> Optional[Path]:
-    """Newest of *candidates*, or None when there are none.
-
-    Ordered by ``snapshot_selection_key``, shared with ``latest_snapshot_dir`` and
-    ``iter_hf_cache_snapshots`` so every consumer agrees; mtime alone left frozenset ties unbroken.
-    """
+    """Newest of *candidates*, or None when there are none. Ordered by ``snapshot_selection_key``, shared with ``latest_snapshot_dir`` and ``iter_hf_cache_snapshots`` so every consumer agrees; mtime alone left frozenset ties unbroken."""
     paths = [Path(candidate) for candidate in candidates]
     if not paths:
         return None
@@ -828,12 +960,7 @@ def _resolved_snapshot_ids(candidates) -> frozenset[str]:
 
 
 def _repo_gguf_payload_snapshots(repo_info) -> tuple[Optional[Path], frozenset[str]]:
-    """Snapshot dirs a GGUF load can actually use, plus the newest of them.
-
-    Size sums quants over every revision but variant resolution reads only the ``load_id`` directory,
-    so they must agree or an advertised quant resolves to nothing. Prefer a snapshot holding a whole
-    quant (a mixed one counts; the lister trims to the completed subset), else any primary GGUF.
-    """
+    """Snapshot dirs a GGUF load can actually use, plus the newest of them. Size sums quants over every revision but variant resolution reads only the ``load_id`` directory, so they must agree or an advertised quant resolves to nothing. Prefer a snapshot holding a whole quant (a mixed one counts; the lister trims to the completed subset), else any primary GGUF."""
     # Snapshot-relative: only the directory marks an ``MTP/`` drafter as a companion.
     with_gguf = [
         snapshot
@@ -863,9 +990,8 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
     def _record_blob(
         target: dict[str, tuple[int, float]], file_obj, rev_id: str, file_name: str
     ) -> None:
-        blob_path = getattr(file_obj, "blob_path", None)
         size = int(file_obj.size_on_disk or 0)
-        key = str(blob_path) if blob_path else f"{rev_id}:{file_name}"
+        key = _blob_key(file_obj, f"{rev_id}:{file_name}")
         value = (size, _blob_mtime(file_obj))
         target[key] = value
         all_weight_blobs[key] = value
@@ -879,7 +1005,6 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
             name = lower.replace("\\", "/").rsplit("/", 1)[-1]
             if _is_gguf_filename(lower):
                 continue
-            # Configs are opened by exact name at the snapshot root: probed below, not here.
             if name in ("config.json", "adapter_config.json"):
                 continue
             is_adapter = _is_adapter_weight_name(name)
@@ -907,15 +1032,9 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
         if snapshot is not None:
             for config_name, key in (
                 ("config.json", "has_config"),
-                # A diffusers pipeline's root manifest, which plays exactly the role config.json
-                # plays for transformers: from_pretrained reads it at the snapshot root to learn
-                # the component layout. Without it here no pure pipeline snapshot could classify
-                # (real repos ship model_index.json and per-component configs, never a root
-                # config.json), payload_snapshots came back empty, and every cached diffusion base
-                # pipeline was force-flagged partial and dropped from the On Device lists.
+                # model_index.json plays for a diffusers pipeline the role config.json plays for transformers: without it no pure pipeline snapshot could classify, and every cached diffusion base was force-flagged partial and dropped from On Device.
                 ("model_index.json", "has_config"),
-                # Modular Diffusers pipelines use this root manifest instead. Saved or custom
-                # modular snapshots may omit both conventional root manifests.
+                # Modular Diffusers pipelines use this root manifest instead, and saved or custom modular snapshots may omit both.
                 ("modular_model_index.json", "has_config"),
                 ("adapter_config.json", "has_adapter_config"),
             ):
@@ -934,9 +1053,7 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
     )
 
     def _revisions_of(fmt: str) -> tuple[list, list]:
-        # Weights pool across revisions, so the pinned snapshot must classify alone; trusted=False
-        # because from_pretrained needs config.json in that one directory. Filename classification
-        # also matches torn revisions, so the whole ones are tracked separately.
+        # Weights pool across revisions, so the pinned snapshot must classify alone; trusted=False because from_pretrained needs config.json in that one directory.
         snapshots = [
             snapshot
             for snapshot, flags in revision_flags
@@ -948,9 +1065,7 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
 
     payload_snapshots, complete = _revisions_of(model_format)
     if not complete:
-        # The repo-wide flags are OR-ed across revisions, so they can name a format whose every
-        # revision is torn while another format has a whole one sitting right there. Load what
-        # loads: an interrupted safetensors attempt must not hide a complete checkpoint.
+        # The repo-wide flags are OR-ed across revisions, so they can name a format whose every revision is torn while another format has a whole one: an interrupted safetensors attempt must not hide a complete checkpoint.
         for candidate in ("safetensors", "checkpoint", "adapter"):
             if candidate == model_format:
                 continue
@@ -1008,9 +1123,92 @@ def _is_whisper_model_config(config: object) -> bool:
     )
 
 
+def _is_mlx_stt_model_config(config: object) -> bool:
+    try:
+        from core.inference.stt_mlx import is_mlx_stt_config
+        return is_mlx_stt_config(config)
+    except Exception:  # noqa: BLE001 -- a classification failure never hides a row
+        return False
+
+
+def _ships_custom_code(snapshot: Path) -> bool:
+    try:
+        from core.inference.stt_mlx import ships_custom_code
+        return ships_custom_code(snapshot)
+    except Exception:  # noqa: BLE001 -- unreadable: dictation refuses it at load anyway
+        return True
+
+
+# Snapshot READMEs are immutable blobs and yaml.safe_load is pure Python (ms per card), so the
+# listing keeps the fields it reads per stat key. A file within the settle window is not kept: a
+# coarse filesystem clock can give a rewrite identical timestamps (same rule as #16320).
+_CARD_FIELDS: "OrderedDict[str, tuple[tuple, tuple]]" = OrderedDict()
+_CARD_FIELDS_MAX = 4096
+_CARD_FIELDS_SETTLE_NS = 2_000_000_000
+_CARD_FIELDS_LOCK = threading.Lock()
+
+
+def _stat_key(path: Path) -> Optional[tuple]:
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _clean_card_fields(card: dict) -> tuple:
+    fields = []
+    for name in ("pipeline_tag", "library_name"):
+        value = card.get(name)
+        if isinstance(value, str) and value.strip():
+            fields.append((name, value.strip()))
+    tags = card.get("tags")
+    if isinstance(tags, list):
+        clean_tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()]
+        if clean_tags:
+            fields.append(("tags", tuple(clean_tags)))
+    return tuple(fields)
+
+
+def _model_card_fields(path: Path) -> dict:
+    key = _stat_key(path)
+    cache_id = str(path)
+    if key is not None:
+        with _CARD_FIELDS_LOCK:
+            entry = _CARD_FIELDS.get(cache_id)
+            if entry is not None and entry[0] == key:
+                _CARD_FIELDS.move_to_end(cache_id)
+                return _fields_dict(entry[1])
+    fields = _clean_card_fields(_read_model_card_frontmatter(path))
+    if (
+        key is not None
+        and time.time_ns() - max(key[3], key[4]) > _CARD_FIELDS_SETTLE_NS
+        and _stat_key(path) == key
+    ):
+        with _CARD_FIELDS_LOCK:
+            _CARD_FIELDS[cache_id] = (key, fields)
+            _CARD_FIELDS.move_to_end(cache_id)
+            while len(_CARD_FIELDS) > _CARD_FIELDS_MAX:
+                _CARD_FIELDS.popitem(last = False)
+    return _fields_dict(fields)
+
+
+def _fields_dict(fields: tuple) -> dict:
+    return {name: list(value) if name == "tags" else value for name, value in fields}
+
+
+# A card's front matter sits at its top; the README itself is the publisher's and can be any size.
+_CARD_READ_MAX_BYTES = 2 * 1024 * 1024
+
+
 def _read_model_card_frontmatter(path: Path) -> dict:
     try:
-        text = path.read_text(encoding = "utf-8")
+        with open(path, "rb") as handle:
+            raw = handle.read(_CARD_READ_MAX_BYTES + 1)
+        if len(raw) > _CARD_READ_MAX_BYTES:
+            # Whole lines only, so a cut multibyte character cannot fail the decode.
+            raw = raw[: raw.rfind(b"\n", 0, _CARD_READ_MAX_BYTES) + 1]
+        text = raw.decode("utf-8")
     except Exception:
         return {}
     lines = text.splitlines()
@@ -1032,7 +1230,6 @@ def _read_model_card_frontmatter(path: Path) -> dict:
 
 
 def _cached_model_local_metadata(repo_path: Path, snapshot: Optional[Path] = None) -> dict:
-    # Describe the directory the row hands out, not merely the newest.
     if snapshot is None:
         snapshot = _cached_model_snapshot_path(repo_path)
     if snapshot is None:
@@ -1042,6 +1239,9 @@ def _cached_model_local_metadata(repo_path: Path, snapshot: Optional[Path] = Non
     config = _read_json_object(snapshot / "config.json")
     if _is_whisper_model_config(config):
         result["_hidden_stt"] = True
+    elif _is_mlx_stt_model_config(config) and not _ships_custom_code(snapshot):
+        result["_hidden_stt"] = True
+        result["_mlx_stt"] = True
     tts_audio_type = detect_local_tts_audio_type(snapshot)
     if tts_audio_type is not None:
         result["_tts_audio_type"] = tts_audio_type
@@ -1053,18 +1253,7 @@ def _cached_model_local_metadata(repo_path: Path, snapshot: Optional[Path] = Non
     if isinstance(quant_method, str) and quant_method.strip():
         result["quant_method"] = quant_method.strip()
 
-    card = _read_model_card_frontmatter(snapshot / "README.md")
-    pipeline_tag = card.get("pipeline_tag")
-    if isinstance(pipeline_tag, str) and pipeline_tag.strip():
-        result["pipeline_tag"] = pipeline_tag.strip()
-    library_name = card.get("library_name")
-    if isinstance(library_name, str) and library_name.strip():
-        result["library_name"] = library_name.strip()
-    tags = card.get("tags")
-    if isinstance(tags, list):
-        clean_tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()]
-        if clean_tags:
-            result["tags"] = clean_tags
+    result.update(_model_card_fields(snapshot / "README.md"))
     return result
 
 
@@ -1083,10 +1272,12 @@ def _scan_cached_models(
             active_hub_cache = active_hub_cache,
         )
     except Exception as e:
-        logger.warning("Could not build shared cached-model state index: %s", e)
+        logger.warning("Could not build shared cached-model state index: %s", scrub_paths(e))
         variant_states = None
 
     seen_lower: dict[str, dict] = {}
+    # Across EVERY root: the GGUF can sit in one cache root and its mirror's diffusers folders in the other.
+    artifact_gguf_keys = _artifact_gguf_repo_ids(cache_scans)
     inspected = 0
     skipped_gguf = 0
     skipped_no_weights = 0
@@ -1099,16 +1290,21 @@ def _scan_cached_models(
                 repo_id = repo_info.repo_id
                 repo_path = Path(repo_info.repo_path)
                 snapshot_path = _cached_model_snapshot_path(repo_path)
-                # The non-GGUF embedder has no variant downloads; always hide.
                 is_hidden_infra = _is_hidden_infra_repo(
                     repo_id,
                     str(repo_path),
                     str(snapshot_path) if snapshot_path is not None else None,
                 )
-                is_curated_stt = is_curated_stt_repo_id(repo_id)
+                is_curated_stt = is_curated_stt_repo_id(repo_id) or is_audio_cpp_repo_id(repo_id)
                 snapshot_metadata = _cached_model_local_metadata(repo_path, snapshot_path)
                 is_whisper_stt = bool(snapshot_metadata.get("_hidden_stt"))
-                if is_hidden_infra and not is_curated_stt and not is_whisper_stt:
+                if (
+                    is_hidden_infra
+                    and not is_curated_stt
+                    and not is_whisper_stt
+                    and not is_decision_api_model(repo_id)
+                    and not is_selected_embedder(repo_id)
+                ):
                     continue
                 has_main_gguf = _repo_has_gguf_files(repo_info)
                 payload = _repo_non_gguf_model_payload(repo_info)
@@ -1119,9 +1315,19 @@ def _scan_cached_models(
                 if not payload.has_runnable_weights:
                     skipped_no_weights += 1
                     continue
-                key = repo_id.lower()
-                existing = seen_lower.get(key)
-                # Resolved once so the metadata probe, partial walk and load id agree.
+                # Base folders in a GGUF repo count toward its GGUF row; a second row's delete would
+                # wipe quants.
+                any_root_gguf = has_main_gguf or repo_id.lower() in artifact_gguf_keys
+                if has_main_gguf and _hosts_artifacts(repo_id):
+                    skipped_gguf += 1
+                    continue
+                # Holds only the companion folders for a GGUF in another root; own row, scoped
+                # delete, never a pipeline or single-file pick.
+                cross_root_folders = any_root_gguf and _hosts_artifacts(repo_id)
+                # The FP8 artifact mirror (unsloth/Qwen-Image-2.1-Turbo-FP8): its folders are what a pick of the BASE
+                # fetches, and a pipeline pick of the repo itself is refused, so the row stays the root checkpoint row
+                # released builds listed.
+                artifact_checkpoint = not any_root_gguf and _hosts_artifacts(repo_id)
                 identity = _resolve_load_identity(
                     repo_id,
                     repo_path = repo_path,
@@ -1130,38 +1336,55 @@ def _scan_cached_models(
                     payload_snapshots = payload.payload_snapshots,
                 )
                 load_snapshot = identity.load_snapshot
-                # Reused when the row hands out the snapshot probed above: each call rereads two files.
+                # Unless the whole base pipeline is cached: then the row is that base pick, listed and loaded by the base id.
+                base_pipeline = (
+                    artifact_checkpoint
+                    and hf_cache_scan.snapshot_has_pipeline_index(load_snapshot)
+                    and not hf_cache_scan.snapshot_pipeline_missing_denoiser(load_snapshot)
+                )
+                cached_id = repo_id
+                if base_pipeline:
+                    from core.inference.diffusion_families import canonical_base
+
+                    artifact_checkpoint = False
+                    repo_id = canonical_base(cached_id)
+                    if identity.load_id == cached_id:
+                        identity = identity._replace(load_id = repo_id)
+                key = repo_id.lower()
+                existing = seen_lower.get(key)
                 local_metadata = (
                     snapshot_metadata
                     if load_snapshot == snapshot_path
                     else _cached_model_local_metadata(repo_path, load_snapshot)
                 )
                 is_whisper_stt = local_metadata.pop("_hidden_stt", False)
+                is_mlx_stt = local_metadata.pop("_mlx_stt", False)
                 tts_audio_type = local_metadata.pop("_tts_audio_type", None)
                 # Scoped to the row's snapshot, so an incomplete newer revision cannot flip can_chat.
                 download_partial = hf_cache_scan.is_snapshot_partial(
                     "model",
-                    repo_id,
+                    cached_id,
                     repo_path,
                     snapshot_dir = load_snapshot,
                     variant_state = (
                         variant_states.for_repo(
                             "model",
-                            repo_id,
+                            cached_id,
                             hub_cache = repo_path.parent,
                         )
                         if variant_states is not None
                         else None
                     ),
                 )
-                # A companion-only prefetch (pipeline manifest + VAE / text-encoder but no transformer shards, left by a GGUF load) passes
-                # the download check yet cannot from_pretrained, so mark it partial and the pickers stop advertising it as on-device.
-                # Scoped to the row's own snapshot, like the download check above it: the repo-wide twin picks the newest revision for
-                # itself, so a newer companion-only snapshot beside the complete one refs/main resolves to marked this row partial.
-                companion_only = hf_cache_scan.snapshot_pipeline_missing_denoiser(load_snapshot)
+                # A companion-only prefetch passes the download check yet cannot from_pretrained, so mark it partial.
+                companion_only = (
+                    not artifact_checkpoint
+                    and hf_cache_scan.snapshot_pipeline_missing_denoiser(load_snapshot)
+                ) or hf_cache_scan.snapshot_is_encoder_companion(
+                    cached_id, repo_path, load_snapshot
+                )
                 snapshot_partial = download_partial or companion_only
-                # Flags are OR-ed over revisions, so no payload snapshot means no directory
-                # serves the row and it would reach for the Hub.
+                # Flags are OR-ed over revisions, so no payload snapshot means no directory serves the row and it would reach for the Hub.
                 if not payload.payload_snapshots:
                     snapshot_partial = True
                 try:
@@ -1176,30 +1399,46 @@ def _scan_cached_models(
                     if is_whisper_stt
                     else (
                         "text-to-speech"
-                        # The probe answers for a repo whose card says nothing, so the
-                        # Audio page, which selects by task, still lists it.
+                        # The probe answers for a repo whose card says nothing, so the Audio page, which selects by task, still lists it.
                         if is_output_audio or local_metadata.get("pipeline_tag") == "text-to-speech"
                         else _cached_row_task(repo_info, gguf = False, selected = load_snapshot)
                     )
                 )
-                if is_whisper_stt:
+                if is_mlx_stt:
+                    # The Transcribe picker admits non-Whisper speech rows by this name, on a Mac only.
+                    local_metadata["pipeline_tag"] = "automatic-speech-recognition"
+                    local_metadata["library_name"] = "mlx-audio"
+                elif is_whisper_stt:
                     local_metadata["pipeline_tag"] = "automatic-speech-recognition"
                     local_metadata["library_name"] = "transformers"
                     tags = list(local_metadata.get("tags", []))
                     if not any(tag.lower() == "whisper" for tag in tags):
                         tags.append("whisper")
                     local_metadata["tags"] = tags
+                pipeline_artifact_kind = (
+                    None
+                    if artifact_checkpoint
+                    else _diffusers_pipeline_artifact_kind(load_snapshot)
+                )
                 row = {
                     "repo_id": repo_id,
                     "size_bytes": payload.size_bytes,
                     "cache_path": str(repo_info.repo_path),
+                    "artifact_kind": pipeline_artifact_kind or "unknown",
                     "task": row_task,
                     "audio_type": audio_type,
                     "partial": snapshot_partial,
+                    # Still partial so no picker loads it, but the Hub must not offer "Continue": that pulls the denoiser a GGUF replaces.
+                    "companion_prefetch": (
+                        companion_only
+                        and not download_partial
+                        # Some denoiser shards on disk is a torn download, which must stay downloadable.
+                        and not hf_cache_scan.snapshot_denoiser_has_weights(load_snapshot)
+                    ),
                     "partial_transport": (
                         hf_cache_scan.partial_transport_for(
                             "model",
-                            repo_id,
+                            cached_id,
                             repo_cache_dir = repo_path,
                         )
                         # Only a genuine download partial has a transport; a companion-only snapshot arrived intact and has no Resume story.
@@ -1209,22 +1448,23 @@ def _scan_cached_models(
                     "partial_resumable": (
                         hf_cache_scan.partial_resume_available(
                             "model",
-                            repo_id,
+                            cached_id,
                             repo_cache_dir = repo_path,
                         )
                         if download_partial
                         else False
                     ),
-                    # Diffusion repos with no pipeline index load only via from_single_file, so the task pickers must not offer them as
-                    # pipeline loads. Without this the picker's single_file gate sees undefined on every hub-sourced row. Read from the
-                    # row's snapshot: the manifest a sibling revision carries is not the one this row's load_id opens.
+                    # Diffusion repos with no pipeline index load only via from_single_file, so the task pickers must not offer them as pipeline loads.
                     "single_file": bool(
                         row_task is not None
-                        and not hf_cache_scan.snapshot_has_pipeline_index(load_snapshot)
+                        and (
+                            artifact_checkpoint
+                            or not hf_cache_scan.snapshot_has_pipeline_index(load_snapshot)
+                        )
                     ),
-                    # Listed so tens of GB of companion weights stay visible and deletable, but
-                    # flagged so no picker offers a denoiser-less repo as a load.
-                    "companion": _cached_row_companion(repo_id, load_snapshot),
+                    # Listed so tens of GB of companion weights stay visible and deletable, but flagged so no picker offers a denoiser-less repo as a load.
+                    "companion": cross_root_folders
+                    or _cached_row_companion(cached_id, load_snapshot),
                     "diffusers": _cached_row_is_diffusers(repo_info, load_snapshot),
                     **local_metadata,
                 }
@@ -1246,9 +1486,10 @@ def _scan_cached_models(
                         tts_only = is_output_audio,
                     )
                 )
-                # Native backend selection reads the load identity itself. A custom native
-                # fork addressed only by repo id is indistinguishable from an ordinary LLM,
-                # even though this inventory row detected its architecture from the snapshot.
+                # Pin the immutable snapshot, not the bare id: refs/main can move after this structural scan.
+                if row_task is None and pipeline_artifact_kind is not None:
+                    row["load_id"] = str(load_snapshot)
+                # Native backend selection reads the load identity itself, so a custom native fork addressed only by repo id is indistinguishable from an ordinary LLM.
                 if native_audio_type and load_snapshot is not None:
                     row["load_id"] = str(load_snapshot)
                 if _prefer_cache_row(row, existing):
@@ -1257,7 +1498,7 @@ def _scan_cached_models(
                     existing["last_modified"] = last_modified
             except Exception as e:
                 repo_label = getattr(repo_info, "repo_id", "<unknown>")
-                logger.warning(f"Skipping cached model repo {repo_label}: {e}")
+                logger.warning("Skipping cached model repo %s: %s", repo_label, scrub_paths(e))
                 continue
     cached = sorted(seen_lower.values(), key = lambda c: c["repo_id"])
     logger.info(
@@ -1270,11 +1511,17 @@ def _scan_cached_models(
     return cached
 
 
+@in_scan_memo
 async def list_cached_models_response(hf_token: Optional[str] = None):
     """List non-GGUF model repos downloaded to HF cache, legacy Unsloth cache, and HF default cache."""
     try:
         scan = await _shared_cached_inventory_scan("models", _scan_cached_models)
-        return {"cached": scan.rows, "scan_confirmed": scan.confirmed}
+        rows = (
+            await asyncio.to_thread(_account_access().filter_model_rows, scan.rows)
+            if _account_access().managed_account()
+            else scan.rows
+        )
+        return {"cached": rows, "scan_confirmed": scan.confirmed}
     except Exception as e:
         from fastapi import HTTPException
         logger.error(
@@ -1285,3 +1532,84 @@ async def list_cached_models_response(hf_token: Optional[str] = None):
             status_code = 500,
             detail = "Failed to read the local model cache.",
         ) from e
+
+
+def artifact_folder_bytes(*repo_paths: Path) -> int:
+    """Bytes of every non-GGUF file under the repo's snapshots, in every cache root given: the diffusers folders an
+    artifact mirror (``mirror_hosts_artifacts``) holds beside its quants, which only its GGUF row lists. Counted by
+    the physical blob each snapshot entry resolves to, as ``repo_unique_size_bytes`` does: a whole-repo delete frees
+    every revision's blob once, so a file changed under the same name counts twice and one blob behind several paths
+    once. Never raises."""
+    seen: dict[object, int] = {}
+    for repo_path in repo_paths:
+        snapshots = Path(repo_path) / "snapshots"
+        try:
+            for path in snapshots.rglob("*"):
+                if path.name.lower().endswith(".gguf") or not path.is_file():
+                    continue
+                st = path.stat()
+                # No inode on this filesystem: the resolved blob path, as _blob_key does.
+                key = (st.st_dev, st.st_ino) if st.st_ino else str(path.resolve())
+                seen[key] = st.st_size
+        except (OSError, ValueError):
+            continue
+    return sum(seen.values())
+
+
+def artifact_mirror_delete_id(repo_id: str, cache_path: Optional[str]) -> Optional[str]:
+    """Quant-free artifact mirror copy listed under base *repo_id*, else None."""
+    try:
+        from core.inference.diffusion_families import mirror_repo
+
+        mirror = mirror_repo(repo_id)
+        if not mirror or not _hosts_artifacts(mirror):
+            return None
+        target = None
+        if cache_path:
+            name = f"models--{mirror.replace('/', '--')}".lower()
+            path = Path(cache_path).expanduser().resolve(strict = False)
+            target = next((p for p in (path, *path.parents) if p.name.lower() == name), None)
+            if target is None:
+                return None
+        copies = []
+        for hf_cache in all_hf_cache_scans():
+            for repo in getattr(hf_cache, "repos", ()) or ():
+                if str(repo.repo_type) != "model":
+                    continue
+                if target is None and repo.repo_id.lower() == repo_id.lower():
+                    return None
+                if repo.repo_id.lower() == mirror.lower() and (
+                    target is None or Path(repo.repo_path).resolve(strict = False) == target
+                ):
+                    copies.append(repo)
+        if not copies or any(_repo_has_gguf_files(repo) for repo in copies):
+            return None
+        return copies[0].repo_id
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _artifact_gguf_repo_ids(cache_scans) -> set[str]:
+    """Lowercased ids of artifact mirrors with a main GGUF in ANY cache root."""
+    found: set[str] = set()
+    for hf_cache in cache_scans or ():
+        for repo in getattr(hf_cache, "repos", ()) or ():
+            try:
+                if (
+                    str(repo.repo_type) == "model"
+                    and _hosts_artifacts(repo.repo_id)
+                    and _repo_has_gguf_files(repo)
+                ):
+                    found.add(repo.repo_id.lower())
+            except Exception:  # noqa: BLE001
+                continue
+    return found
+
+
+def _hosts_artifacts(repo_id: str) -> bool:
+    """``mirror_hosts_artifacts``, False when the family tables are unavailable."""
+    try:
+        from core.inference.diffusion_families import mirror_hosts_artifacts
+        return mirror_hosts_artifacts(repo_id)
+    except Exception:  # noqa: BLE001 -- no table means no artifact mirrors
+        return False

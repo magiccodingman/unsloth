@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import type { RunParallelInfo } from "./parallel";
+
 export type TrainingPhase =
   | "idle"
   | "downloading_model"
@@ -11,6 +13,8 @@ export type TrainingPhase =
   | "training"
   // Steps done, worker still saving. Non-terminal: 100% is not success.
   | "finalizing"
+  // SFT saved; training the speculative-decoding drafter. Non-terminal.
+  | "training_drafter"
   | "completed"
   | "error"
   | "stopped";
@@ -25,6 +29,8 @@ export interface TrainingStatusResponse {
   message: string;
   error: string | null;
   warnings?: string[];
+  /** Multi-GPU layout of the run; null for legacy and single-process runs. */
+  parallel?: unknown;
   details?: {
     epoch?: number;
     step?: number;
@@ -33,6 +39,7 @@ export interface TrainingStatusResponse {
     learning_rate?: number;
     // null = explicit clear (run stopped without saving); absent = unchanged.
     output_dir?: string | null;
+    model_download_repo_id?: string | null;
   } | null;
   metric_history?: {
     steps?: number[];
@@ -67,6 +74,7 @@ export interface TrainingProgressPayload {
   epoch: number | null;
   elapsed_seconds: number | null;
   eta_seconds: number | null;
+  session_start_step?: number | null;
   grad_norm: number | null;
   num_tokens: number | null;
   eval_loss: number | null;
@@ -85,13 +93,16 @@ export interface TrainingRuntimeState {
   message: string;
   error: string | null;
   warnings: string[];
+  parallel: RunParallelInfo | null;
   isHydrating: boolean;
   hasHydrated: boolean;
   isStarting: boolean;
   startRequestId: string | null;
   startError: string | null;
   startModelName: string | null;
+  modelDownloadRepoId: string | null;
   startDatasetName: string | null;
+  startHfToken: string | null;
   startProjectName: string | null;
   startFromResume: boolean;
   sseConnected: boolean;
@@ -106,6 +117,7 @@ export interface TrainingRuntimeState {
   progressPercent: number;
   elapsedSeconds: number | null;
   etaSeconds: number | null;
+  sessionStartStep: number;
   currentGradNorm: number | null;
   currentNumTokens: number | null;
   outputDir: string | null;
@@ -115,8 +127,8 @@ export interface TrainingRuntimeState {
   evalLossHistory: TrainingSeriesPoint[];
   resetGeneration: number;
   stopRequested: boolean;
+  configureRequest: number;
   selectedHistoryRunId: string | null;
-  // True while the studio "Current Run" tab is the active view, so the sidebar can highlight it.
   currentRunViewActive: boolean;
 }
 
@@ -132,6 +144,7 @@ export interface TrainingRuntimeActions {
     datasetName: string | null,
     fromResume?: boolean,
     projectName?: string | null,
+    hfToken?: string | null,
   ) => void;
   setSseConnected: (value: boolean) => void;
   setLastEventId: (value: number | null) => void;
@@ -162,20 +175,25 @@ export interface TrainingViewData {
   currentEpoch: number | null;
   currentNumTokens: number | null;
   outputDir: string | null;
-  // True when a newer run reused this run's output_dir (resume), so its on-disk contents differ.
+  // A newer run reused this output_dir (resume), so its on-disk contents differ.
   resumedLater?: boolean;
+  // False once a past run's output folder is gone. Unset for the live run.
+  artifactsAvailable?: boolean;
   progressPercent: number;
   elapsedSeconds: number | null;
   etaSeconds: number | null;
+  sessionStartStep?: number;
   evalEnabled: boolean;
   message: string;
   error: string | null;
   warnings: string[];
   isTrainingRunning: boolean;
+  parallel?: RunParallelInfo | null;
 
   modelName: string;
   projectName: string | null;
   trainingMethod: string;
+  isDecision?: boolean;
 
   lossHistory: TrainingSeriesPoint[];
   lrHistory: TrainingSeriesPoint[];

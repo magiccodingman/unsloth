@@ -16,7 +16,27 @@ actually accessed, so standalone helpers stay unit-testable without the full
 inference stack.
 """
 
+import os
 from typing import TYPE_CHECKING
+
+# Same ROCm AOTriton opt-in as main.py, for entries that skip main.py; read at first SDPA dispatch, setdefault keeps explicit 0; else gfx1151 runs MATH
+os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+
+# Same flash-attn switch as main.py, for entries that skip it.
+try:
+    from utils.rocm_flash_attn import default_triton_amd_env as _default_triton_amd_env
+    _default_triton_amd_env()
+except Exception:  # noqa: BLE001
+    pass
+
+# Same Windows ROCm runtime defaults as main.py, for entries that skip it; must precede HIP init.
+try:
+    from utils.rocm_pal_env import (
+        apply_windows_rocm_runtime_defaults as _apply_windows_rocm_runtime_defaults,
+    )
+    _apply_windows_rocm_runtime_defaults()
+except Exception:  # noqa: BLE001
+    pass
 
 __all__ = [
     "InferenceBackend",
@@ -25,7 +45,6 @@ __all__ = [
     "LlamaCppBackend",
 ]
 
-# name -> (submodule, attribute); InferenceBackend aliases InferenceOrchestrator.
 _LAZY_ATTRS = {
     "InferenceOrchestrator": ("orchestrator", "InferenceOrchestrator"),
     "InferenceBackend": ("orchestrator", "InferenceOrchestrator"),
@@ -42,7 +61,7 @@ def __getattr__(name):
     from importlib import import_module
 
     value = getattr(import_module(f"{__name__}.{submodule}"), attr)
-    globals()[name] = value  # cache so later access skips __getattr__
+    globals()[name] = value
     return value
 
 
@@ -50,7 +69,7 @@ def __dir__():
     return sorted(set(globals()) | set(__all__))
 
 
-if TYPE_CHECKING:  # keep static analysers / IDEs aware of the lazy names
+if TYPE_CHECKING:
     from .llama_cpp import LlamaCppBackend
     from .orchestrator import InferenceOrchestrator, get_inference_backend
     InferenceBackend = InferenceOrchestrator

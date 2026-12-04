@@ -1,20 +1,67 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// What a remote load will apply, otherwise unanswerable from outside the process. Read
-// only: the model's settings page is the only place that owns this and the local store.
-
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
+import { cn } from "@/lib/utils";
 import {
   type ApiModelOverride,
   type ApiModelOverrides,
   fetchModelOverrides,
+  putModelOverride,
 } from "@/features/model-picker/api/model-overrides";
-import { type ReactElement, useCallback, useEffect, useState } from "react";
+import {
+  type EngineStatus,
+  listEngines,
+} from "@/features/model-picker/api/engines";
+import { engineDisplayName } from "@/lib/managed-engine";
+import { forgetPerModelConfigsForOverrideKeys } from "@/features/model-picker/model-config/saved-run-settings";
+import { TrashIcon } from "@/lib/hugeicons-derived";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  type ReactElement,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { toast } from "sonner";
+import { forgetModelOverride } from "../forget-model-override";
+import { useSingleLine } from "../use-single-line";
 
-/** Summary of the fields the loader will apply, in load order. */
-function describeOverride(override: ApiModelOverride): string[] {
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function describeOverride(
+  override: ApiModelOverride,
+  engines?: readonly EngineStatus[],
+): string[] {
   const parts: string[] = [];
+  if (override.engine && override.engine !== "auto") {
+    parts.push(`engine ${engineDisplayName(override.engine, engines)}`);
+  }
+  if (override.engine_precision && override.engine_precision !== "auto") {
+    parts.push(override.engine_precision);
+  }
+  if (override.engine_parallelism && override.engine_parallelism !== "tensor") {
+    parts.push(`${override.engine_parallelism} parallel`);
+  }
+  if (override.engine_kv_cache_dtype === "fp8") {
+    parts.push("FP8 KV cache");
+  }
+  if (override.engine_seed != null) {
+    parts.push(`seed ${override.engine_seed}`);
+  }
+  if (override.engine_gpu_memory_utilization != null) {
+    parts.push(
+      `${Math.round(override.engine_gpu_memory_utilization * 100)}% GPU memory`,
+    );
+  }
+  if (override.load_in_4bit === false && (override.engine ?? "auto") === "auto") {
+    parts.push("16-bit");
+  }
   if (override.custom_context_length) {
     parts.push(`${override.custom_context_length.toLocaleString()} context`);
   }
@@ -32,7 +79,13 @@ function describeOverride(override: ApiModelOverride): string[] {
     );
   }
   if (override.n_parallel) {
-    parts.push(`${override.n_parallel} parallel slots`);
+    parts.push(plural(override.n_parallel, "parallel slot"));
+  }
+  if (override.reasoning_budget !== undefined) {
+    parts.push(`reasoning budget ${override.reasoning_budget}`);
+  }
+  if (override.reasoning_budget_message) {
+    parts.push("custom reasoning budget message");
   }
   if (override.n_batch) {
     parts.push(`batch ${override.n_batch}`);
@@ -46,11 +99,9 @@ function describeOverride(override: ApiModelOverride): string[] {
   if (override.spec_draft_cache_type) {
     parts.push(`draft KV ${override.spec_draft_cache_type}`);
   }
-  // Both compared against undefined rather than tested for truth: 0 is a value the
-  // user can pick for either (no checkpoints, no host cache) and would otherwise
-  // be listed as unset.
+  // 0 is a valid choice for both, so compare against undefined.
   if (override.ctx_checkpoints !== undefined) {
-    parts.push(`${override.ctx_checkpoints} checkpoints`);
+    parts.push(plural(override.ctx_checkpoints, "checkpoint"));
   }
   if (override.cache_ram !== undefined) {
     parts.push(`cache RAM ${override.cache_ram} MiB`);
@@ -65,10 +116,10 @@ function describeOverride(override: ApiModelOverride): string[] {
     parts.push("manual GPU memory");
   }
   if (override.gpu_layers != null) {
-    parts.push(`${override.gpu_layers} GPU layers`);
+    parts.push(plural(override.gpu_layers, "GPU layer"));
   }
   if (override.n_cpu_moe) {
-    parts.push(`${override.n_cpu_moe} MoE layers on CPU`);
+    parts.push(`${plural(override.n_cpu_moe, "MoE layer")} on CPU`);
   }
   if (override.gpu_ids?.length) {
     parts.push(`GPU ${override.gpu_ids.join(", ")}`);
@@ -85,12 +136,28 @@ function describeOverride(override: ApiModelOverride): string[] {
 export function SavedModelSettingsPanel(): ReactElement {
   const [overrides, setOverrides] = useState<ApiModelOverrides | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [engines, setEngines] = useState<EngineStatus[]>();
+  const [errorRef, errorSingle] = useSingleLine<HTMLDivElement>();
+  const [emptyRef, emptySingle] = useSingleLine<HTMLParagraphElement>();
+  const [forgetting, setForgetting] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  // Overlapping forgets refetch out of order; last issued must win or a removed row is repainted.
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
-      setOverrides(await fetchModelOverrides());
+      const next = await fetchModelOverrides();
+      if (seq !== loadSeq.current) {
+        return;
+      }
+      setOverrides(next);
       setError(null);
     } catch (err: unknown) {
+      if (seq !== loadSeq.current) {
+        return;
+      }
       setError(
         err instanceof Error
           ? err.message
@@ -103,25 +170,66 @@ export function SavedModelSettingsPanel(): ReactElement {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    let disposed = false;
+    void listEngines().then(
+      (rows) => {
+        if (!disposed) setEngines(rows);
+      },
+      () => {},
+    );
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const forget = useCallback(
+    async (overrideKey: string) => {
+      setForgetting((prev) => new Set(prev).add(overrideKey));
+      try {
+        await forgetModelOverride(overrideKey, {
+          listedKeys: Object.keys(overrides ?? {}),
+          removeRemote: (modelId, ggufVariant) =>
+            putModelOverride(modelId, ggufVariant, null),
+          removeLocal: forgetPerModelConfigsForOverrideKeys,
+          reload: load,
+          onError: (message) => {
+            toast.error(message);
+          },
+        });
+      } finally {
+        setForgetting((prev) => {
+          const next = new Set(prev);
+          next.delete(overrideKey);
+          return next;
+        });
+      }
+    },
+    [load, overrides],
+  );
+
   const entries = Object.entries(overrides ?? {});
 
   return (
-    <section className="flex flex-col gap-3">
+    <section className="flex flex-col gap-3 pt-2">
       <div className="flex flex-col gap-1">
         <h2 className="text-ui-16 font-semibold tracking-[-0.01em] text-foreground">
-          Settings applied on API load
+          Saved load settings
         </h2>
         <p className="text-sm text-muted-foreground">
-          When a request names one of these models, Unsloth loads it with these
-          settings, the same ones you saved in the model&apos;s settings page.
-          Models without an entry load with app defaults. Edit or forget an
-          entry from that model&apos;s settings, which keeps this list and the
-          picker in step.
+          Requests naming these models load them with their saved Run settings.
+          Forgetting one also removes it from the picker.
         </p>
       </div>
 
       {error ? (
-        <div className="rounded-xl border border-red-500/40 bg-red-500/5 px-4 py-3 text-sm text-red-600 dark:text-red-400">
+        <div
+          ref={errorRef}
+          className={cn(
+            "border border-red-500/40 bg-red-500/5 px-4 py-3 text-sm text-red-600 dark:text-red-400",
+            errorSingle ? "rounded-full" : "rounded-xl",
+          )}
+        >
           {error}
         </div>
       ) : overrides == null ? (
@@ -131,19 +239,24 @@ export function SavedModelSettingsPanel(): ReactElement {
           ))}
         </div>
       ) : entries.length === 0 ? (
-        <p className="rounded-xl border border-border/60 bg-card px-4 py-6 text-center text-sm text-muted-foreground">
-          No saved model settings yet. Open a model&apos;s settings, turn on
-          &quot;Remember for this model&quot;, and it will be applied to API
-          loads too.
+        <p
+          ref={emptyRef}
+          className={cn(
+            "border border-dashed border-border/80 px-4 text-center text-sm text-muted-foreground",
+            emptySingle ? "rounded-full py-3" : "rounded-xl py-6",
+          )}
+        >
+          No saved settings yet. Turn on &quot;Remember for this model&quot; in
+          a model&apos;s Run settings and API loads will use them too.
         </p>
       ) : (
-        <ul className="flex flex-col gap-2">
+        <ul className="elevated-card flex flex-col divide-y divide-border/60 overflow-hidden bg-card dark:divide-background">
           {entries.map(([modelId, override]) => {
-            const summary = describeOverride(override);
+            const summary = describeOverride(override, engines);
             return (
               <li
                 key={modelId}
-                className="flex min-w-0 items-start gap-3 rounded-xl border border-border/60 bg-card px-4 py-3"
+                className="flex min-w-0 items-start gap-3 px-5 py-3.5"
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <span className="min-w-0 break-all font-mono text-ui-12 font-medium text-foreground">
@@ -153,6 +266,21 @@ export function SavedModelSettingsPanel(): ReactElement {
                     {summary.length > 0 ? summary.join(" · ") : "App defaults"}
                   </span>
                 </div>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0 text-destructive hover:text-destructive"
+                  aria-label={`Forget settings for ${modelId}`}
+                  title="Forget these settings"
+                  disabled={forgetting.has(modelId)}
+                  onClick={() => void forget(modelId)}
+                >
+                  {forgetting.has(modelId) ? (
+                    <Spinner label="Forgetting" />
+                  ) : (
+                    <HugeiconsIcon icon={TrashIcon} strokeWidth={1.75} />
+                  )}
+                </Button>
               </li>
             );
           })}

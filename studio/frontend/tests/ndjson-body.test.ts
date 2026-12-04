@@ -69,7 +69,34 @@ test("message JSONL records form one importable conversation", () => {
     isOpenAIMessageRecord({ role: "developer", content: "Follow policy" }),
     true,
   );
+  assert.equal(
+    isOpenAIMessageRecord({ role: "function", name: "f", content: "x" }),
+    true,
+  );
+  assert.equal(
+    isOpenAIMessageRecord({
+      role: "assistant",
+      function_call: { name: "f", arguments: "{}" },
+    }),
+    true,
+  );
   assert.equal(isOpenAIMessageRecord({ messages }), false);
+  assert.equal(
+    isOpenAIMessageRecord({
+      role: "assistant",
+      function_call: { name: "f" },
+      messages,
+    }),
+    false,
+  );
+  assert.equal(
+    isOpenAIMessageRecord({ role: "function", content: "x", conversations: [] }),
+    false,
+  );
+  assert.equal(
+    isOpenAIMessageRecord({ role: "user", content: "hi", messages: null }),
+    true,
+  );
   assert.deepEqual(messageJsonlConversationRecord(messages), { messages });
 });
 
@@ -78,11 +105,12 @@ test("message JSONL cannot merge conversations without losing boundaries", () =>
   assert.equal(canMergeConversationExport("jsonl-raw"), true);
 });
 
-test("both JSONL layouts export only the displayed branch", () => {
+test("training formats export only the displayed branch", () => {
   assert.equal(exportFormatIncludesSiblings("jsonl-raw"), false);
   assert.equal(exportFormatIncludesSiblings("jsonl-messages"), false);
+  assert.equal(exportFormatIncludesSiblings("sharegpt"), false);
   assert.equal(exportFormatIncludesSiblings("csv"), true);
-  assert.equal(exportFormatIncludesSiblings("sharegpt"), true);
+  assert.equal(exportFormatIncludesSiblings("markdown"), false);
 });
 
 test("training order excludes abandoned response branches", () => {

@@ -23,10 +23,29 @@ export interface StreamedToolCallPart {
   _has_stable_id?: boolean;
 }
 
-/**
- * Newest part holding `deltaIndex`, or -1. `unownedOnly` restricts the match to
- * a slot no provider id has claimed yet.
- */
+/** Must match backend `_mint_streamed_card_id`. No colon: replayed ids need ^[a-zA-Z0-9_-]+$. */
+export function mintStreamedToolCallId(
+  parts: StreamedToolCallPart[],
+  deltaIndex: number | undefined,
+  reserved: Set<string>,
+): string {
+  const isTaken = (candidate: string) =>
+    reserved.has(candidate) || parts.some((part) => part.toolCallId === candidate);
+  const preferred = deltaIndex === undefined ? "" : `tool_call_${deltaIndex}`;
+  if (preferred && !isTaken(preferred)) return preferred;
+  let position = 0;
+  while (isTaken(`tool_call_${position}`)) position += 1;
+  return `tool_call_${position}`;
+}
+
+/** Without this binding the turn persists two parts per id-less call. */
+export function bindStreamedToolCallCard(
+  ids: Map<string, string>,
+  partId: string,
+): void {
+  if (!ids.has(partId)) ids.set(partId, partId);
+}
+
 function findDeltaIndexSlot(
   parts: readonly StreamedToolCallPart[],
   deltaIndex: number | undefined,
@@ -45,17 +64,7 @@ function findDeltaIndexSlot(
   return -1;
 }
 
-/**
- * Index of the tool-call part a `delta.tool_calls[]` fragment continues, or -1
- * when the fragment starts a new call.
- *
- * Providers restart `tool_calls[].index` at 0 for every tool round inside one
- * assistant response, so the index slot alone cannot separate a continuation
- * from the next round's opening fragment. A fragment carrying a stable id
- * therefore matches on that id, and falls back to the index slot only while no
- * other id owns it, which covers servers that stamp the real id on a later
- * fragment. Id-less fragments continue the newest part in their slot.
- */
+/** Providers restart tool_calls[].index per round, so match on id first, index slot only if unowned. */
 export function findStreamedToolCallPartIndex(
   parts: readonly StreamedToolCallPart[],
   partId: string | undefined,

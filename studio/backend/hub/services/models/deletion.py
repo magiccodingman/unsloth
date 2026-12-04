@@ -5,10 +5,25 @@
 
 from __future__ import annotations
 
+from hub.services.models import account_access
+
 import asyncio
 import errno
+import inspect
+import os
+import stat
 from pathlib import Path
 from typing import Optional
+
+try:
+    from huggingface_hub.utils._shared_blobs import shared_blob_target, sweep_shared_blob
+
+    # Private huggingface_hub API: a release that keeps the names but changes the arguments would raise TypeError mid-delete, after the snapshot links are gone, so fall back to the plain unlink instead.
+    inspect.signature(shared_blob_target).bind(Path(), Path())
+    inspect.signature(sweep_shared_blob).bind(Path(), cache_dir = Path())
+except (ImportError, TypeError, ValueError):
+    shared_blob_target = None
+    sweep_shared_blob = None
 
 from fastapi import HTTPException
 from loggers import get_logger
@@ -19,7 +34,11 @@ from hub.utils import inventory_scan as hf_cache_scan
 from hub.utils.gguf import (
     bare_quant_alias,
     extract_quant_token,
+    gguf_listed_checkpoints,
+    group_gguf_variant_files,
+    gguf_variant_family,
     gguf_variant_key,
+    gguf_variant_keys_by_checkpoint,
     is_qualified_gguf_variant_key,
     quant_token_with_bpw,
     remove_appledouble_sidecar,
@@ -31,6 +50,7 @@ from hub.utils.hf_cache_state import (
     purge_partial_repo,
     purge_repo_cache_dirs,
     resolve_delete_target_root,
+    snapshot_selection_key,
 )
 from hub.utils.paths import (
     is_valid_gguf_variant as _is_valid_gguf_variant,
@@ -80,6 +100,66 @@ def _blob_hash_from_path(blob: Path) -> Optional[str]:
     return name
 
 
+def _is_own_blob(blob: Optional[Path], repo_dir: Optional[Path]) -> bool:
+    """True only for a blob in the repo's own ``blobs`` folder, the only kind a variant delete may unlink. The scan follows snapshot links and sandboxed tool calls can write the hub cache, so a planted entry can name any host file as its blob."""
+    if not cache_inventory._is_real_cache_blob(blob, repo_dir):
+        return False
+    try:
+        # _is_real_cache_blob resolves ``blobs`` too, so a ``blobs`` that is itself a link to another folder passes it.
+        return (repo_dir / "blobs").resolve() == repo_dir.resolve() / "blobs"
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _own_blob_link(blob: Optional[Path], repo_dir: Optional[Path]) -> Optional[Path]:
+    """The repo's own ``blobs/<hash>`` entry for ``blob``: the scan's path itself, or, for a repo recovered from a
+    shared blob store (whose scan paths are fully resolved into the cache-wide store), the repo-local first hop
+    when it really leads to that same file. None when the blob is not the repo's to free."""
+    if blob is None or repo_dir is None:
+        return None
+    if _is_own_blob(blob, repo_dir):
+        return blob
+    blob_hash = _blob_hash_from_path(Path(blob))
+    if not blob_hash:
+        return None
+    local = repo_dir / "blobs" / blob_hash
+    try:
+        if _is_own_blob(local, repo_dir) and local.resolve() == Path(blob).resolve():
+            return local
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _is_own_snapshot_entry(snap: Path, repo_dir: Optional[Path]) -> bool:
+    """True only for an entry really kept under ``<repo_dir>/snapshots``. Behind a ``snapshots``, revision or variant folder that is a link it is another folder's own file (see :func:`_is_own_blob`); only the repo folder itself may sit behind a link."""
+    if repo_dir is None:
+        return False
+    try:
+        return snap.parent.resolve().is_relative_to(repo_dir.resolve() / "snapshots")
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _unlink_variant_blob(blob: Path, cache_dir: Optional[Path]) -> int:
+    shared_target = None
+    if shared_blob_target is not None:
+        # huggingface_hub matches paths lexically, so try the cache root in the blob's own form first: a resolved root misses a symlinked cache or a Windows 8.3 short name and would leak the payload.
+        for root in dict.fromkeys(
+            r for r in (blob.parent.parent.parent, cache_dir) if r is not None
+        ):
+            shared_target = shared_blob_target(blob, root)
+            if shared_target is not None:
+                cache_dir = root
+                break
+    if shared_target is None:
+        freed = blob.stat().st_size
+        blob.unlink()
+        return freed
+    blob.unlink()
+    return sweep_shared_blob(shared_target, cache_dir = cache_dir)
+
+
 def _path_exists_or_symlink(path: Path) -> bool:
     try:
         return path.is_symlink() or path.exists()
@@ -87,13 +167,11 @@ def _path_exists_or_symlink(path: Path) -> bool:
         return False
 
 
-def _unlink_snapshot_entry(snap: Path) -> int:
-    """Unlink one snapshot entry, plus any AppleDouble sidecar beside it.
-
-    Returns the entries removed, which never counts the sidecar: it is metadata about a file the
-    caller asked to remove, not a second file.
-    """
+def _unlink_snapshot_entry(snap: Path, repo_dir: Optional[Path]) -> int:
+    """unlink a snapshot entry and its AppleDouble sidecar, counting only the entry; one that is not the repo's own stays."""
     removed = 0
+    if not _is_own_snapshot_entry(snap, repo_dir):
+        return removed
     if _path_exists_or_symlink(snap):
         snap.unlink()
         removed += 1
@@ -101,44 +179,40 @@ def _unlink_snapshot_entry(snap: Path) -> int:
     return removed
 
 
-def _repo_file_matches(target_repo, predicate) -> list[tuple[Path, Optional[Path], str]]:
-    """Files whose snapshot-relative path satisfies *predicate*.
-
-    Relative, not the bare ``file_name``: huggingface_hub sets that to
-    ``file_path.name`` (and our own recovery scan to ``entry.name``), so a
-    companion in ``dspark/`` or ``MTP/`` arrived here indistinguishable from a
-    root file. Every predicate below keys on the directory for at least one
-    supported layout, and the quant labels they extract are unchanged by the
-    prefix.
-    """
+def _revision_file_matches(revision, predicate) -> list[tuple[Path, Optional[Path], str]]:
     matches: list[tuple[Path, Optional[Path], str]] = []
-    for rev in getattr(target_repo, "revisions", ()):
-        snapshot = getattr(rev, "snapshot_path", None)
-        for f in getattr(rev, "files", ()):
-            name = str(getattr(f, "file_name", ""))
-            file_path = getattr(f, "file_path", None)
-            if snapshot and file_path:
-                try:
-                    name = Path(file_path).relative_to(Path(snapshot)).as_posix()
-                except ValueError:
-                    pass
-            if not predicate(name):
-                continue
-            if not file_path:
-                continue
-            # Every predicate here keys on the name, which a sidecar answers exactly as its
-            # neighbour does, so it would be counted as a deleted model in its own right.
-            # Proven metadata only: anything else carrying this key is a file to delete.
-            if is_appledouble_metadata(Path(file_path)):
-                continue
-            blob_path = getattr(f, "blob_path", None)
-            matches.append(
-                (
-                    Path(file_path),
-                    Path(blob_path) if blob_path else None,
-                    name,
-                )
+    snapshot = getattr(revision, "snapshot_path", None)
+    for f in getattr(revision, "files", ()):
+        name = str(getattr(f, "file_name", ""))
+        file_path = getattr(f, "file_path", None)
+        if snapshot and file_path:
+            try:
+                name = Path(file_path).relative_to(Path(snapshot)).as_posix()
+            except ValueError:
+                pass
+        if not predicate(name):
+            continue
+        if not file_path:
+            continue
+        # skip only proven AppleDouble metadata; any other matching name is a deletion target.
+        if is_appledouble_metadata(Path(file_path)):
+            continue
+        blob_path = getattr(f, "blob_path", None)
+        matches.append(
+            (
+                Path(file_path),
+                Path(blob_path) if blob_path else None,
+                name,
             )
+        )
+    return matches
+
+
+def _repo_file_matches(target_repo, predicate) -> list[tuple[Path, Optional[Path], str]]:
+    """match relative paths because bare names lose layouts such as ``dspark/`` and ``MTP/``."""
+    matches: list[tuple[Path, Optional[Path], str]] = []
+    for revision in getattr(target_repo, "revisions", ()):
+        matches.extend(_revision_file_matches(revision, predicate))
     return matches
 
 
@@ -152,14 +226,13 @@ def _has_remaining_main_gguf(target_repo) -> bool:
     )
 
 
-def _remove_empty_variant_dirs(target_repos: list, variant: str) -> tuple[int, list[str]]:
-    """Remove now-empty ``snapshots/<rev>/<quant>/`` folders for *variant* (the
-    quant label names the folder); only empty dirs go, so siblings are safe.
-    Returns (count removed, removal failures other than a concurrent refill)."""
-    # A qualified key names its own folder; its quant token belongs to sibling checkpoints too,
-    # so it must not reach for a <quant>/ dir it does not own. Qualified means a path
-    # (``distilled/...-Q6_K``), an H3 root stem, or a bpw modifier (``IQ4_XS-3.53bpw``, whose
-    # token-only ``IQ4_XS/`` folder is a different build's).
+def _remove_empty_variant_dirs(
+    target_repos: list,
+    variant: str,
+    protected_revisions: frozenset[str] = frozenset(),
+) -> tuple[int, list[str]]:
+    """remove empty variant folders and return their count plus non-concurrent failures."""
+    # qualified keys own only their exact folder because token-only folders can be another build.
     qualified = (
         is_qualified_gguf_variant_key(variant)
         or (quant_token_with_bpw(variant) or "").lower() == variant.lower()
@@ -174,13 +247,15 @@ def _remove_empty_variant_dirs(target_repos: list, variant: str) -> tuple[int, l
         if not repo_path:
             continue
         snapshots = Path(repo_path) / "snapshots"
-        if not snapshots.is_dir():
+        if snapshots.is_symlink() or not snapshots.is_dir():
             continue
         try:
             snap_dirs = [s for s in snapshots.iterdir() if s.is_dir() and not s.is_symlink()]
         except OSError:
             continue
         for snap in snap_dirs:
+            if snap.name in protected_revisions:
+                continue
             try:
                 subs = list(snap.iterdir())
             except OSError:
@@ -201,14 +276,15 @@ def _remove_empty_variant_dirs(target_repos: list, variant: str) -> tuple[int, l
                     sub.rmdir()
                     removed += 1
                 except OSError as e:
-                    # A concurrent download refilling the dir (ENOTEMPTY) is not a
-                    # failure; a read-only cache or locked dir is, so surface it.
+                    # ignore ENOTEMPTY from concurrent refills; surface locked or read-only directories.
                     if e.errno != errno.ENOTEMPTY:
                         failures.append(f"{sub.name}: {e}")
     return removed, failures
 
 
-def _remove_empty_snapshot_dirs(target_repos: list) -> tuple[int, list[str]]:
+def _remove_empty_snapshot_dirs(
+    target_repos: list, protected_revisions: frozenset[str] = frozenset()
+) -> tuple[int, list[str]]:
     removed = 0
     failures: list[str] = []
     for target_repo in target_repos:
@@ -216,13 +292,15 @@ def _remove_empty_snapshot_dirs(target_repos: list) -> tuple[int, list[str]]:
         if not repo_path:
             continue
         snapshots = Path(repo_path) / "snapshots"
-        if not snapshots.is_dir():
+        if snapshots.is_symlink() or not snapshots.is_dir():
             continue
         try:
             snap_dirs = [s for s in snapshots.iterdir() if s.is_dir() and not s.is_symlink()]
         except OSError:
             continue
         for snap in snap_dirs:
+            if snap.name in protected_revisions:
+                continue
             try:
                 snap.rmdir()
                 removed += 1
@@ -232,33 +310,128 @@ def _remove_empty_snapshot_dirs(target_repos: list) -> tuple[int, list[str]]:
     return removed, failures
 
 
-def _variant_keys_to_delete(target_repo, variant: str) -> set[str]:
-    """The variant keys in *target_repo* that *variant* names, lowercased.
+def _revision_selection_key(revision) -> tuple[float, str]:
+    snapshot = getattr(revision, "snapshot_path", None)
+    return snapshot_selection_key(Path(snapshot)) if snapshot else (0.0, "")
 
-    Its own key, always. Plus the unambiguous bare-quant alias the download side already admits
-    (``gguf_plan.plan_for_variant``): a repo filing its sole Q4_K_M under a shared container
-    (``weights/model-Q4_K_M.gguf``) qualifies that key, because the key is a pure function of the
-    path and cannot know the directory disambiguates nothing, so every stored pin and every
-    explicit ``repo:Q4_K_M`` names it by quant alone. Admitting the alias for the download and not
-    for the delete answered "not found" and left the weights on disk.
 
-    Only when it is unambiguous, exactly as the download side decides it: a repo that really does
-    hold several checkpoints at one quant gets no fallback, because there the bare name genuinely
-    does not name one of them and deleting the wrong one is unrecoverable.
-    """
+def _rank_complete_snapshots(
+    repo_id: str, revisions: list, complete: list[set[str]]
+) -> list[set[str]]:
+    from hub.utils.gguf_sources import _prefer_duplicate
+
+    selected: dict[str, tuple[int, Path]] = {}
+    for index, (revision, variants) in enumerate(zip(revisions, complete)):
+        snapshot_path = getattr(revision, "snapshot_path", None)
+        if not snapshot_path:
+            continue
+        snapshot = Path(snapshot_path)
+        for variant in variants:
+            key = variant.lower()
+            previous = selected.get(key)
+            if previous is None or _prefer_duplicate(repo_id, variant, previous[1], snapshot):
+                selected[key] = (index, snapshot)
+    return [
+        {variant for variant in variants if selected[variant.lower()][0] == index}
+        for index, variants in enumerate(complete)
+    ]
+
+
+def _main_gguf_variant_keys(target_repo, preferred_path: Optional[str] = None) -> dict[Path, str]:
+    """use the lister's cross-snapshot readiness ranking so unlisted builds cannot claim the row."""
+    revisions = sorted(
+        getattr(target_repo, "revisions", ()), key = _revision_selection_key, reverse = True
+    )
+    matches = [_revision_file_matches(revision, _is_main_gguf_filename) for revision in revisions]
+    names = [[name for _snap, _blob, name in revision] for revision in matches]
+    complete = []
+    for revision, revision_names in zip(revisions, names):
+        snapshot = getattr(revision, "snapshot_path", None)
+        snapshot_complete = (
+            hf_cache_scan.complete_snapshot_variants(str(snapshot)) if snapshot else set()
+        )
+        listed_rows = group_gguf_variant_files((name, 0) for name in revision_names)
+        complete.append({key for key in listed_rows if key in snapshot_complete})
+    repo_id = str(getattr(target_repo, "repo_id", ""))
+    if repo_id:
+        complete = _rank_complete_snapshots(repo_id, revisions, complete)
+    listed = gguf_listed_checkpoints(names, complete)
+    if preferred_path:
+        wanted_path = Path(preferred_path)
+        preferred_name = next(
+            (name for revision in matches for snap, _blob, name in revision if snap == wanted_path),
+            None,
+        )
+        if preferred_name is not None:
+            listed.update(gguf_listed_checkpoints(((preferred_name,),)))
+    keys: dict[Path, str] = {}
+    for revision, revision_names in zip(matches, names):
+        revision_keys = gguf_variant_keys_by_checkpoint(revision_names, listed)
+        keys.update({snap: revision_keys[name] for snap, _blob, name in revision})
+    return keys
+
+
+def _main_key(snap: Path, main_keys: dict[Path, str]) -> str:
+    return (main_keys.get(snap) or "").lower()
+
+
+def _variant_keys_to_delete(
+    target_repo,
+    variant: str,
+    preferred_path: Optional[str] = None,
+) -> set[str]:
+    """return lowercase keys, accepting a bare-quant alias only for one path-qualified key."""
     wanted = (variant or "").strip().lower()
     if not wanted or "/" in wanted:
         return {wanted}
-    keys = {
-        gguf_variant_key(name).lower()
-        for _snap, _blob, name in _repo_file_matches(target_repo, _is_main_gguf_filename)
-    }
+    keys = {key.lower() for key in _main_gguf_variant_keys(target_repo, preferred_path).values()}
     if wanted in keys:
         return {wanted}
-    # PATH-qualified keys only, not is_qualified_gguf_variant_key: an H3 root stem's bare quant
-    # names both partitions, so it must not delete either.
+    # use path-qualified keys, not is_qualified_gguf_variant_key; H3 bare quants span partitions.
     aliased = {key for key in keys if "/" in key and bare_quant_alias(key).lower() == wanted}
     return aliased if len(aliased) == 1 else {wanted}
+
+
+def _audio_cpp_package_scope(target_repo, variant: str) -> tuple[frozenset[str], frozenset[str]]:
+    """return audio.cpp mix files and files protected by complete sibling mixes, else empty sets."""
+    try:
+        from core.inference.audio_cpp_models import package_variant_files
+    except Exception:  # noqa: BLE001 - no audio.cpp support, no package layout
+        return frozenset(), frozenset()
+    names = [name for _snap, _blob, name in _repo_file_matches(target_repo, lambda name: True)]
+    packages = package_variant_files(names)
+    if not packages:
+        return _umbrella_variant_scope(target_repo, variant)
+    wanted = (variant or "").strip().lower()
+    own = next((files for key, files in packages.items() if key.lower() == wanted), ())
+    protected = {path for key, files in packages.items() if key.lower() != wanted for path in files}
+    return frozenset(own), frozenset(protected)
+
+
+def _umbrella_variant_scope(target_repo, variant: str) -> tuple[frozenset[str], frozenset[str]]:
+    """``(own files, protected files)`` of one umbrella folder variant (``<Folder>/<file>`` key): its
+    voice embeddings and configs go with it, unless another cached variant of the folder lists them.
+    A sibling in the same directory still downloading is not listed yet, so its extras stay."""
+    from core.inference.audio_cpp_models import folder_row_for_download, resolve
+
+    repo_id = str(getattr(target_repo, "repo_id", ""))
+    row = folder_row_for_download(repo_id, variant)
+    model = resolve(row[0], network = False) if row else None
+    if model is None:
+        return frozenset(), frozenset()
+    # Every umbrella folder downloads on the same repo, so only a peer under this directory counts.
+    sibling_active = downloads.registry.has_active_peer_variant(
+        repo_id, variant, prefix = variant.rsplit("/", 1)[0] + "/"
+    )
+    own: set[str] = set()
+    protected: set[str] = set()
+    for candidate in model.cache_variants:
+        files = {f.path for f in candidate.files}
+        if candidate.primary and gguf_variant_key(candidate.primary).lower() == variant.lower():
+            own |= files if not sibling_active else {candidate.primary}
+        else:
+            protected |= files
+    return frozenset(own - protected), frozenset(protected)
 
 
 def _delete_gguf_variant_from_repos(
@@ -269,53 +442,72 @@ def _delete_gguf_variant_from_repos(
     *,
     sibling_active: bool = False,
     root: Optional[Path] = None,
+    preferred_path: Optional[str] = None,
 ) -> dict:
     failures: list[str] = []
     removed_snapshots = 0
     deleted_bytes = 0
     deleted_blobs = 0
     completed_hashes: set[str] = set()
+    selected_families: set[str] = set()
 
     for target_repo in target_repos:
         repo_dir = Path(target_repo.repo_path) if getattr(target_repo, "repo_path", None) else None
-        wanted_keys = _variant_keys_to_delete(target_repo, variant)
-        matched = _repo_file_matches(
-            target_repo,
-            lambda name, keys = wanted_keys: _is_main_gguf_filename(name)
-            and gguf_variant_key(name).lower() in keys,
+        wanted_keys = _variant_keys_to_delete(target_repo, variant, preferred_path)
+        main_keys = _main_gguf_variant_keys(target_repo, preferred_path)
+        package_files, protected = _audio_cpp_package_scope(target_repo, variant)
+        matched = [
+            match
+            for match in _repo_file_matches(
+                target_repo,
+                lambda name: name in package_files or _is_main_gguf_filename(name),
+            )
+            if match[2] in package_files or _main_key(match[0], main_keys) in wanted_keys
+            # keep components used by another downloaded mix, including MiniMax's shared decoder.
+            if match[2] not in protected
+        ]
+        selected_families.update(
+            gguf_variant_family(name).lower()
+            for _snap, _blob, name in matched
+            if _is_main_gguf_filename(name)
         )
 
         for snap, _blob, name in matched:
             try:
-                removed_snapshots += _unlink_snapshot_entry(snap)
+                removed_snapshots += _unlink_snapshot_entry(snap, repo_dir)
             except OSError as e:
                 failures.append(f"{name}: {e}")
 
         companion_matches: list[tuple[Path, Optional[Path], str]] = []
         if matched and not sibling_active and not _has_remaining_main_gguf(target_repo):
+            from core.inference.engram_tables import engram_table_precision
             companion_matches = _repo_file_matches(
                 target_repo,
-                # Companions: mmproj and the drafters Unsloth downloads (MTP with
-                # every variant, DSpark on opt-in). No main GGUF is left, so they
-                # cannot be launched; reclaim them with the last variant. An imatrix
-                # joins them: no longer offered as a variant, so a copy an older build
-                # fetched as one would be unreachable from the UI.
-                lambda name: _is_gguf_filename(name)
-                and (
-                    _is_mmproj_filename(name)
-                    or _is_reclaimable_drafter_path(name)
-                    or _is_imatrix_filename(name)
-                ),
+                # no main GGUF remains, so its companions and Engram tables cannot be launched.
+                lambda name: (
+                    _is_gguf_filename(name)
+                    and (
+                        _is_mmproj_filename(name)
+                        or _is_reclaimable_drafter_path(name)
+                        or _is_imatrix_filename(name)
+                    )
+                )
+                or engram_table_precision(name) is not None,
             )
             for snap, _blob, name in companion_matches:
                 try:
-                    removed_snapshots += _unlink_snapshot_entry(snap)
+                    removed_snapshots += _unlink_snapshot_entry(snap, repo_dir)
                 except OSError as e:
                     failures.append(f"{name}: {e}")
 
         ref_counts = _snapshot_blob_reference_counts(repo_dir)
+        cache_dir = root
+        if cache_dir is None and repo_dir is not None:
+            cache_dir = repo_dir.parent
         seen_blobs: set[Path] = set()
         for _snap, blob, name in [*matched, *companion_matches]:
+            # the scan's blob is wherever the snapshot link leads; only the repo's own blobs are this delete's to free.
+            blob = _own_blob_link(blob, repo_dir)
             if blob is None:
                 continue
             blob_hash = _blob_hash_from_path(blob)
@@ -332,8 +524,7 @@ def _delete_gguf_variant_from_repos(
                 continue
             try:
                 if blob.exists():
-                    deleted_bytes += blob.stat().st_size
-                    blob.unlink()
+                    deleted_bytes += _unlink_variant_blob(blob, cache_dir)
                     deleted_blobs += 1
             except OSError as e:
                 failures.append(f"{name}: {e}")
@@ -348,14 +539,47 @@ def _delete_gguf_variant_from_repos(
             ),
         )
 
-    incomplete_result = gguf_variants.delete_variant_incomplete_blobs_result(
-        repo_id,
-        variant,
-        hf_token,
-        extra_hashes = frozenset(completed_hashes),
-        companions = not sibling_active,
-        root = root,
+    cleanup_variant: Optional[str] = variant
+    protected_revisions: set[str] = set()
+    manifest = download_manifest.read_manifest("model", repo_id, variant, hub_cache = root)
+    manifest_families = (
+        {
+            gguf_variant_family(expected.path).lower()
+            for expected in manifest.expected_files
+            if _is_main_gguf_filename(expected.path)
+        }
+        if manifest is not None
+        else set()
     )
+    # bare-quant state is safe to purge only when its readable manifest identifies this checkpoint.
+    if selected_families and not (
+        manifest_families and manifest_families.issubset(selected_families)
+    ):
+        exact_family = next(iter(selected_families)) if len(selected_families) == 1 else None
+        cleanup_variant = (
+            exact_family if exact_family is not None and exact_family != variant.lower() else None
+        )
+        if manifest is not None and manifest.commit_hash:
+            protected_revisions.add(manifest.commit_hash)
+
+    if cleanup_variant is None:
+        incomplete_result = gguf_variants.VariantIncompleteDeleteResult(deleted = 0, unresolved = False)
+    else:
+        # A --ple download's partial standalone table: its hash is in the job's manifest only.
+        from core.inference.engram_tables import engram_table_precision
+        table_hashes = {
+            expected.sha256
+            for expected in (manifest.expected_files if manifest is not None else ())
+            if expected.sha256 and engram_table_precision(expected.path) and not sibling_active
+        }
+        incomplete_result = gguf_variants.delete_variant_incomplete_blobs_result(
+            repo_id,
+            cleanup_variant,
+            hf_token,
+            extra_hashes = frozenset(completed_hashes | table_hashes),
+            companions = not sibling_active,
+            root = root,
+        )
     if incomplete_result.unresolved:
         raise HTTPException(
             status_code = 409,
@@ -366,10 +590,19 @@ def _delete_gguf_variant_from_repos(
             ),
         )
 
-    state_purged = download_manifest.purge_state("model", repo_id, variant, hub_cache = root)
-    # Reclaim the empty quant folder so it stops 404ing on delete.
-    removed_dirs, dir_failures = _remove_empty_variant_dirs(target_repos, variant)
-    removed_snap_dirs, snap_dir_failures = _remove_empty_snapshot_dirs(target_repos)
+    state_purged = (
+        download_manifest.purge_state("model", repo_id, cleanup_variant, hub_cache = root)
+        if cleanup_variant is not None
+        else False
+    )
+    removed_dirs, dir_failures = (
+        _remove_empty_variant_dirs(target_repos, cleanup_variant)
+        if cleanup_variant is not None
+        else (0, [])
+    )
+    removed_snap_dirs, snap_dir_failures = _remove_empty_snapshot_dirs(
+        target_repos, frozenset(protected_revisions)
+    )
     removed_dirs += removed_snap_dirs
     dir_failures.extend(snap_dir_failures)
     if dir_failures:
@@ -401,6 +634,65 @@ def _delete_gguf_variant_from_repos(
     return {"status": "deleted", "repo_id": repo_id, "variant": variant}
 
 
+def _is_superseded_snapshot_file(
+    snap: Path,
+    repo_dir: Path,
+    commit: str,
+    published_revision: Optional[str],
+    keep_main_hashes: frozenset[str],
+) -> bool:
+    if not published_revision or not _is_own_snapshot_entry(snap, repo_dir):
+        return False
+    snapshots = repo_dir / "snapshots"
+    replacement = snapshots / published_revision / snap.relative_to(snapshots / commit)
+    try:
+        old = os.lstat(snap)
+        new = os.stat(replacement)
+    except OSError:
+        return False
+    if not stat.S_ISREG(old.st_mode) or os.path.samestat(old, new):
+        return False
+    if old.st_size != new.st_size:
+        return True
+    from hub.utils.snapshot_reuse import cached_file_digest, digest_kind
+
+    kinds = {kind for value in keep_main_hashes if (kind := digest_kind(value))}
+    for kind in sorted(kinds):
+        digest, _ = cached_file_digest(snap, kind)
+        if digest is None or digest in keep_main_hashes:
+            return False
+    return bool(kinds)
+
+
+def _has_unprotected_snapshot(
+    hub_cache: Path, repo_id: str, protected_revisions: frozenset[str]
+) -> bool:
+    """True unless every model dir for *repo_id* (any case) in *hub_cache* holds only protected snapshots. Errors answer True so the caller keeps its full scan."""
+    wanted = repo_id.lower()
+    try:
+        entries = list(hub_cache.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for entry in entries:
+        # mirror scan_cache_dir's repo id derivation from the folder name.
+        repo_type, sep, name = entry.name.partition("--")
+        if not sep or repo_type[:-1] != "model" or name.replace("--", "/").lower() != wanted:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+            snapshots = entry / "snapshots"
+            if not snapshots.exists():
+                continue
+            if any(snap.name not in protected_revisions for snap in snapshots.iterdir()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def reclaim_replaced_gguf_variant(
     repo_id: str,
     variant: str,
@@ -408,14 +700,10 @@ def reclaim_replaced_gguf_variant(
     hf_token: Optional[str] = None,
     *,
     hub_cache: Optional[str | Path] = None,
+    protected_revisions: frozenset[str] = frozenset(),
+    published_revision: Optional[str] = None,
 ) -> dict:
-    """Prune stale main-GGUF files for a variant after a replacement verified.
-
-    This is intentionally narrower than user-driven delete: it removes only
-    same-variant main files whose local blob hash is not in *keep_main_hashes*,
-    then unlinks their blobs only if no remaining snapshot references them.
-    Shared companions and sibling variants are left intact.
-    """
+    """Prune superseded weights for one GGUF variant under the caller's publication lock."""
     if not keep_main_hashes:
         logger.info(
             "Skipping stale GGUF reclaim for %s [%s]: current main hashes unresolved",
@@ -434,6 +722,28 @@ def reclaim_replaced_gguf_variant(
             "repo_id": repo_id,
             "variant": variant,
             "reason": "invalid_target",
+        }
+
+    if hub_cache is None:
+        from utils.hf_cache_settings import get_hf_cache_paths
+        hub_cache = get_hf_cache_paths().hub_cache
+    try:
+        target_hub_cache = Path(hub_cache).expanduser().resolve(strict = False)
+    except (OSError, RuntimeError, ValueError):
+        target_hub_cache = Path(hub_cache).expanduser()
+
+    # every mutation below is confined to unprotected snapshot dirs, so skip the all-roots scan when none exist.
+    if not _has_unprotected_snapshot(target_hub_cache, repo_id, protected_revisions):
+        logger.debug(
+            "Skipping stale GGUF reclaim for %s [%s]: no unprotected snapshots",
+            repo_id,
+            variant,
+        )
+        return {
+            "status": "skipped",
+            "repo_id": repo_id,
+            "variant": variant,
+            "reason": "nothing_to_reclaim",
         }
 
     failures: list[str] = []
@@ -457,14 +767,6 @@ def reclaim_replaced_gguf_variant(
             "variant": variant,
             "reason": "scan_failed",
         }
-
-    if hub_cache is None:
-        from utils.hf_cache_settings import get_hf_cache_paths
-        hub_cache = get_hf_cache_paths().hub_cache
-    try:
-        target_hub_cache = Path(hub_cache).expanduser().resolve(strict = False)
-    except (OSError, RuntimeError, ValueError):
-        target_hub_cache = Path(hub_cache).expanduser()
 
     candidate_repos = [
         repo_info
@@ -504,29 +806,40 @@ def reclaim_replaced_gguf_variant(
     for target_repo in target_repos:
         repo_dir = Path(target_repo.repo_path) if getattr(target_repo, "repo_path", None) else None
         stale_matches: list[tuple[Path, Optional[Path], str]] = []
-        matches = _repo_file_matches(
-            target_repo,
-            lambda name: _is_main_gguf_filename(name)
-            and gguf_variant_key(name).lower() == variant_key,
-        )
+        # hashes from another build at this quant would look stale for this build.
+        main_keys = _main_gguf_variant_keys(target_repo)
+        matches = [
+            match
+            for match in _repo_file_matches(target_repo, _is_main_gguf_filename)
+            if _main_key(match[0], main_keys) == variant_key
+        ]
         for snap, blob, name in matches:
-            # Prune only a file we can identify as a real, stale cache blob. A
-            # no-symlink snapshot file has no identifiable blob hash, so keep it.
-            blob_hash = (
-                _blob_hash_from_path(blob)
-                if cache_inventory._is_real_cache_blob(blob, repo_dir)
-                else None
-            )
+            if repo_dir is None:
+                continue
+            try:
+                commit = snap.relative_to(repo_dir / "snapshots").parts[0]
+            except (ValueError, IndexError):
+                continue
+            if commit in protected_revisions:
+                continue
+            own = _own_blob_link(blob, repo_dir)
+            if own is None:
+                if _is_superseded_snapshot_file(
+                    snap, repo_dir, commit, published_revision, keep_main_hashes
+                ):
+                    stale_matches.append((snap, None, name))
+                continue
+            blob_hash = _blob_hash_from_path(own)
             if blob_hash is None or blob_hash in keep_main_hashes:
                 continue
-            stale_matches.append((snap, blob, name))
+            stale_matches.append((snap, own, name))
 
         if not stale_matches:
             continue
 
         for snap, _blob, name in stale_matches:
             try:
-                removed_snapshots += _unlink_snapshot_entry(snap)
+                removed_snapshots += _unlink_snapshot_entry(snap, repo_dir)
             except OSError as e:
                 failures.append(f"{name}: {e}")
 
@@ -546,8 +859,7 @@ def reclaim_replaced_gguf_variant(
                 continue
             try:
                 if blob.exists():
-                    deleted_bytes += blob.stat().st_size
-                    blob.unlink()
+                    deleted_bytes += _unlink_variant_blob(blob, target_hub_cache)
                     deleted_blobs += 1
             except OSError as e:
                 failures.append(f"{name}: {e}")
@@ -555,8 +867,12 @@ def reclaim_replaced_gguf_variant(
     removed_dirs = 0
     dir_failures: list[str] = []
     if target_repos:
-        removed_dirs, dir_failures = _remove_empty_variant_dirs(target_repos, variant)
-        removed_snap_dirs, snap_dir_failures = _remove_empty_snapshot_dirs(target_repos)
+        removed_dirs, dir_failures = _remove_empty_variant_dirs(
+            target_repos, variant, protected_revisions
+        )
+        removed_snap_dirs, snap_dir_failures = _remove_empty_snapshot_dirs(
+            target_repos, protected_revisions
+        )
         removed_dirs += removed_snap_dirs
         dir_failures.extend(snap_dir_failures)
         failures.extend(dir_failures)
@@ -603,6 +919,13 @@ def _loaded_id_matches_repo(loaded_id: str, repo_id: str) -> bool:
         loaded_path = Path(loaded_id).expanduser().resolve(strict = False)
     except (OSError, RuntimeError, ValueError):
         return False
+    # An on-device model outside the cache is named by its path (local_model_actions).
+    if Path(repo_id).is_absolute():
+        try:
+            held = Path(repo_id).resolve(strict = False)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return loaded_path == held or loaded_path.is_relative_to(held)
     for repo_dir in iter_repo_cache_dirs("model", repo_id):
         try:
             resolved_repo = repo_dir.resolve(strict = False)
@@ -634,27 +957,26 @@ _LOAD_STATE_UNVERIFIABLE_DETAIL = (
 def _llama_cpp_blocks_delete(repo_id: str, variant: Optional[str]) -> bool:
     """Whether the llama.cpp backend holds *repo_id* (/variant). Acquiring fails open (import error means nothing loaded); reading load state is unguarded so a raise propagates and the caller fails closed rather than delete a live model."""
     try:
+        from core.inference import model_slots
         from routes.inference import get_llama_cpp_backend
-        backend = get_llama_cpp_backend()
+
+        backends = [get_llama_cpp_backend(), *(slot.llama for slot in model_slots.resident())]
+        filling = model_slots.filling_model()
     except Exception as e:
         logger.debug(f"llama.cpp backend unavailable during delete guard for {repo_id}: {e}")
         return False
-    loaded_id = backend.model_identifier
-    loaded_variant = getattr(backend, "hf_variant", None)
-    if backend.is_active and not backend.is_loaded and loaded_id:
-        return _loaded_repo_variant_blocks_delete(
-            loaded_id,
-            repo_id,
-            variant,
-            loaded_variant,
-        )
-    if backend.is_loaded and loaded_id:
-        return _loaded_repo_variant_blocks_delete(
-            loaded_id,
-            repo_id,
-            variant,
-            loaded_variant,
-        )
+    if filling and _loaded_id_matches_repo(filling, repo_id):
+        return True
+    for backend in backends:
+        loaded_id = backend.model_identifier
+        if (backend.is_active or backend.is_loaded) and loaded_id:
+            if _loaded_repo_variant_blocks_delete(
+                loaded_id,
+                repo_id,
+                variant,
+                getattr(backend, "hf_variant", None),
+            ):
+                return True
     return False
 
 
@@ -662,25 +984,27 @@ def _inference_backend_blocks_delete(repo_id: str) -> bool:
     """Whether the subprocess inference backend holds *repo_id*; same fail-open-on-acquire / surface-on-query contract as :func:`_llama_cpp_blocks_delete`."""
     try:
         from core.inference.orchestrator import peek_inference_backend
+        from core.inference import model_slots
 
-        # Peek, never construct: building one just to learn nothing is loaded imports torch.
-        backend = peek_inference_backend()
+        primary = peek_inference_backend()
+        kept = [slot.orchestrator for slot in model_slots.resident()]
     except Exception as e:
         logger.debug(f"Inference backend unavailable during delete guard for {repo_id}: {e}")
         return False
-    if backend is None:
-        return False
-    active_name = backend.active_model_name
-    return bool(active_name) and _loaded_id_matches_repo(active_name, repo_id)
+    for backend in (primary, *kept):
+        if backend is None:
+            continue
+        active_name = backend.active_model_name
+        if active_name and _loaded_id_matches_repo(active_name, repo_id):
+            return True
+    for backend in kept:
+        if any(_loaded_id_matches_repo(m, repo_id) for m in getattr(backend, "loading_models", ())):
+            return True
+    return False
 
 
 def _diffusion_blocks_delete(repo_id: str) -> Optional[str]:
-    """The 400 detail if the Images backend holds *repo_id*, else None.
-
-    Queries the ACTIVE engine: on a native selection the diffusers singleton reports
-    unloaded while sd-cli still generates from the cached GGUF. Same
-    fail-open-on-acquire contract as :func:`_llama_cpp_blocks_delete`.
-    """
+    """The 400 detail if the Images backend holds *repo_id*, else None. Queries the ACTIVE engine: on a native selection the diffusers singleton reports unloaded while sd-cli still generates from the cached GGUF. Same fail-open-on-acquire contract as :func:`_llama_cpp_blocks_delete`."""
     try:
         from core.inference.diffusion_engine_router import get_active_diffusion_engine
         engine = get_active_diffusion_engine()
@@ -699,15 +1023,96 @@ def _diffusion_blocks_delete(repo_id: str) -> Optional[str]:
     for lid in getattr(engine, "loading_repo_ids", tuple)():
         if _loaded_id_matches_repo(str(lid), repo_id):
             return "An Images model load is using this repo; wait for it to finish"
+    # Cancelled but not yet unwound: deleting here yanks blobs from under a live Hub call.
+    for lid in getattr(engine, "draining_repo_ids", tuple)():
+        if _loaded_id_matches_repo(str(lid), repo_id):
+            return "An Images model load is still releasing this repo; wait for it to finish"
+    return None
+
+
+def any_model_load_blocks_cache_clear() -> Optional[str]:
+    """Any loaded model blocks a clear (sd.cpp rereads companion files); a raising backend fails closed."""
+    try:
+        from core.inference import model_slots
+        from routes.inference import get_llama_cpp_backend
+
+        backend = get_llama_cpp_backend()
+        kept = model_slots.resident()
+        kept_loading = model_slots.any_loading()
+    except Exception as exc:  # noqa: BLE001 - unavailable is not "in use"
+        logger.debug(f"llama.cpp backend unavailable during the cache-clear guard: {exc}")
+    else:
+        if (backend.is_loaded or backend.is_active) and backend.model_identifier:
+            return "Unload the model before clearing the model cache"
+        if any(
+            model_slots.in_use(slot) or slot.llama.is_loaded or slot.llama.is_active
+            for slot in kept
+        ):
+            return "Unload the model before clearing the model cache"
+        if kept_loading:
+            return "A model load is using the cache; wait for it to finish"
+
+    # An HF-backed chat load has no llama-server until its GGUF downloads, and those files
+    # bypass the download registry, so is_active and the reservation miss it.
+    try:
+        from core.inference.llama_cpp import chat_load_active
+        loading_chat = chat_load_active()
+    except Exception as exc:  # noqa: BLE001 - unavailable is not "in use", as above
+        logger.debug(f"Chat load state unavailable during the cache-clear guard: {exc}")
+    else:
+        if loading_chat:
+            return "A model load is using the cache; wait for it to finish"
+
+    try:
+        from core.inference.orchestrator import peek_inference_backend
+
+        # Peek, never construct: building one just to learn nothing is loaded imports torch.
+        engine = peek_inference_backend()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Inference backend unavailable during the cache-clear guard: {exc}")
+    else:
+        if engine is not None and engine.active_model_name:
+            return "Unload the model before clearing the model cache"
+
+    for label, load in (
+        ("Images", "core.inference.diffusion_engine_router:get_active_diffusion_engine"),
+        ("Video", "core.inference.video:get_video_backend"),
+    ):
+        module_name, _, attr = load.partition(":")
+        try:
+            module = __import__(module_name, fromlist = [attr])
+            held = getattr(module, attr)()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{label} backend unavailable during the cache-clear guard: {exc}")
+            continue
+        if held is None:
+            continue
+        if held.status().get("loaded"):
+            return "Unload the model before clearing the model cache"
+        if any(getattr(held, "loaded_repo_ids", tuple)()):
+            return "Unload the model before clearing the model cache"
+        if any(getattr(held, "loading_repo_ids", tuple)()):
+            return f"An {label} model load is using the cache; wait for it to finish"
+        # Cancelled loads keep reading in _prefetch_files while draining; clear-all must refuse too.
+        if any(getattr(held, "draining_repo_ids", tuple)()):
+            return f"An {label} model load is still unwinding; wait for it to finish"
+
+    # Dictation sidecars read the same hub cache, so a resident STT worker blocks the clear.
+    try:
+        from core.inference import stt_registry
+        dictation = stt_registry.resident()
+    except Exception as exc:  # noqa: BLE001 - unavailable is not "in use", as above
+        logger.debug(f"Dictation unavailable during the cache-clear guard: {exc}")
+    else:
+        if dictation.get("model"):
+            return "Unload the dictation model before clearing the model cache"
+        if dictation.get("loading"):
+            return "A dictation model load is using the cache; wait for it to finish"
     return None
 
 
 def _video_blocks_delete(repo_id: str) -> Optional[str]:
-    """The 400 detail if the Video backend holds or is fetching *repo_id*, else None.
-
-    Video repos share the On Device delete action, so a live Wan / LTX / Hunyuan
-    pipeline could otherwise lose its snapshot. Mirrors :func:`_diffusion_blocks_delete`.
-    """
+    """The 400 detail if the Video backend holds or is fetching *repo_id*, else None. Video repos share the On Device delete action, so a live Wan / LTX / Hunyuan pipeline could otherwise lose its snapshot. Mirrors :func:`_diffusion_blocks_delete`."""
     try:
         from core.inference.video import get_video_backend
         backend = get_video_backend()
@@ -721,8 +1126,7 @@ def _video_blocks_delete(repo_id: str) -> Optional[str]:
             held = status.get(key)
             if held and _loaded_id_matches_repo(str(held), repo_id):
                 return "Unload the model before deleting"
-    # The native H3 runtime re-reads its Qwen encoder and both VAEs from companion repos that are
-    # neither of the two ids above, so refuse those as well, exactly as the Images guard does.
+    # The native H3 runtime re-reads its Qwen encoder and both VAEs from companion repos that are neither of the two ids above, so refuse those as well.
     for lid in getattr(backend, "loaded_repo_ids", tuple)():
         if _loaded_id_matches_repo(str(lid), repo_id):
             return "Unload the model before deleting"
@@ -743,13 +1147,7 @@ def _is_companion_base_repo(repo_id: str) -> bool:
 
 
 def _variant_is_a_required_companion_asset(repo_id: str, variant: str) -> bool:
-    """Whether *variant* names a file an installed checkpoint's native load actually opens.
-
-    Not "would this empty the repo": the asset is a FIXED filename, so a sibling quant left
-    behind substitutes for nothing. Fails CLOSED, and cheaply -- a True here only runs the
-    dependants check, which answers "nobody needs it" for every ordinary repo and lets the
-    delete through.
-    """
+    """Whether *variant* names a file an installed checkpoint's native load actually opens. Not "would this empty the repo": the asset is a FIXED filename, so a sibling quant left behind substitutes for nothing. Fails CLOSED, and cheaply: a True here only runs the dependants check, which answers "nobody needs it" for every ordinary repo and lets the delete through."""
     from hub.services.models import cache_inventory
     from hub.utils import companion_assets
     from hub.utils.gguf import extract_quant_label
@@ -789,15 +1187,40 @@ async def delete_cached_model_response(
     cache_path: Optional[str] = None,
     only_if_orphan: bool = False,
 ):
-    """Delete a cached model repo (or a specific GGUF variant) from the HF cache.
+    """only_if_orphan turns a repo that became an installed checkpoint since listing into a 409."""
+    account_access.require_installation_owner()
+    from core.inference.audio_cpp_models import cached_folder_target, folder_row_for_download
 
-    When *variant* is provided, only the GGUF files matching that quant label
-    are removed (e.g. ``UD-Q4_K_XL``).  Otherwise the entire repo is deleted.
-    Refuses if the model is currently loaded for inference.
-
-    *only_if_orphan* is Free up space's precondition: 409 rather than delete when the repo has
-    become an installed checkpoint since the list the caller is acting on was built.
-    """
+    # Delete an umbrella folder's own variant keys, never the repo, which holds every other folder.
+    folder = await asyncio.to_thread(cached_folder_target, repo_id, (variant or "").strip() or None)
+    if folder is not None:
+        umbrella, keys = folder
+        if not keys:
+            raise HTTPException(status_code = 404, detail = "Model not found in cache")
+        # Reserve every key first, so a later key's download cannot start midway.
+        repo_key = await asyncio.to_thread(resolve_cached_repo_id_case, umbrella, repo_type = "model")
+        reserved: list[str] = []
+        try:
+            for key in keys:
+                if not downloads.registry.begin_delete(repo_key, key):
+                    raise HTTPException(
+                        status_code = 400,
+                        detail = "Cancel the active downloads before deleting.",
+                    )
+                reserved.append(key)
+            result: dict = {}
+            for key in keys:
+                result = await delete_cached_model_response(
+                    umbrella,
+                    key,
+                    hf_token,
+                    cache_path,
+                    only_if_orphan = only_if_orphan,
+                )
+        finally:
+            for key in reserved:
+                downloads.registry.end_delete(repo_key, key)
+        return {**result, "repo_id": repo_id, "variant": variant}
     if not _is_valid_repo_id(repo_id):
         raise HTTPException(status_code = 400, detail = "Invalid repo_id format")
     variant = (variant or "").strip() or None
@@ -806,18 +1229,26 @@ async def delete_cached_model_response(
             status_code = 400,
             detail = f"Invalid gguf_variant: {variant!r}",
         )
+    guard_id = (await asyncio.to_thread(folder_row_for_download, repo_id, variant) or (repo_id,))[0]
+    # A base listed from its artifact mirror's copy deletes that copy, so guard both identities.
+    mirror_id = (
+        await asyncio.to_thread(cache_inventory.artifact_mirror_delete_id, repo_id, cache_path)
+        if variant is None
+        else None
+    )
+    guard_ids = (guard_id, mirror_id) if mirror_id else (guard_id,)
 
-    # Guard fails closed: if a live backend's load state can't be read, abort
-    # with 503 rather than risk unlinking weights under a running process.
-    # Every guard is sync and the chat ones reach get_inference_backend(), whose cold build waits
-    # on hardware detection. One worker keeps the `or` short-circuit and keeps the event loop free.
+    # Fail closed with 503 rather than unlink weights under a running process.
     def _load_state_blocks_delete() -> Optional[str]:
-        if _llama_cpp_blocks_delete(repo_id, variant) or (
-            _inference_backend_blocks_delete(repo_id)
-        ):
-            return "Unload the model before deleting"
-        # The guards above are chat-only; Images / Video hold their own pipelines.
-        return _diffusion_blocks_delete(repo_id) or _video_blocks_delete(repo_id)
+        for gid in guard_ids:
+            if _llama_cpp_blocks_delete(gid, variant) or _inference_backend_blocks_delete(gid):
+                return "Unload the model before deleting"
+            if _audio_cpp_blocks_delete(gid):
+                return "Unload the audio model before deleting"
+            blocked = _diffusion_blocks_delete(gid) or _video_blocks_delete(gid)
+            if blocked:
+                return blocked
+        return None
 
     try:
         blocks_detail = await asyncio.to_thread(_load_state_blocks_delete)
@@ -834,18 +1265,25 @@ async def delete_cached_model_response(
         )
 
     repo_key = await asyncio.to_thread(resolve_cached_repo_id_case, repo_id, repo_type = "model")
-    if not downloads.registry.begin_delete(repo_key, variant):
-        detail = (
-            f"Cancel the {variant} download before deleting it."
-            if variant is not None
-            else "Cancel the active downloads before deleting."
+    reserved_keys = [repo_key]
+    if mirror_id:
+        reserved_keys.append(
+            await asyncio.to_thread(resolve_cached_repo_id_case, mirror_id, repo_type = "model")
         )
-        raise HTTPException(status_code = 400, detail = detail)
+    reserved: list[str] = []
+    for key in reserved_keys:
+        if not downloads.registry.begin_delete(key, variant):
+            for held in reserved:
+                downloads.registry.end_delete(held, variant)
+            detail = (
+                f"Cancel the {variant} download before deleting it."
+                if variant is not None
+                else "Cancel the active downloads before deleting."
+            )
+            raise HTTPException(status_code = 400, detail = detail)
+        reserved.append(key)
     try:
-        # Re-derived now the scope is reserved, as only_if_orphan re-derives its own answer
-        # below. The first read ran before the reservation existed, so a load starting in
-        # between published its claim too late to be seen, and begin_delete misses it too:
-        # image and video loads download directly rather than through a registry claim.
+        # recheck after reserving the scope so a concurrent load claim is visible.
         try:
             blocks_detail = await asyncio.to_thread(_load_state_blocks_delete)
         except Exception as e:
@@ -859,17 +1297,89 @@ async def delete_cached_model_response(
                 status_code = 400,
                 detail = blocks_detail,
             )
-        return await asyncio.to_thread(
+        preferred_path = None
+        if variant is not None:
+            try:
+                preferred_path = await gguf_variants.cached_gguf_variant_source_path(
+                    repo_id, variant, hf_token
+                )
+            except Exception as exc:  # noqa: BLE001 -- local readiness is the offline fallback
+                logger.debug(
+                    "Could not resolve the scoped GGUF source for %s [%s]: %s",
+                    repo_id,
+                    variant,
+                    download_registry.scrub_secrets(str(exc), hf_token = hf_token),
+                )
+        result = await asyncio.to_thread(
             _delete_cached_model_blocking,
-            repo_id,
+            mirror_id or repo_id,
             variant,
             hf_token,
             cache_path,
             only_if_orphan = only_if_orphan,
+            preferred_path = preferred_path,
         )
+        # prune stale audio.cpp hardlinks that retain deleted blobs; current farms are unchanged.
+        from core.inference.audio_cpp_files import prune_link_farm
+        from hub.utils.hf_cache_state import hf_cache_roots
+
+        # prune every remembered root because the owning cache may not be active.
+        def _prune_all() -> None:
+            for root in hf_cache_roots():
+                prune_link_farm(root)
+
+        await asyncio.to_thread(_prune_all)
+        from core.inference.audio_cpp_models import forget
+
+        forget()
+        return {**result, "repo_id": repo_id} if mirror_id else result
     finally:
-        downloads.registry.end_delete(repo_key, variant)
+        for key in reserved:
+            downloads.registry.end_delete(key, variant)
         cache_inventory.invalidate_hf_cache_scans()
+
+
+def _audio_cpp_blocks_delete(repo_id: str) -> bool:
+    """Whether an audio.cpp model from this repo is resident or loading. An umbrella id names a
+    subfolder of the repo, so the id comparisons of the other guards never match it."""
+    from core.inference.audio_cpp_models import (
+        is_umbrella_id,
+        parse_identifier,
+        resolve,
+        split_variant_ref,
+    )
+    from core.inference.orchestrator import peek_inference_backend
+    from core.inference.stt_audiocpp_sidecar import QWEN3_ALIGNER, get_audio_cpp_stt_sidecar
+
+    wanted = (repo_id or "").strip().lower()
+
+    def holds(name) -> bool:
+        if not isinstance(name, str):
+            return False
+        base = split_variant_ref(name)[0]
+        ref = parse_identifier(base) if not base.lower().endswith(".gguf") else None
+        if ref is None or not ref.repo_id:
+            return False
+        # A folder is also held by a model loading it as a companion (MioTTS opens MioCodec).
+        if wanted in (ref.repo_id.lower(), ref.id.lower()):
+            return True
+        if not is_umbrella_id(wanted):
+            return False
+        model = resolve(base, network = False)
+        return bool(model and any(c.id.lower() == wanted for c in model.companions))
+
+    backend = peek_inference_backend()
+    active = getattr(backend, "active_model_name", None) if backend is not None else None
+    loading = tuple(getattr(backend, "loading_models", ()) or ()) if backend is not None else ()
+    sidecar = get_audio_cpp_stt_sidecar()
+    if wanted == QWEN3_ALIGNER.id.lower() and sidecar.holds_timestamp_aligner:
+        return True
+    return (
+        holds(active)
+        or any(holds(name) for name in loading)
+        or holds(sidecar.loaded_model)
+        or holds(sidecar.loading_model)
+    )
 
 
 def _delete_cached_model_blocking(
@@ -879,24 +1389,20 @@ def _delete_cached_model_blocking(
     cache_path: Optional[str] = None,
     *,
     only_if_orphan: bool = False,
+    preferred_path: Optional[str] = None,
 ) -> dict:
-    # Free up space asks for this: the row it is removing was an orphan when the list was built,
-    # and the list can be minutes old. A download of that same repo finishing in the background
-    # turns it into an installed checkpoint, and neither guard below catches that -- begin_delete
-    # only refuses a download still in flight, and the companion guard deliberately ignores the
-    # target as its own dependent. Re-derived here, after begin_delete has closed the repo to new
-    # downloads, so the answer cannot go stale between the check and the unlink.
+    from hub.utils.gguf_sources import cached_gguf_action_path
+
+    cache_path = cached_gguf_action_path(repo_id, variant, cache_path, preferred_path)
+    # recheck orphan status because a download can finish after the free-space listing.
     if only_if_orphan:
         from hub.services.models import companion_cleanup
         from hub.utils import companion_assets
 
         try:
-            copies = companion_cleanup._repos_by_id(cache_inventory.all_hf_cache_scans()).get(
-                repo_id.strip().lower(), []
-            )
-            # Only the copy being removed. The orphan listing emits one row per cache root
-            # precisely because a delete is scoped to one, so a full-pipeline copy in another
-            # remembered cache must not veto removing the companion-only copy that was listed.
+            scans = cache_inventory.all_hf_cache_scans()
+            copies = companion_cleanup._repos_by_id(scans).get(repo_id.strip().lower(), [])
+            # check only this root; a full copy elsewhere must not block deleting this orphan row.
             if cache_path:
                 wanted = Path(cache_path)
                 copies = [
@@ -905,13 +1411,9 @@ def _delete_cached_model_blocking(
                     if getattr(r, "repo_path", None) and Path(getattr(r, "repo_path")) == wanted
                 ]
                 if not copies:
-                    # No fallback to the other copies. An empty match means the target root is
-                    # not in this scan (its scan failed, or the copy is gone), and the delete
-                    # below can still purge that directory by path -- so concluding "orphan" from
-                    # copies we did not look at is exactly the fail-open this precondition exists
-                    # to prevent. Raising here lands in the fail-closed 503 below.
+                    # An empty match means the target root is not in this scan, and concluding "orphan" from copies we did not look at is the fail-open this precondition prevents; raising lands in the 503.
                     raise RuntimeError(f"cache root not present in the scan: {cache_path}")
-            still_orphan = not any(companion_assets.repo_holds_denoiser(repo) for repo in copies)
+            still_orphan = not any(companion_assets.repo_is_install(repo, scans) for repo in copies)
         except Exception as e:
             logger.warning(f"Orphan re-check failed for {repo_id}; refusing delete: {e}")
             raise HTTPException(
@@ -927,27 +1429,10 @@ def _delete_cached_model_blocking(
                 ),
             )
 
-    # A companion base repo carries the text encoders, VAE and tokenizer for every quant of its
-    # family, so removing it while one is installed leaves that quant unloadable with nothing on
-    # screen to say why. Derived from what is installed right now, never from a stored count, and
-    # only for a WHOLE-repo delete: a variant delete cannot touch another repo. Deleting the
-    # dependants first makes the base an orphan, which Free up space then offers.
-    #
-    # Here rather than in the async caller so it shares this function's cache walk and its stubs:
-    # the check IS part of the destructive stage, and a caller that replaces that stage should not
-    # end up with half of it still running.
-    # A variant delete normally cannot touch another repo, so the guard is a whole-repo check.
-    # The exception is a companion whose asset IS a named GGUF variant: native Qwen-Image opens
-    # exactly Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf inside a chat GGUF repo, so removing that one
-    # quant strands the image checkpoint however many siblings remain, and none of them is a
-    # substitute for a fixed filename. A FLAG, never a rewrite of `variant`: that name is the
-    # destructive scope, and widening it here would delete every revision and manifest the user
-    # did not ask for, and purge a sibling quant out from under an in-flight download.
+    # A companion base repo carries the text encoders, VAE and tokenizer for every quant of its family, so removing it while one is installed leaves that quant unloadable with nothing on screen to say why. Derived from what is installed right now, never from a stored count, and only for a WHOLE-repo delete; deleting the dependants first makes the base an orphan, which Free up space then offers. Here rather than in the async caller so it shares this function's cache walk and stubs: the check IS part of the destructive stage. The exception is a companion whose asset IS a named GGUF variant: native Qwen-Image opens exactly Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf inside a chat GGUF repo, so removing that one quant strands the image checkpoint however many siblings remain, and none of them is a substitute for a fixed filename. A FLAG, never a rewrite of `variant`: that name is the destructive scope, and widening it here would delete every revision and manifest the user did not ask for, and purge a sibling quant out from under an in-flight download.
     guard_this_delete = variant is None or _variant_is_a_required_companion_asset(repo_id, variant)
     if guard_this_delete and _is_companion_base_repo(repo_id):
-        # Fails CLOSED, and only here: the lookup above already established this repo IS a
-        # companion base, so an unreadable cache means the dependants cannot be enumerated, not
-        # that there are none. Every other repo skips the check entirely and is unaffected.
+        # Fails CLOSED, and only here: the lookup above already established this repo IS a companion base, so an unreadable cache means the dependants cannot be enumerated, not that there are none.
         try:
             shared_detail = _companion_share_blocks_delete(repo_id)
         except Exception as e:
@@ -963,17 +1448,14 @@ def _delete_cached_model_blocking(
             raise HTTPException(status_code = 400, detail = shared_detail)
 
     try:
-        # If a sibling quant is downloading concurrently, restrict this delete to
-        # the variant's own files and leave the shared mmproj companion for it.
+        # If a sibling quant is downloading concurrently, restrict this delete to the variant's own files and leave the shared mmproj companion for it.
         sibling_active = bool(
             variant and downloads.registry.has_active_peer_variant(repo_id, variant)
         )
 
         cache_scans = cache_inventory.all_hf_cache_scans()
 
-        # A repo can live in several remembered caches. Group its copies by the
-        # cache root that owns each, then target exactly one cache so a delete
-        # never removes copies in other, previously selected caches.
+        # A repo can live in several remembered caches, so target exactly one or a delete removes copies in other, previously selected caches.
         owners: dict = {}
         for hf_cache in cache_scans:
             for repo_info in hf_cache.repos:
@@ -1055,6 +1537,7 @@ def _delete_cached_model_blocking(
                 hf_token,
                 sibling_active = sibling_active,
                 root = target_root,
+                preferred_path = preferred_path,
             )
 
         deleted_revisions = False
@@ -1064,7 +1547,9 @@ def _delete_cached_model_blocking(
             ]
             if not revision_hashes:
                 continue
-            delete_strategy = hf_cache.delete_revisions(*revision_hashes)
+            delete_strategy = hf_cache_scan.scan_of_repo(hf_cache, repo_info).delete_revisions(
+                *revision_hashes
+            )
             logger.info(
                 f"Deleting cached model {repo_id} from "
                 f"{getattr(hf_cache, 'cache_dir', '<unknown>')}: "

@@ -2,7 +2,8 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Delete02Icon, FlimSlateIcon, MusicNote01Icon } from "@hugeicons/core-free-icons";
+import { TrashIcon } from "@/lib/hugeicons-derived";
+import { FlimSlateIcon, MusicNote01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 
 import { Button } from "@/components/ui/button";
@@ -11,33 +12,28 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import {
-  CHAT_AUDIO_DROP_ACCEPT,
-  CHAT_VIDEO_DROP_ACCEPT,
-} from "@/features/native-intents/drop-paths";
 import { useNativeFileDrop } from "@/features/native-intents";
 import { cn } from "@/lib/utils";
 import { toast } from "@/lib/toast";
 
-import { createReferenceSelectionGate, readReferenceFile } from "./reference-budget";
+import {
+  REFERENCE_DROP_ACCEPT,
+  REFERENCE_PICKER_ACCEPT,
+  createReferenceSelectionGate,
+  readReferenceFile,
+} from "./reference-budget";
+import { classifiedAttachmentFile } from "@/lib/video-utils";
 
-/** One staged reference file: the data URL the request carries, plus its name for the chip. */
 export interface ReferenceMedia {
   name: string;
   dataUrl: string;
   durationSeconds?: number;
 }
 
-/** How long to wait for a browser to report a clip's duration before giving up on it. */
 export const REFERENCE_DURATION_TIMEOUT_MS = 15_000;
 
-/** Read a clip's duration, resolving undefined when the browser cannot report one.
- *
- * An element firing neither loadedmetadata nor error would leave this pending forever, and
- * its picker slot with it, so the wait is bounded; callers already treat an unknown duration
- * as "no auto trim". The source stays a data URL because WebKit reports no metadata for an
- * object URL, and losing the duration costs more than the extra parse saves.
- */
+/** Bounded, since an element firing neither event would hang the slot. Stays a data URL
+ * because WebKit reports no metadata for an object URL. */
 function readVideoDuration(dataUrl: string): Promise<number | undefined> {
   return new Promise((resolve) => {
     const media = document.createElement("video");
@@ -49,7 +45,7 @@ function readVideoDuration(dataUrl: string): Promise<number | undefined> {
       media.onloadedmetadata = null;
       media.onerror = null;
       media.removeAttribute("src");
-      // Without a load() the element can keep the resource it was decoding.
+      // Without load() the element can keep the resource it was decoding.
       media.load();
       resolve(duration);
     };
@@ -62,7 +58,6 @@ function readVideoDuration(dataUrl: string): Promise<number | undefined> {
   });
 }
 
-/** Reference video or audio picker that displays the selected filename. */
 export function ReferenceMediaPicker({
   kind,
   value,
@@ -73,13 +68,10 @@ export function ReferenceMediaPicker({
   kind: "video" | "audio";
   value: ReferenceMedia | null;
   onChange: (media: ReferenceMedia | null) => void;
-  /** Prompt shown in the empty state. */
   label: string;
-  /** Half-height row, for the soundtrack slot that sits under its video. */
   compact?: boolean;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  // Only the newest read from this mounted picker may update the list.
   const [gate] = useState(createReferenceSelectionGate);
   useEffect(() => gate.mount(), [gate]);
   // Index-keyed slots can receive a sibling when an earlier reference is removed.
@@ -91,9 +83,12 @@ export function ReferenceMediaPicker({
   }, [value, gate]);
 
   const readFile = useCallback(
-    (file: File | undefined | null) => {
-      if (!file) return;
+    async (picked: File | undefined | null) => {
+      if (!picked) return;
       const claim = gate.begin();
+      // A .3gp may be a recording or a clip, so read its tracks before the kind check.
+      const file = await classifiedAttachmentFile(picked);
+      if (!claim.isCurrent()) return;
       readReferenceFile(kind, file, {
         onLoaded: (dataUrl) => {
           if (!claim.isCurrent()) return;
@@ -116,11 +111,10 @@ export function ReferenceMediaPicker({
     [gate, kind, onChange],
   );
 
-  // Tauri suppresses the webview's own drop events, so the handlers below never
-  // fire on the desktop app; this claims the OS drop for the button (#9036).
+  // Tauri suppresses webview drop events, so claim the OS drop here (#9036).
   const { ref: dropRef, dragging, dragHandlers } = useNativeFileDrop({
-    onFiles: (files) => readFile(files[0]),
-    accept: kind === "video" ? CHAT_VIDEO_DROP_ACCEPT : CHAT_AUDIO_DROP_ACCEPT,
+    onFiles: (files) => void readFile(files[0]),
+    accept: REFERENCE_DROP_ACCEPT[kind],
     multiple: false,
   });
 
@@ -130,7 +124,7 @@ export function ReferenceMediaPicker({
     return (
       <div
         className={cn(
-          "flex items-center gap-2 rounded-[10px] border border-border bg-muted/30 px-2.5",
+          "flex items-center gap-2 rounded-full border border-border bg-muted/30 px-2.5",
           compact ? "h-8" : "h-11",
         )}
       >
@@ -156,7 +150,7 @@ export function ReferenceMediaPicker({
                 if (inputRef.current) inputRef.current.value = "";
               }}
             >
-              <HugeiconsIcon icon={Delete02Icon} className="size-3.5" />
+              <HugeiconsIcon icon={TrashIcon} className="size-3.5" />
             </Button>
           </TooltipTrigger>
           <TooltipContent>Remove</TooltipContent>
@@ -172,11 +166,11 @@ export function ReferenceMediaPicker({
       onClick={() => inputRef.current?.click()}
       {...dragHandlers}
       className={cn(
-        "flex w-full items-center justify-center gap-1.5 rounded-[10px] border border-dashed text-ui-11 transition-colors",
+        "flex w-full items-center justify-center gap-1.5 rounded-full border border-dashed text-ui-11 transition-colors",
         compact ? "h-8" : "h-11",
         dragging
-          ? "border-primary/60 bg-primary/5 text-foreground"
-          : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+          ? "border-wash-30 bg-wash-3 dark:border-wash-60 dark:bg-wash-5 text-foreground"
+          : "border-border text-muted-foreground hover:border-[color-mix(in_oklab,var(--foreground)_calc(30%*var(--contrast-edge-gain,1)),transparent)] hover:text-foreground",
       )}
     >
       <HugeiconsIcon icon={icon} className="size-3.5" />
@@ -184,9 +178,9 @@ export function ReferenceMediaPicker({
       <input
         ref={inputRef}
         type="file"
-        accept={`${kind}/*`}
+        accept={REFERENCE_PICKER_ACCEPT[kind]}
         className="hidden"
-        onChange={(e) => readFile(e.target.files?.[0])}
+        onChange={(e) => void readFile(e.target.files?.[0])}
       />
     </button>
   );

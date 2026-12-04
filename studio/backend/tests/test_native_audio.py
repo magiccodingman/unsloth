@@ -13,6 +13,38 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import importlib
+import types
+from unittest.mock import MagicMock
+
+
+# inference.py imports unsloth; stub explicitly, the source scan misses this path.
+_STUBBED: list[str] = []
+
+
+def _stub_if_missing(name, attrs):
+    """Stub a dep the backend test matrix does not install, or collection fails and takes the job down."""
+    if name in sys.modules:
+        return
+    try:
+        importlib.import_module(name)
+        return
+    except Exception:  # noqa: BLE001 - unusable here either way, so stub it
+        pass
+    _STUBBED.append(name)
+    mod = types.ModuleType(name)
+    mod.__spec__ = None
+    for attr in attrs:
+        setattr(mod, attr, MagicMock())
+    sys.modules[name] = mod
+    parent, _, child = name.rpartition(".")
+    if parent and parent in sys.modules:
+        setattr(sys.modules[parent], child, mod)
+
+
+_stub_if_missing("unsloth", ("FastLanguageModel", "FastVisionModel", "is_bfloat16_supported"))
+_stub_if_missing("unsloth.chat_templates", ("get_chat_template",))
+
 from core.inference.native_audio import (
     HIGGS_TTS2_CODEC_REPO,
     HIGGS_TTS3_CODEC_REPO,
@@ -28,6 +60,12 @@ from core.inference.native_audio import (
     native_audio_type_from_local_path,
 )
 
+# Bind under the stubs, then drop them: leftover stubs make _shared_policy return None.
+import core.inference.inference  # noqa: F401,E402 - imported to bind it under the stubs
+
+for _name in reversed(_STUBBED):
+    sys.modules.pop(_name, None)
+
 
 def _backend(audio_type: str, **entry):
     backend = NativeAudioBackend.__new__(NativeAudioBackend)
@@ -41,6 +79,15 @@ def _backend(audio_type: str, **entry):
         }
     }
     return backend
+
+
+def test_anonymous_worker_token_cannot_fall_back_to_the_host_login():
+    from core.inference.inference import _hf_token_for_loader
+    from core.inference.worker import _config_hf_token
+
+    assert _config_hf_token({"hf_token": "", "anonymous_hf_access": True}) is False
+    assert _hf_token_for_loader(False) is False
+    assert NativeAudioBackend._token_kwargs(False) == {"token": False}
 
 
 @pytest.mark.parametrize(
@@ -215,6 +262,120 @@ def test_minimax_download_plan_excludes_unreferenced_legacy_weights(monkeypatch)
         "transformer/model.safetensors",
     ]
     assert plan["required_bytes"] == 110
+
+
+def _hub_repo(monkeypatch, siblings):
+    api = SimpleNamespace(
+        model_info = lambda *_args, **_kwargs: SimpleNamespace(sha = "current", siblings = siblings)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi = lambda **_kwargs: api),
+    )
+    monkeypatch.setattr(
+        "core.inference.native_audio._native_audio_file_is_cached", lambda *_args: False
+    )
+
+
+def test_download_plan_refuses_every_quant_of_an_unknown_gguf_repo(monkeypatch):
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "README.md", size = 1),
+            SimpleNamespace(rfilename = "UD-IQ1_M/Big-UD-IQ1_M-00001-of-00005.gguf", size = 10**12),
+            SimpleNamespace(rfilename = "Q8_0/Big-Q8_0-00001-of-00009.gguf", size = 10**12),
+        ],
+    )
+    with pytest.raises(ValueError, match = "publishes several GGUF quants"):
+        native_audio_download_plan("unsloth/Big-Chat-GGUF")
+
+
+def test_download_plan_still_lists_one_quant_beside_a_companion_gguf(monkeypatch):
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "yue2-3b-q4_k_m.gguf", size = 20),
+            SimpleNamespace(rfilename = "yue2-vae-f16.gguf", size = 5),
+        ],
+    )
+    plan = native_audio_download_plan("someone/yue2-GGUF")
+    assert sorted(plan["entries"][0]["files"]) == ["yue2-3b-q4_k_m.gguf", "yue2-vae-f16.gguf"]
+    assert plan["required_bytes"] == 25
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        ["Q4_K_M/Big-00001-of-00002.gguf", "Q8_0/Big-00001-of-00002.gguf"],
+        ["Q4_K_M.gguf", "Q8_0.gguf"],
+        ["Big-Q4_K_M-imat.gguf", "Big-Q8_0-imat.gguf"],
+        ["Big-fp16.gguf", "Big-Q8_0.gguf"],
+        ["Foo-PQ2_0.gguf", "Foo-Q2_0.gguf"],
+        ["Q6_K/model-3.5bpw.gguf", "Q6_K/model-4.0bpw.gguf"],
+        ["Q4_K_M/Foo-001-of-002.gguf", "Q8_0/Foo-001-of-003.gguf"],
+    ],
+)
+def test_download_plan_refuses_quants_named_by_folder_or_bare_label(monkeypatch, files):
+    _hub_repo(monkeypatch, [SimpleNamespace(rfilename = f, size = 10) for f in files])
+    with pytest.raises(ValueError, match = "publishes several GGUF quants"):
+        native_audio_download_plan("someone/Big-GGUF")
+
+
+def test_download_plan_skips_a_projector_folder_when_counting_quants(monkeypatch):
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "Q4_K_M/model.gguf", size = 20),
+            SimpleNamespace(rfilename = "mmproj/model.gguf", size = 5),
+        ],
+    )
+    plan = native_audio_download_plan("someone/Vision-GGUF")
+    assert plan["required_bytes"] == 25
+
+
+def test_download_plan_still_lists_a_gguf_repo_with_one_quant(monkeypatch):
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "Voice-Q8_0-00001-of-00002.gguf", size = 10),
+            SimpleNamespace(rfilename = "Voice-Q8_0-00002-of-00002.gguf", size = 10),
+            SimpleNamespace(rfilename = "mmproj-F16.gguf", size = 5),
+        ],
+    )
+    plan = native_audio_download_plan("someone/voice-GGUF")
+    assert plan["required_bytes"] == 25
+
+
+def test_download_plan_refuses_quants_beside_a_cached_checkpoint(monkeypatch):
+    # The loader picks a GGUF here, so a zero-byte checkpoint-only plan would fetch an unplanned quant.
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "model.safetensors", size = 100),
+            SimpleNamespace(rfilename = "gguf/tts-Q4_K_M.gguf", size = 10),
+            SimpleNamespace(rfilename = "gguf/tts-Q8_0.gguf", size = 20),
+        ],
+    )
+    monkeypatch.setattr(
+        "core.inference.native_audio._native_audio_file_is_cached",
+        lambda _repo, filename, *_args: filename == "model.safetensors",
+    )
+    with pytest.raises(ValueError, match = "publishes several GGUF quants"):
+        native_audio_download_plan("someone/tts-with-quants")
+
+
+def test_download_plan_still_lists_an_unknown_safetensors_repo(monkeypatch):
+    _hub_repo(
+        monkeypatch,
+        [
+            SimpleNamespace(rfilename = "config.json", size = 1),
+            SimpleNamespace(rfilename = "model.safetensors", size = 100),
+        ],
+    )
+    plan = native_audio_download_plan("someone/some-tts")
+    assert plan["entries"][0]["files"] == ["config.json", "model.safetensors"]
+    assert plan["required_bytes"] == 101
 
 
 def test_higgs_tts2_download_plan_includes_audio_tokenizer(monkeypatch):
@@ -410,6 +571,9 @@ def test_moss_cuda_sdpa_disables_the_broken_cudnn_backend(monkeypatch):
 
 
 def test_moss_nano_overrides_flash_attention_on_cpu(monkeypatch):
+    # Windows disables SentencePiece by default (utils/sentencepiece_guard.py), which makes the MOSS load refuse
+    # before it reaches the attention kwargs; that refusal has its own test in test_moss_sentencepiece_preflight.py.
+    monkeypatch.delitem(sys.modules, "sentencepiece", raising = False)
     seen = {}
 
     def load_model(*_args, **kwargs):
@@ -620,8 +784,9 @@ def test_minimax_loader_resolves_components_from_the_selected_checkpoint(monkeyp
 
     pipeline = Pipeline()
 
-    def from_pretrained(source, **_kwargs):
+    def from_pretrained(source, **kwargs):
         seen["source"] = source
+        seen["from_pretrained"] = kwargs
         return pipeline
 
     monkeypatch.setitem(
@@ -635,6 +800,7 @@ def test_minimax_loader_resolves_components_from_the_selected_checkpoint(monkeyp
 
     entry = {}
     backend._load_minimax_music3(entry, "/models/minimax-custom", None)
+    assert seen["from_pretrained"]["trust_remote_code"] is False
     assert seen["components"]["pretrained_model_name_or_path"] == "/models/minimax-custom"
     assert seen["device"] == "cuda"
     assert entry["pipeline"] is pipeline

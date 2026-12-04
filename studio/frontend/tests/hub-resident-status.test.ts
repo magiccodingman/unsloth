@@ -17,10 +17,6 @@ const RESIDENT = {
   ggufVariant: "Q4_K_M",
 };
 
-/**
- * Store actions that refuse to be called. Each message names what must not happen, so a
- * test states its rule by the action it declines to forbid.
- */
 function refusing(messages: {
   setCheckpoint?: string;
   clearCheckpoint?: string;
@@ -38,9 +34,7 @@ function refusing(messages: {
   };
 }
 
-test("landing on the Hub applies the whole status, not just the checkpoint", () => {
-  // Nothing else on /hub hydrates the runtime store, so pinning only the checkpoint
-  // leaves useActiveModelConfig at its defaults and the settings page offers those.
+test("landing on the Hub synchronizes the full resident status", () => {
   const { calls, actions } = spies();
   const adopted = adoptResidentModelStatus(RESIDENT, emptyStore(), actions);
   assert.equal(adopted, true);
@@ -51,7 +45,6 @@ test("landing on the Hub applies the whole status, not just the checkpoint", () 
 });
 
 test("a checkpoint that already matches is still hydrated", () => {
-  // A reload rehydrates the checkpoint without the fields saying how it launched.
   const { calls, actions } = spies();
   adoptResidentModelStatus(
     RESIDENT,
@@ -79,8 +72,8 @@ test("an API auto-switch under the tab re-pins the model and the quant", () => {
 });
 
 test("the status applied is the one from before the checkpoint moved", () => {
-  // applyActiveModelStatusToStore tells a hydration from steady state by the previous
-  // checkpoint/quant, so reading it after setCheckpoint keeps the old quant's baselines.
+  // The applier tells hydration from steady state by the previous checkpoint/quant,
+  // so it must be read before setCheckpoint.
   const { previouslySeen, actions } = spies();
   adoptResidentModelStatus(
     RESIDENT,
@@ -107,7 +100,6 @@ test("nothing is adopted when no model is loaded", () => {
 });
 
 test("an external-provider selection is left alone", () => {
-  // No local mirror, so the resident GGUF's settings would describe the wrong model.
   const { calls, actions } = spies();
   const adopted = adoptResidentModelStatus(
     RESIDENT,
@@ -122,7 +114,6 @@ test("an external-provider selection is left alone", () => {
 });
 
 test("a load in flight is not fought", () => {
-  // The load applies its own status when it settles, and owns the params meanwhile.
   const { calls, actions } = spies();
   const adopted = adoptResidentModelStatus(
     RESIDENT,
@@ -134,8 +125,6 @@ test("a load in flight is not fought", () => {
 });
 
 test("an empty status drops the checkpoint when idle unload is disarmed", () => {
-  // Nothing will bring the model back, so it really is gone. Leaving the row resident would
-  // seed the settings editor from a launch config nothing is running.
   const cleared: string[] = [];
   const adopted = adoptResidentModelStatus(
     { checkpointId: null, ggufVariant: null },
@@ -155,8 +144,7 @@ test("an empty status drops the checkpoint when idle unload is disarmed", () => 
 });
 
 test("an empty status leaves the checkpoint pinned while idle unload is armed", () => {
-  // An empty status is not the model going away: an idle unload frees it but keeps a stash the
-  // next request reloads, and /status cannot tell the two apart, so this must not clear it.
+  // An idle unload keeps a stash the next request reloads, and /status cannot tell, so do not clear.
   const adopted = adoptResidentModelStatus(
     { checkpointId: null, ggufVariant: null },
     emptyStore({
@@ -174,8 +162,6 @@ test("an empty status leaves the checkpoint pinned while idle unload is armed", 
 });
 
 test("a speech model in the slot clears the pick even while idle unload is armed", () => {
-  // Not the idle eviction the rule above is about: an Audio load took the single slot and
-  // no stash reloads the chat model, so holding the pick left the Hub calling it Loaded.
   const cleared: string[] = [];
   const adopted = adoptResidentModelStatus(
     { checkpointId: null, ggufVariant: null, speechOnly: true },
@@ -198,8 +184,74 @@ test("a speech model in the slot clears the pick even while idle unload is armed
   assert.deepEqual(cleared, ["cleared"]);
 });
 
+const TRANSLATE_HELD = {
+  checkpointId: "unsloth/Hy-MT2-1.8B-GGUF",
+  ggufVariant: "Q4_K_M",
+};
+
+function evictionSpies() {
+  const calls: string[] = [];
+  return {
+    calls,
+    actions: {
+      ...refusing({
+        setCheckpoint: "Translate holds the slot; it is not the chat model",
+        applyStatus: "its status describes a model chat is not talking to",
+      }),
+      clearCheckpoint: () => calls.push("clearCheckpoint"),
+      markEvicted: () => calls.push("markEvicted"),
+    },
+  };
+}
+
+test("a model Translate loaded does not become the chat model", () => {
+  const { calls, actions } = evictionSpies();
+  const adopted = adoptResidentModelStatus(TRANSLATE_HELD, emptyStore(), actions);
+  assert.equal(adopted, false);
+  assert.deepEqual(calls, ["markEvicted"]);
+});
+
+test("a chat model Translate evicted is dropped, as Chat drops it", () => {
+  const { calls, actions } = evictionSpies();
+  const adopted = adoptResidentModelStatus(
+    TRANSLATE_HELD,
+    emptyStore({
+      checkpoint: "unsloth/gemma-4-E2B-it-GGUF",
+      activeGgufVariant: "Q4_K_M",
+      residentCheckpoint: "unsloth/gemma-4-E2B-it-GGUF",
+    }),
+    actions,
+  );
+  assert.equal(adopted, true);
+  assert.deepEqual(calls, ["clearCheckpoint"]);
+});
+
+test("a chat pick that was never loaded stays picked beside Translate's model", () => {
+  for (const residentCheckpoint of [null, undefined]) {
+    const { calls, actions } = evictionSpies();
+    adoptResidentModelStatus(
+      TRANSLATE_HELD,
+      emptyStore({ checkpoint: "unsloth/gemma-4-E2B-it-GGUF", residentCheckpoint }),
+      actions,
+    );
+    assert.deepEqual(calls, ["markEvicted"]);
+  }
+});
+
+test("a translation model picked in Chat is still adopted", () => {
+  const { calls, actions } = spies();
+  adoptResidentModelStatus(
+    { checkpointId: "unsloth/Hy-MT2-1.8B-GGUF", ggufVariant: "Q4_K_M" },
+    emptyStore({ checkpoint: "unsloth/Hy-MT2-1.8B-GGUF", activeGgufVariant: "Q8_0" }),
+    actions,
+  );
+  assert.deepEqual(calls, [
+    "setCheckpoint:unsloth/Hy-MT2-1.8B-GGUF:Q4_K_M",
+    "applyStatus",
+  ]);
+});
+
 test("a speech model does not fight a load this tab started", () => {
-  // The load owns the store until it settles, speech or not.
   const adopted = adoptResidentModelStatus(
     { checkpointId: null, ggufVariant: null, speechOnly: true },
     emptyStore({ checkpoint: "/models/llama.gguf", modelLoading: true }),
@@ -217,7 +269,7 @@ test("an empty status leaves an external pick alone", () => {
     }),
     refusing({
       setCheckpoint: "an external pick is not a local model",
-      applyStatus: "the resident GGUF's status describes another model",
+      applyStatus: "the resident GGUF belongs to another runtime",
     }),
   );
   assert.equal(adopted, false);
@@ -236,23 +288,27 @@ test("an empty status does not fight a load this tab started", () => {
 });
 
 test("coming back to the window re-reads inference status", () => {
-  // An API request auto-switches at any time, and the Hub's only other read is its mount
-  // effect, so without this the catalog keeps describing the previous model.
+  // An API request can auto-switch at any time and the Hub only reads on mount.
   const targets = fakeTargets();
+  let clock = 0;
   let reads = 0;
-  subscribeResidentStatusRefresh(() => {
-    reads += 1;
-  }, targets);
+  subscribeResidentStatusRefresh(
+    () => {
+      reads += 1;
+    },
+    targets,
+    () => clock,
+  );
 
   assert.equal(reads, 0, "subscribing must not read on its own");
   targets.fire("window", "focus");
   assert.equal(reads, 1);
+  clock += 5_000;
   targets.fire("document", "visibilitychange");
   assert.equal(reads, 2);
 });
 
 test("a tab going hidden does not read", () => {
-  // visibilitychange fires on the way out too, and a hidden tab has nothing to correct.
   const targets = fakeTargets();
   let reads = 0;
   subscribeResidentStatusRefresh(() => {
@@ -268,15 +324,11 @@ test("a tab going hidden does not read", () => {
   assert.equal(reads, 1);
 });
 
-test("an auto-switch under a mounted Hub stops hiding the live config", () => {
-  // End to end: an API request swaps the resident model under a mounted Hub. Without a second
-  // read settingsTargetIsResident says it is not resident, so the editor seeds from saved
-  // values that Apply then reloads over the API's choice.
+test("an auto-switch under a mounted Hub updates the mutation guard", () => {
   const store = emptyStore({
     checkpoint: "unsloth/Qwen3-8B-GGUF",
     activeGgufVariant: "Q4_K_M",
   });
-  // What the server reports once the API request has switched it.
   let serverStatus = {
     checkpointId: "unsloth/Llama-3.1-8B-Instruct-GGUF",
     ggufVariant: "Q8_0",
@@ -295,8 +347,7 @@ test("an auto-switch under a mounted Hub stops hiding the live config", () => {
     );
   };
 
-  // hub-page.tsx's settingsTargetIsResident, for the model the API just loaded.
-  const settingsTargetIsResident = () =>
+  const selectedModelIsResident = () =>
     residentModelIdMatches(store.checkpoint, serverStatus.checkpointId) &&
     ggufVariantsMatch(store.activeGgufVariant, serverStatus.ggufVariant);
 
@@ -304,15 +355,13 @@ test("an auto-switch under a mounted Hub stops hiding the live config", () => {
   subscribeResidentStatusRefresh(readStatusAndAdopt, targets);
 
   assert.equal(
-    settingsTargetIsResident(),
+    selectedModelIsResident(),
     false,
     "precondition: the mount-time read predates the switch",
   );
   targets.fire("window", "focus");
-  assert.equal(settingsTargetIsResident(), true);
+  assert.equal(selectedModelIsResident(), true);
 
-  // A load this tab started owns the store until it settles, so a mid-switch refresh
-  // must not re-pin the model being moved away from.
   store.modelLoading = true;
   serverStatus = {
     checkpointId: "unsloth/Qwen3-8B-GGUF",

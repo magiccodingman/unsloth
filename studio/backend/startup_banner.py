@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Terminal banner for Unsloth startup.
-
-Stdlib only -- safe to import without the rest of the backend.
-"""
+"""Terminal banner for Unsloth startup. Stdlib only -- safe to import without the rest of the backend."""
 
 from __future__ import annotations
 
@@ -48,8 +45,7 @@ def print_port_in_use_notice(original_port: int, new_port: int) -> None:
 
 
 def print_studio_stop_hint() -> None:
-    """Print the trailing stop hint + closing divider, separate from the
-    banner so callers can interleave content (e.g. a reachability check)."""
+    """Print the stop hint and closing divider apart from the banner so callers can interleave content."""
     use_color = stdout_supports_color()
     dim = "\033[38;5;245m"
     stop_hint_style = "\033[38;5;215;1m"
@@ -79,17 +75,13 @@ def print_studio_access_banner(
     port: int,
     bind_host: str,
     display_host: str,
+    network_host: str = "",
     include_stop_hint: bool = True,
     lan_addresses: "tuple[str, ...]" = (),
+    scheme: str = "http",
+    remote_access_starting: bool = False,
 ) -> None:
-    """Pretty-print URLs once the server is listening. Set
-    ``include_stop_hint=False`` to omit the trailing stop block; pair with
-    :func:`print_studio_stop_hint` after inserting your own content.
-
-    ``lan_addresses`` are the addresses a runtime LAN listener (Settings > LAN
-    access) is already serving on. A loopback launch that carries one is not
-    reachable on this machine only, so the banner must say where else it answers.
-    """
+    """Prints server URLs once listening; display_host may be a public WAN IP, so pass network_host for LAN; include_stop_hint=False omits the stop block."""
     use_color = stdout_supports_color()
     dim = "\033[38;5;245m"
     title = "\033[38;5;150m"
@@ -104,22 +96,27 @@ def print_studio_access_banner(
     listen_all = is_wildcard_host(bind_host)
     ipv6_bind = bind_host == "::1" or wildcard_loopback_host(bind_host) == "::1"
     if ipv6_bind:
-        loopback_url = f"http://[::1]:{port}"
-        alt_local = f"http://localhost:{port}"
+        loopback_url = f"{scheme}://[::1]:{port}"
+        alt_local = f"{scheme}://localhost:{port}"
     else:
-        loopback_url = f"http://127.0.0.1:{port}"
-        alt_local = f"http://localhost:{port}"
+        loopback_url = f"{scheme}://127.0.0.1:{port}"
+        alt_local = f"{scheme}://localhost:{port}"
     if ":" in display_host:
-        external_url = f"http://[{display_host}]:{port}"
+        external_url = f"{scheme}://[{display_host}]:{port}"
     else:
-        external_url = f"http://{display_host}:{port}"
+        external_url = f"{scheme}://{display_host}:{port}"
 
-    # The exact aliases the canned loopback_url below is valid for; any other bind
-    # (e.g. a specific LAN IP) must show its real address, not http://127.0.0.1.
+    # Falls back to display_host for a caller with only one address to give.
+    resolved_network_host = network_host or display_host
+    if ":" in resolved_network_host:
+        network_url = f"{scheme}://[{resolved_network_host}]:{port}"
+    else:
+        network_url = f"{scheme}://{resolved_network_host}:{port}"
+    # The exact aliases the canned loopback_url is valid for; any other bind (e.g. a specific LAN IP)
+    # must show its real address, not http://127.0.0.1.
     loopback_bind = bind_host in ("127.0.0.1", "localhost", "::1")
 
-    # Use the loopback URL only when reachable on loopback; otherwise show
-    # the actual bound address.
+    # Use the loopback URL only when reachable on loopback; otherwise show the actual bound address.
     primary_url = loopback_url if listen_all or loopback_bind else external_url
     api_base = primary_url
 
@@ -134,18 +131,16 @@ def print_studio_access_banner(
     if (listen_all or loopback_bind) and primary_url != alt_local:
         lines.append(style(f"    (same as {alt_local})", dim))
 
-    if listen_all and display_host not in (
-        "127.0.0.1",
-        "localhost",
-        "::1",
-        "0.0.0.0",
-        "::",
+    if (
+        listen_all
+        and not is_wildcard_host(resolved_network_host)
+        and resolved_network_host not in ("127.0.0.1", "localhost", "::1")
     ):
         lines.extend(
             [
                 "",
                 style("  From another device on your network / to share:", dim),
-                style(f"    {external_url}", secondary),
+                style(f"    {network_url}", secondary),
             ]
         )
     elif not listen_all and not loopback_bind and external_url != primary_url:
@@ -167,15 +162,32 @@ def print_studio_access_banner(
         ]
     )
 
+    if remote_access_starting:
+        lines.extend(
+            [
+                "",
+                style(
+                    "  Remote access is set to start automatically, so a PUBLIC Cloudflare URL "
+                    "is starting.",
+                    stop_hint_style,
+                ),
+                style(
+                    "  Relaunch with --no-cloudflare to skip it, or turn it off in "
+                    "Settings > Remote & LAN.",
+                    secondary,
+                ),
+            ]
+        )
+
     if loopback_bind and not listen_all:
         if lan_addresses:
             lines.append("")
             lines.append(
                 style("  LAN access is on -- also reachable on your network at:", secondary)
             )
-            lines.extend(style(f"    http://{a}:{port}", secondary) for a in lan_addresses)
+            lines.extend(style(f"    {scheme}://{a}:{port}", secondary) for a in lan_addresses)
             lines.append(style("  Turn it off in Settings > Remote & LAN > LAN access.", secondary))
-        else:
+        elif not remote_access_starting:
             lines.extend(
                 [
                     "",
@@ -190,12 +202,13 @@ def print_studio_access_banner(
                     ),
                 ]
             )
-        lines.append(
-            style(
-                "  Only on trusted networks -- anyone who reaches this machine can use Unsloth.",
-                secondary,
+        if lan_addresses or not remote_access_starting:
+            lines.append(
+                style(
+                    "  Only on trusted networks -- anyone who reaches this machine can use Unsloth.",
+                    secondary,
+                )
             )
-        )
 
     if include_stop_hint:
         lines.extend(

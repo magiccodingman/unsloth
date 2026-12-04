@@ -4,26 +4,28 @@
 import {
   getChatSettings,
   saveChatSettingsPatch,
+  saveChatSettingsPatchIfCurrent,
+  type ChatSettingsPath,
   type PersistedChatPreset,
   type PersistedChatSettings,
   type PersistedInferenceParams,
 } from "../api/chat-settings-api";
+import { isMinPMode, normalizeSavedMinP } from "../lib/min-p-policy";
 import { normalizePresetLoadConfig } from "../presets/preset-load-config";
 import {
   BUILTIN_PRESETS,
   defaultInferenceParams,
   getPresetOwnedConfigKey,
   getUniquePresetName,
+  isRecommendedSamplingKey,
   normalizeCustomPresets,
+  RECOMMENDED_SAMPLING_KEYS,
   type ChatPresetSource,
   type Preset,
+  type RecommendedSamplingKey,
 } from "../presets/preset-policy";
 import type { ReasoningEffort } from "../stores/chat-runtime-store";
 import { MAX_SAMPLING_SEED } from "../types/runtime";
-import {
-  sanitizeCompactionHeadroomRatio,
-  sanitizeContextPolicy,
-} from "./auto-compaction";
 import {
   assignSanitizedMirroredSettings,
   hasNoMirroredSettings,
@@ -142,6 +144,7 @@ function sanitizeInferenceParams(
   if (!isRecord(value)) return undefined;
 
   const params: PersistedInferenceParams = {};
+  if (isMinPMode(value.minPMode)) params.minPMode = value.minPMode;
   for (const field of NUMERIC_INFERENCE_FIELDS) {
     const fieldValue = value[field];
     if (typeof fieldValue === "number" && Number.isFinite(fieldValue)) {
@@ -158,9 +161,8 @@ function sanitizeInferenceParams(
   if (typeof value.fastMode === "boolean") {
     params.fastMode = value.fastMode;
   }
-  // Bounded here as well as in the panel: this gates the hydration read and the outgoing PUT alike.
   if (value.seed === null) {
-    // Kept, not dropped: the server merge overwrites the keys it receives and removes none.
+    // Kept as null: the server merge overwrites received keys and removes none.
     params.seed = null;
   } else if (
     typeof value.seed === "number" &&
@@ -173,10 +175,7 @@ function sanitizeInferenceParams(
   return hasKeys(params) ? params : undefined;
 }
 
-// Not capped. The server merge never removes keys and keeps an existing key in
-// its original position, so a load-time trim would permanently hide the oldest
-// entries: editing one of those models would write an update that the next
-// reload silently drops again. Entries are a dozen numbers each.
+// Not capped: the server never removes keys, so trimming would hide entries permanently.
 function sanitizeInferenceParamsByModel(
   value: unknown,
 ): Record<string, PersistedInferenceParams> | undefined {
@@ -196,7 +195,7 @@ function toFullPreset(preset: PersistedChatPreset): Preset {
     name: preset.name,
     params: {
       ...defaultInferenceParams,
-      ...preset.params,
+      ...normalizeSavedMinP(preset.params),
       checkpoint: defaultInferenceParams.checkpoint,
     },
     ...(loadConfig ? { loadConfig } : {}),
@@ -240,6 +239,17 @@ function sanitizePresetSource(value: unknown): ChatPresetSource | undefined {
     : undefined;
 }
 
+function sanitizePresetEditedKeys(
+  value: unknown,
+): Partial<Record<RecommendedSamplingKey, boolean>> | undefined {
+  if (!isRecord(value)) return undefined;
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      ([key, kept]) => isRecommendedSamplingKey(key) && typeof kept === "boolean",
+    ),
+  );
+}
+
 function sanitizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
   return typeof value === "string" && REASONING_EFFORTS.has(value)
     ? (value as ReasoningEffort)
@@ -256,7 +266,29 @@ function sanitizeInt(value: unknown, min: number): number | undefined {
     : undefined;
 }
 
-function sanitizeChatSettings(value: unknown): PersistedChatSettings {
+export function normalizeSavedChatSettings(value: unknown): PersistedChatSettings {
+  const settings = sanitizeChatSettings(value);
+  if (settings.inferenceParams) {
+    settings.inferenceParams = normalizeSavedMinP(settings.inferenceParams);
+  }
+  if (settings.inferenceParamsByModel) {
+    settings.inferenceParamsByModel = Object.fromEntries(
+      Object.entries(settings.inferenceParamsByModel).map(([id, params]) => [
+        id,
+        normalizeSavedMinP(params),
+      ]),
+    );
+  }
+  if (settings.customPresets) {
+    settings.customPresets = settings.customPresets.map((preset) => ({
+      ...preset,
+      params: normalizeSavedMinP(preset.params),
+    }));
+  }
+  return settings;
+}
+
+export function sanitizeChatSettings(value: unknown): PersistedChatSettings {
   if (!isRecord(value)) return {};
 
   const settings: PersistedChatSettings = {};
@@ -267,6 +299,7 @@ function sanitizeChatSettings(value: unknown): PersistedChatSettings {
   const rememberParamsPerModel = sanitizeBool(value.rememberParamsPerModel);
   const customPresets = sanitizeCustomPresets(value.customPresets);
   const activePresetSource = sanitizePresetSource(value.activePresetSource);
+  const presetEditedKeys = sanitizePresetEditedKeys(value.presetEditedKeys);
   const reasoningEffort = sanitizeReasoningEffort(value.reasoningEffort);
   const autoTitle = sanitizeBool(value.autoTitle);
   const preserveThinking = sanitizeBool(value.preserveThinking);
@@ -276,26 +309,43 @@ function sanitizeChatSettings(value: unknown): PersistedChatSettings {
   );
   const autoHealToolCalls = sanitizeBool(value.autoHealToolCalls);
   const nudgeToolCalls = sanitizeBool(value.nudgeToolCalls);
+  const deduplicateToolCalls = sanitizeBool(value.deduplicateToolCalls);
   const autoCompactEnabled = sanitizeBool(value.autoCompactEnabled);
-  const contextPolicy = sanitizeContextPolicy(value.contextPolicy);
-  const compactionHeadroomRatio = sanitizeCompactionHeadroomRatio(
-    value.compactionHeadroomRatio,
-  );
-  const maxToolCallsPerMessage = sanitizeInt(value.maxToolCallsPerMessage, 1);
+  const keepRunningWhenTabClosed = sanitizeBool(value.keepRunningWhenTabClosed);
+  const maxToolCallsPerMessage = sanitizeInt(value.maxToolCallsPerMessage, 0);
   const toolCallTimeout = sanitizeInt(value.toolCallTimeout, 1);
 
   if (inferenceParams) settings.inferenceParams = inferenceParams;
   if (inferenceParamsByModel) {
     settings.inferenceParamsByModel = inferenceParamsByModel;
   }
+  if (isRecord(value.forgetInferenceParamsByModel)) {
+    const forget: Record<string, string[]> = {};
+    for (const [id, keys] of Object.entries(value.forgetInferenceParamsByModel)) {
+      if (!id || !Array.isArray(keys)) continue;
+      const named = keys.filter((key): key is string => typeof key === "string");
+      if (named.length > 0) forget[id] = named;
+    }
+    if (hasKeys(forget)) settings.forgetInferenceParamsByModel = forget;
+  }
   if (rememberParamsPerModel !== undefined) {
     settings.rememberParamsPerModel = rememberParamsPerModel;
   }
   if (customPresets !== undefined) settings.customPresets = customPresets;
+  if (isRecord(value.editCustomPresets)) {
+    const edits: Record<string, PersistedChatPreset | null> = {};
+    for (const [name, preset] of Object.entries(value.editCustomPresets)) {
+      const [saved] = sanitizeCustomPresets([preset]) ?? [];
+      if (preset === null) edits[name] = null;
+      else if (saved?.name === name) edits[name] = saved;
+    }
+    if (hasKeys(edits)) settings.editCustomPresets = edits;
+  }
   if (typeof value.activePreset === "string" && value.activePreset.trim()) {
     settings.activePreset = value.activePreset.trim();
   }
   if (activePresetSource) settings.activePresetSource = activePresetSource;
+  if (presetEditedKeys) settings.presetEditedKeys = presetEditedKeys;
   if (autoTitle !== undefined) settings.autoTitle = autoTitle;
   if (reasoningEffort) settings.reasoningEffort = reasoningEffort;
   if (preserveThinking !== undefined)
@@ -312,12 +362,14 @@ function sanitizeChatSettings(value: unknown): PersistedChatSettings {
   if (nudgeToolCalls !== undefined) {
     settings.nudgeToolCalls = nudgeToolCalls;
   }
+  if (deduplicateToolCalls !== undefined) {
+    settings.deduplicateToolCalls = deduplicateToolCalls;
+  }
   if (autoCompactEnabled !== undefined) {
     settings.autoCompactEnabled = autoCompactEnabled;
   }
-  if (contextPolicy) settings.contextPolicy = contextPolicy;
-  if (compactionHeadroomRatio !== undefined) {
-    settings.compactionHeadroomRatio = compactionHeadroomRatio;
+  if (keepRunningWhenTabClosed !== undefined) {
+    settings.keepRunningWhenTabClosed = keepRunningWhenTabClosed;
   }
   if (maxToolCallsPerMessage !== undefined) {
     settings.maxToolCallsPerMessage = maxToolCallsPerMessage;
@@ -376,6 +428,7 @@ export function isEmptyChatSettings(settings: PersistedChatSettings): boolean {
     settings.customPresets === undefined &&
     settings.activePreset === undefined &&
     settings.activePresetSource === undefined &&
+    settings.presetEditedKeys === undefined &&
     settings.autoTitle === undefined &&
     settings.reasoningEffort === undefined &&
     settings.preserveThinking === undefined &&
@@ -383,9 +436,9 @@ export function isEmptyChatSettings(settings: PersistedChatSettings): boolean {
     settings.allowArtifactNetworkAccess === undefined &&
     settings.autoHealToolCalls === undefined &&
     settings.nudgeToolCalls === undefined &&
+    settings.deduplicateToolCalls === undefined &&
     settings.autoCompactEnabled === undefined &&
-    settings.contextPolicy === undefined &&
-    settings.compactionHeadroomRatio === undefined &&
+    settings.keepRunningWhenTabClosed === undefined &&
     settings.maxToolCallsPerMessage === undefined &&
     settings.toolCallTimeout === undefined &&
     hasNoMirroredSettings(settings)
@@ -418,7 +471,7 @@ export function loadLegacyChatSettings(): PersistedChatSettings {
   const allowArtifactNetworkAccess = loadBool(ALLOW_ARTIFACT_NETWORK_ACCESS_KEY);
   const autoHealToolCalls = loadBool(AUTO_HEAL_TOOL_CALLS_KEY);
   const nudgeToolCalls = loadBool(NUDGE_TOOL_CALLS_KEY);
-  const maxToolCallsPerMessage = loadInt(MAX_TOOL_CALLS_KEY, 1);
+  const maxToolCallsPerMessage = loadInt(MAX_TOOL_CALLS_KEY, 0);
   const toolCallTimeout = loadInt(TOOL_CALL_TIMEOUT_KEY, 1);
   const allCustomPresets = sanitizeCustomPresets([
     ...(customPresets ?? []),
@@ -431,6 +484,12 @@ export function loadLegacyChatSettings(): PersistedChatSettings {
   }
   if (activePreset?.trim()) settings.activePreset = activePreset.trim();
   if (activePresetSource) settings.activePresetSource = activePresetSource;
+  // Saved before the edited keys existed, when `modified` kept every key.
+  if (activePresetSource === "modified") {
+    settings.presetEditedKeys = Object.fromEntries(
+      RECOMMENDED_SAMPLING_KEYS.map((key) => [key, true]),
+    );
+  }
   if (autoTitle !== undefined) settings.autoTitle = autoTitle;
   if (reasoningEffort) settings.reasoningEffort = reasoningEffort;
   if (preserveThinking !== undefined)
@@ -452,30 +511,27 @@ export function loadLegacyChatSettings(): PersistedChatSettings {
   }
   if (toolCallTimeout !== undefined) settings.toolCallTimeout = toolCallTimeout;
 
-  return settings;
+  return normalizeSavedChatSettings(settings);
 }
 
 export interface LoadedChatSettings {
   settings: PersistedChatSettings;
-  /**
-   * The GET answered, so a mirrored field missing from `settings` is missing on
-   * the server too. False when the read fell back to this browser's legacy
-   * storage: nothing is then known about the server, and treating every field
-   * as absent would back this browser's stale values over another's.
-   */
+  /** False after a legacy-storage fallback, when nothing is known about the server. */
   fromServer: boolean;
+  /** False when a legacy merge failed to save; it exists only in this session. */
+  persisted: boolean;
 }
 
 export async function loadChatSettingsWithLegacyImport(): Promise<LoadedChatSettings> {
   let dbSettings: PersistedChatSettings;
   try {
-    dbSettings = sanitizeChatSettings(await getChatSettings());
+    dbSettings = normalizeSavedChatSettings(await getChatSettings());
   } catch (error) {
     const legacySettings = loadLegacyChatSettings();
     if (isEmptyChatSettings(legacySettings)) {
       throw error;
     }
-    return { settings: legacySettings, fromServer: false };
+    return { settings: legacySettings, fromServer: false, persisted: false };
   }
 
   const legacySettings = loadLegacyChatSettings();
@@ -484,24 +540,24 @@ export async function loadChatSettingsWithLegacyImport(): Promise<LoadedChatSett
       !isEmptyChatSettings(dbSettings) ||
       isEmptyChatSettings(legacySettings)
     ) {
-      return { settings: dbSettings, fromServer: true };
+      return { settings: dbSettings, fromServer: true, persisted: true };
     }
     try {
       return {
-        settings: sanitizeChatSettings(
+        settings: normalizeSavedChatSettings(
           await saveChatSettingsPatch(legacySettings),
         ),
         fromServer: true,
+        persisted: true,
       };
     } catch {
-      // The GET still answered (empty), so absence remains authoritative.
-      return { settings: legacySettings, fromServer: true };
+      return { settings: legacySettings, fromServer: true, persisted: false };
     }
   }
 
   if (isEmptyChatSettings(legacySettings)) {
     markLegacySettingsImportDone();
-    return { settings: dbSettings, fromServer: true };
+    return { settings: dbSettings, fromServer: true, persisted: true };
   }
 
   const mergedSettings = {
@@ -513,13 +569,13 @@ export async function loadChatSettingsWithLegacyImport(): Promise<LoadedChatSett
     },
   };
   try {
-    const savedSettings = sanitizeChatSettings(
+    const savedSettings = normalizeSavedChatSettings(
       await saveChatSettingsPatch(mergedSettings),
     );
     markLegacySettingsImportDone();
-    return { settings: savedSettings, fromServer: true };
+    return { settings: savedSettings, fromServer: true, persisted: true };
   } catch {
-    return { settings: mergedSettings, fromServer: true };
+    return { settings: mergedSettings, fromServer: true, persisted: false };
   }
 }
 
@@ -527,7 +583,25 @@ export async function savePersistedChatSettingsPatch(
   patch: PersistedChatSettings,
   options: { keepalive?: boolean } = {},
 ): Promise<PersistedChatSettings> {
-  return sanitizeChatSettings(
+  return normalizeSavedChatSettings(
     await saveChatSettingsPatch(sanitizeChatSettings(patch), options),
   );
+}
+
+export async function savePersistedChatSettingsPatchIfCurrent(
+  expected: PersistedChatSettings,
+  patch: PersistedChatSettings,
+  expectedAbsent: Array<keyof PersistedChatSettings> = [],
+  expectedAbsentPaths: ChatSettingsPath[] = [],
+): Promise<{ settings: PersistedChatSettings; applied: boolean }> {
+  const result = await saveChatSettingsPatchIfCurrent(
+    sanitizeChatSettings(expected),
+    sanitizeChatSettings(patch),
+    expectedAbsent,
+    expectedAbsentPaths,
+  );
+  return {
+    settings: normalizeSavedChatSettings(result.settings),
+    applied: result.applied,
+  };
 }

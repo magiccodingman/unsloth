@@ -1,25 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Runs the existing studio/backend/tests/ suite (~860 tests, all CPU-friendly)
-# on every PR that touches the backend or unsloth library. Until this lands,
-# none of those tests run automatically. Verified locally on Python 3.13 with
-# the surgical exclusions below: 861 pass, 4 skipped.
-#
-# Exclusions:
-#   - tests/test_studio_api.py: end-to-end against a live model + GGUF download,
-#     too heavy for free runners. Run separately when GPU CI is available.
-#   - -k 'not llama_cpp_load_progress_live': spawns a real llama.cpp process,
-#     not appropriate for CPU-only runners.
-#
-# Two jobs:
-#   - pytest on 3.13 over studio/backend/tests, with the floor checked statically
-#   - repo-cpu-tests: auto-discovered tests/ + state-isolated spoof files
-#
-# Whole-repo Python lint (syntax + ruff + debugger-leftover scan)
-# moved to the dedicated `Lint CI` workflow (.github/workflows/lint-ci.yml)
-# so it fires on every PR rather than only on studio/unsloth/tests
-# path changes.
+# Runs studio/backend/tests/ except the live-model / live llama.cpp tests.
 
 name: Backend CI
 
@@ -30,127 +12,180 @@ on:
       - 'unsloth/**'
       - 'unsloth_cli/**'
       - 'tests/**'
-      # The root installers: tests/sh/*.sh and tests/studio/install/* assert
-      # against these two files, so a change here must run the suite that
-      # covers it. Without them an install-only edit (the shape most AMD/ROCm
-      # routing fixes take) skipped Backend CI entirely.
+      # validate_studio_features.py guards docker/jupyter and the docker notebook helpers.
+      - 'docker/**'
+      # tests/sh/*.sh and tests/studio/install/* assert against these two files.
       - 'install.sh'
       - 'install.ps1'
       - 'scripts/**'
       - 'pyproject.toml'
+      # tests/studio asserts properties of .github/actions/*/action.yml.
+      - '.github/actions/**'
+      # Test inputs: tests read docker-publish.yml and .pre-commit-config.yaml.
+      - '.github/workflows/docker-publish.yml'
+      - '.pre-commit-config.yaml'
       - '.github/workflows/studio-backend-ci.yml'
+      # Its shard-layout guards (tests/test_ci_repo_cpu_shards.py) run here.
+      - '.github/workflows/distributed-cpu-ci.yml'
+      # Tests this workflow collects read these files directly.
+      - '.github/scripts/**'
+      - '.github/ci/**'
+      - '.github/ci-preempt.json'
+      - '.github/workflows/consolidated-tests-ci.yml'
+      - '.github/workflows/cross-platform-parity-ci.yml'
+      - '.github/workflows/docker-credential-probe.yml'
+      - '.github/workflows/docker-publish-rocm.yml'
+      - '.github/workflows/kaggle-collect.yml'
+      - '.github/workflows/kaggle-t4-notebook-ci.yml'
+      - '.github/workflows/kaggle-t4-studio-gpu-ci.yml'
+      - '.github/workflows/notebooks-ci.yml'
+      - '.github/workflows/prebuilt-cuda-wheels.yml'
+      - '.github/workflows/release-desktop.yml'
+      - '.github/workflows/startup-profile-ci.yml'
+      - '.github/workflows/studiobench-ui-parity.yml'
+      - '.github/workflows/windows-arm64-ci.yml'
+      - '.github/workflows/windows-installer-differential-ci.yml'
+      - '.github/workflows/woa-wheelhouse.yml'
+      - '.github/scripts/retry-with-apt-lock.sh'
+      # tests/python/test_amd_extras_contract.py asserts against this file.
+      - '.github/workflows/security-audit.yml'
   push:
     branches: [main]
+    paths:
+      - 'studio/**'
+      - 'unsloth/**'
+      - 'unsloth_cli/**'
+      - 'tests/**'
+      - 'docker/**'
+      - 'install.sh'
+      - 'install.ps1'
+      - 'scripts/**'
+      - 'pyproject.toml'
+      - '.github/actions/**'
+      - '.github/workflows/docker-publish.yml'
+      - '.pre-commit-config.yaml'
+      - '.github/workflows/studio-backend-ci.yml'
+      # Its shard-layout guards (tests/test_ci_repo_cpu_shards.py) run here.
+      - '.github/workflows/distributed-cpu-ci.yml'
+      # Tests this workflow collects read these files directly.
+      - '.github/scripts/**'
+      - '.github/ci/**'
+      - '.github/ci-preempt.json'
+      - '.github/workflows/consolidated-tests-ci.yml'
+      - '.github/workflows/cross-platform-parity-ci.yml'
+      - '.github/workflows/docker-credential-probe.yml'
+      - '.github/workflows/docker-publish-rocm.yml'
+      - '.github/workflows/kaggle-collect.yml'
+      - '.github/workflows/kaggle-t4-notebook-ci.yml'
+      - '.github/workflows/kaggle-t4-studio-gpu-ci.yml'
+      - '.github/workflows/notebooks-ci.yml'
+      - '.github/workflows/prebuilt-cuda-wheels.yml'
+      - '.github/workflows/release-desktop.yml'
+      - '.github/workflows/startup-profile-ci.yml'
+      - '.github/workflows/studiobench-ui-parity.yml'
+      - '.github/workflows/windows-arm64-ci.yml'
+      - '.github/workflows/windows-installer-differential-ci.yml'
+      - '.github/workflows/woa-wheelhouse.yml'
+      - '.github/scripts/retry-with-apt-lock.sh'
+      - '.github/workflows/security-audit.yml'
+  # Staging repos dispatch this on `upstream-main` to seed their dependency caches
+  # (scripts/pr_review/staging_ci.py); see .github/actions/pip-cache-save.
+  workflow_dispatch:
 
 concurrency:
-  # Unique per commit on main, so a merge burst cannot cancel a pending run
-  # before it starts. See the note below for what this is buying.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
-  # On a PR branch: latest-only, which is what cancel-in-progress buys.
-  #
-  # On main it buys less than it looks like. GitHub cancels any PENDING run in a
-  # concurrency group as soon as a newer one is queued, and cancel-in-progress
-  # governs only runs that are already EXECUTING ("any existing pending job or
-  # workflow in the same concurrency group will be canceled", workflow-syntax docs).
-  # So a burst of merges leaves only the tip's run alive: on 2026-08-17 four merges
-  # in 37 minutes cancelled three consecutive main runs of this workflow and none
-  # completed. Detection survives on the tip, since the tree is cumulative;
-  # per-commit attribution does not.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # One group per workflow, ref and event. On a PR branch a new push cancels the old run.
+  # On main cancel-in-progress is false, so a RUNNING run always finishes, and GitHub keeps
+  # one PENDING run per group, replaced by each newer push: a merge burst runs the commit
+  # already executing plus the tip, never a commit in between. That is the intended trade.
+  # A group per commit ran every workflow on every main commit (about 550 runner-minutes
+  # each at 100-160 commits a day), which is more than the org's runner pool supplies, so
+  # every queue grew for hours. Commits in the middle of a burst were tested as PRs, the
+  # tip's tree contains them, and a red tip is bisected with workflow_dispatch. The event
+  # keeps a nightly or a dispatch from being replaced by a push. The contract is enforced
+  # by tests/studio/test_main_runs_survive_merge_bursts.py.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
-  # The oldest interpreter this code is expected to run on.
-  #
-  # Nothing executes it any more. The 3.10, 3.11 and 3.12 legs ran the same suite as 3.13
-  # and differed by exactly one skip marker, at 97 runner-minutes per push against a queue
-  # that has been observed 195 deep, so they are gone and the wall-clock they were costing
-  # every other workflow is gone with them.
-  #
-  # What they were really defending is that nothing reaches for a symbol newer than this,
-  # which is static, and scripts/lint_backend_python_floor.py now checks it here on every
-  # pull request in seconds across 1093 files. Raise this number only with a reason, and
-  # remember that raising it is a support decision, not a CI one.
-  #
-  # 3.10 rather than the 3.9 pyproject.toml declares, because 3.9 is not true today:
-  # unsloth/models/_utils.py uses dataclasses.dataclass(kw_only) and
-  # tempfile.TemporaryDirectory(ignore_cleanup_errors), both 3.10. Reconciling those two
-  # is worth doing separately; this lint is what made it visible.
+  # Oldest supported interpreter; checked by scripts/lint_backend_python_floor.py.
+  # 3.10 rather than pyproject's 3.9 because the code already needs 3.10.
   PYTHON_FLOOR: '3.10'
 
 
 jobs:
   pytest:
-    name: (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
-    # 45 guards against a hang; it is not a performance budget. The comment this replaces
-    # claimed 14.1 to 15.0 minutes against a limit of 30, but this step now measures 22.5 to
-    # 29.2 minutes across the matrix, and it has been cancelling at the limit: across the six
-    # open PRs on this branch's stack, five had one leg cancelled at 30m9s while its siblings
-    # passed at 25 to 29 minutes. Which leg loses is luck, so every PR carries a red check
-    # that says nothing about the PR.
-    # Running it on all four cores would fix the duration properly and is worth ~79
-    # runner-minutes a push, but this suite is not order-independent enough yet. Measured
-    # under `-n 4` on a 4-vCPU runner it fails tests serial does not, in more than one way and
-    # not the same way twice. The repo job below IS order-independent and does run parallel;
-    # this one waits until those dependencies are found and fixed individually. Raising the
-    # limit costs nothing until a job actually needs it, and a cancelled leg costs the whole
-    # 30 minutes anyway.
-    #
-    # This cap is the last line, not the first one. It reports the word "cancelled" and
-    # names nothing, which is how a single deadlocked test held main red for forty hours
-    # (run 32385375389 onward) while the step timings said the suite itself still finished
-    # its work in six minutes. The per-test --timeout below is what actually names a hang;
-    # this stays as the backstop for a wedge the per-test timer cannot see, such as one in
-    # collection or in a worker that never comes up.
+    name: (Python ${{ matrix.python }}, ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    # Hang backstop, not a performance budget; the per-test --timeout names hangs.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # 3.13 only, on pull requests and on main alike.
-        #
-        # Measured on one runner over the same tree: the four legs collected the same
-        # 26,320 tests and differed by exactly ONE of them, the >= 3.12 gate on
-        # test_demonstrates_the_underlying_stdlib_regression. 3.10 and 3.11 reported
-        # 26193 passed / 127 skipped, 3.12 and 3.13 reported 26194 / 126. Four legs cost
-        # 97 runner-minutes per push (1663 + 1249 + 1419 + 1506 seconds) against a queue
-        # that has been observed 195 deep, to re-run one identical suite four times and
-        # learn the value of a single skip marker.
-        #
-        # What the older legs were really defending is that nothing in the tree reaches
-        # for a symbol newer than the floor, and that is a static property. It is now
-        # checked statically, on every pull request, in seconds, by
-        # scripts/lint_backend_python_floor.py, which reads stdlib API availability
-        # rather than syntax alone and covers 1093 shipped and executed files.
-        #
-        # A static check does not run anything, though, and that part cannot be waved
-        # away: two interpreters that both accept a line can still behave differently on
-        # it, and a sys.version_info branch is only ever parsed, never taken.
-        #
-        # So the branches were counted rather than assumed. Seven files in the backend
-        # carry one, at 3.10, 3.12 and 3.14. The 3.10 ones were never straddled even by
-        # the old matrix, whose oldest leg was 3.10, so every leg took the same side of
-        # them and removing legs loses nothing there. 3.14 is above every leg there has
-        # ever been. What is genuinely lost is the PRE-3.12 side of three files, and that
-        # is small enough to keep executing directly.
-        #
-        # Hence the second entry: 3.11, the newest version that still takes that side,
-        # running those three files and nothing else. Roughly 40 tests in under ten
-        # seconds, not a second copy of the suite, and it runs beside the full leg rather
-        # than in front of it, so the critical path is unchanged.
+        # 3.13 runs the full suite, 3.11 only files with a pre-3.12 sys.version_info branch; shards
+        # differ only in ignores (--ignore=FILE does not filter explicit arguments); rest catches
+        # new files (test_ci_backend_pytest_shards.py); ranges balanced vs 1500 s backstop;
+        # test_diffusion* split out.
         include:
           - python: '3.13'
             scope: full
+            shard: a-f
+            selection: >-
+              tests/
+              --ignore-glob=tests/*/*
+              --ignore-glob=tests/*_test.py
+              --ignore-glob=tests/test_[!a-f]*.py
+              --ignore-glob=tests/test_diffusion*.py
+          - python: '3.13'
+            scope: full
+            shard: diffusion
+            # Everything but test_diffusion*: one letter at a time, so test_diffusers* stays in a-f.
+            selection: >-
+              tests/
+              --ignore-glob=tests/*/*
+              --ignore-glob=tests/*_test.py
+              --ignore-glob=tests/test_[!d]*.py
+              --ignore-glob=tests/test_d[!i]*.py
+              --ignore-glob=tests/test_di[!f]*.py
+              --ignore-glob=tests/test_dif[!f]*.py
+              --ignore-glob=tests/test_diff[!u]*.py
+              --ignore-glob=tests/test_diffu[!s]*.py
+              --ignore-glob=tests/test_diffus[!i]*.py
+              --ignore-glob=tests/test_diffusi[!o]*.py
+              --ignore-glob=tests/test_diffusio[!n]*.py
+          - python: '3.13'
+            scope: full
+            shard: g-l
+            selection: >-
+              tests/
+              --ignore-glob=tests/*/*
+              --ignore-glob=tests/*_test.py
+              --ignore-glob=tests/test_[!g-l]*.py
+          - python: '3.13'
+            scope: full
+            shard: m-r
+            selection: >-
+              tests/
+              --ignore-glob=tests/*/*
+              --ignore-glob=tests/*_test.py
+              --ignore-glob=tests/test_[!m-r]*.py
+          - python: '3.13'
+            scope: full
+            shard: rest
+            selection: >-
+              tests/
+              --ignore-glob=tests/test_[a-r]*.py
           - python: '3.11'
             scope: floor-spot-check
+            shard: floor
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '${{ matrix.python }}'
 
@@ -163,121 +198,94 @@ jobs:
             pyproject.toml
             studio/backend/requirements/*.txt
 
+      - name: Install bubblewrap, so the sandbox tests run instead of skipping
+        # Apt retries are bounded: 25 minutes covers both calls' 1450 s worst case; apt overlaps pip
+        # and is collected before the first bwrap-dependent pytest step.
+        id: bubblewrap
+        background: true
+        timeout-minutes: 25
+        env:
+          RETRY_ATTEMPTS: '2'
+          RETRY_ATTEMPT_TIMEOUT: '300'
+        run: |
+          bash .github/scripts/retry-with-apt-lock.sh sudo sh -c \
+            'apt-get install -y --no-install-recommends bubblewrap || { apt-get update && apt-get install -y --no-install-recommends bubblewrap; }'
+          # Ubuntu 24.04 restricts user namespaces; load the bwrap AppArmor profile instead.
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+            bash .github/scripts/retry-with-apt-lock.sh sudo sh -c \
+              'apt-get install -y --no-install-recommends apparmor-profiles || { apt-get update && apt-get install -y --no-install-recommends apparmor-profiles; }'
+            # The package ships the profile disabled, under extra-profiles; it has to be copied in to load.
+            [ -f /etc/apparmor.d/bwrap-userns-restrict ] || sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ || true
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          if bwrap --ro-bind / / --unshare-user true; then
+            echo "bubblewrap can build a sandbox on this runner"
+          else
+            echo "::warning::bubblewrap cannot build a sandbox here; confinement tests will skip"
+          fi
+
       - name: Install backend test dependencies (CPU only)
+        env:
+          # uv installs exactly what pip installed here (same packages and versions, checked by
+          # comparing pip freeze): unsafe-best-match picks across both indexes the way pip's
+          # --extra-index-url does, and bytecode is compiled like pip's. uv's cache stays in the
+          # runner's temp dir: it is never saved, so the pip cache family keeps what it held.
+          UV_INDEX_STRATEGY: unsafe-best-match
+          UV_COMPILE_BYTECODE: '1'
+          UV_LINK_MODE: copy
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+          # No uv.toml or user config may add an index or change how it resolves.
+          UV_NO_CONFIG: '1'
+          # Installed to a separate target and called by path, so uv stays off PATH for tests.
+          UV: ${{ runner.temp }}/uv-tool/bin/uv
         run: |
           python -m pip install --upgrade pip
-          # Unsloth's declared backend deps:
-          pip install -r studio/backend/requirements/studio.txt
-          # Extras that studio.txt does not list but the import chain needs
-          # (python-multipart for FastAPI form/file uploads, sqlalchemy/cryptography
-          #  for the auth DB, yaml/jinja2 for utils.models.model_config, psutil for
-          #  the orphan-cleanup process scan, etc.):
-          pip install \
+          python -m pip install --target "$RUNNER_TEMP/uv-tool" uv
+          "$UV" pip install --system -r studio/backend/requirements/studio.txt
+          "$UV" pip install --system \
             python-multipart aiofiles sqlalchemy cryptography psutil \
             pyyaml jinja2 mammoth unpdf requests \
-            'numpy<3' pytest pytest-asyncio pytest-xdist pytest-timeout httpx \
+            'numpy<3' 'pytest<9.2' pytest-asyncio pytest-xdist pytest-timeout httpx \
             soundfile librosa
-          # pytest-timeout: see the --timeout flags below. Without it a test that never
-          # returns is indistinguishable from a slow suite, and the job reports only
-          # "cancelled".
-          # soundfile + librosa: test_audio_dataset_decode importorskips both, so without
-          # them the no-torchcodec decode path is silently untested here.
-          # Torch CPU + transformers are required by a chunk of the backend test
-          # suite (gpu_selection, kv_cache_estimation, utils). CPU-only torch
-          # keeps the install ~250 MB / ~1 min on a clean runner.
-          pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+          # pytest 9.2.0 breaks later torch config reads after monkeypatch.setattr undo; without
+          # soundfile and librosa the no-torchcodec decode test silently skips.
+          "$UV" pip install --system --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
             'torch>=2.4,<2.11' 'torchaudio<2.11'
-          pip install 'transformers>=4.51,<5.5'
-          # peft: core/inference/inference.py imports it at module scope, and it is listed
-          # only in extras-no-deps.txt and no-torch-runtime.txt, neither of which this job
-          # installs. Without it every importorskip of that module SKIPS instead of running,
-          # which is invisible: test_safetensors_reasoning_stream.py reported 10 passed and
-          # 3 skipped here, green. Stubbing it instead does not work -- transformers probes
-          # `importlib.util.find_spec("peft")`, which raises on a stub whose __spec__ is None.
-          # AFTER the CPU torch line above, not before it: peft depends on torch, so pip
-          # would resolve that from PyPI, and the CUDA wheel it picks satisfies the range
-          # the next line asks for, leaving this nominally CPU-only job carrying the CUDA
-          # distribution and its nvidia-* dependencies.
-          # The version comes from the requirements file rather than being written here:
-          # extras-no-deps.txt pins peft==0.18.1 deliberately (0.19.0 breaks Unsloth's
-          # export subprocess), and an unconstrained install takes the newest release,
-          # so this job would test against a peft production never ships and no other
-          # job installs. Read out of the file so the two cannot drift apart.
-          pip install "$(grep -m1 -E '^peft==' studio/backend/requirements/extras-no-deps.txt)"
-          # torchao: the pre-quant allowlist is built by importing the torchao tensor
-          # constructors a checkpoint names, and registration refuses unless at least one of
-          # them resolves. Without it every pre-quant load returns None and 21 tests across
-          # test_diffusion_prequant.py and test_diffusion_convrot.py fail on an install that is
-          # simply missing a dependency they need. CPU-only is fine: it declines to load its cpp
-          # extensions under torch < 2.11 and the pure-Python constructors still import.
-          pip install torchao
+          # Tracks pyproject.toml's cap.
+          "$UV" pip install --system 'transformers>=4.51,<=5.18.0'
+          # peft is needed or importorskips of core/inference silently skip (a stub breaks find_spec).
+          # Install after CPU torch; version from extras-no-deps.txt.
+          "$UV" pip install --system "$(grep -m1 -E '^peft==' studio/backend/requirements/extras-no-deps.txt)"
+          # torchao: the pre-quant allowlist imports its tensor constructors; CPU-only is fine.
+          "$UV" pip install --system torchao
+          # usearch is not in studio.txt: installing via Studio's installer also tests that path.
+          python studio/install_hnsw_prebuilt.py --strict --json
+
+      - name: Collect the bubblewrap install
+        wait: bubblewrap
 
       - name: Backend tests
         if: matrix.scope == 'full'
         working-directory: studio/backend
-        # Locally validated against this dep set: 831 passed, 5 skipped, 35 deselected.
-        # Deselections (all environment-specific, would never pass on a GPU-less
-        # `ubuntu-latest` runner regardless of code correctness):
-        #   - llama_cpp_load_progress_live: spawns a real llama.cpp process
-        #   - TestGpuAutoSelection / TestPreSpawnGpuResolution / TestPerGpuFitGuardAllCounts:
-        #       require live transformers config introspection on real GPUs
-        #   - TestTransformersIntrospection: same
-        #   - test_returns_cuda_when_cuda_available / test_calls_cuda_cache_when_cuda:
-        #       assume CUDA-capable GPU
+        # The one deselection needs a live llama.cpp process. The GPU-selection, KV-cache and
+        # CUDA-util tests mock torch.cuda and the device probe, so they run here on CPU torch.
         #
-        # -n 4: 1322.6s -> 343.0s locally on the same 4-worker shape as the runner, with
-        # an IDENTICAL result -- 51 failed / 26190 passed serial against 51 failed /
-        # 26188 passed parallel, and the two failure sets compared equal name for name,
-        # so nothing here depends on the order it runs in. (Those 51 are a local
-        # environment missing peft and a diffusers pin; the point is that the two modes
-        # agree, not the count.) Same shape as repo-cpu-tests below, which has run -n 4
-        # since it measured 806s -> 220s.
-        #
-        # Unit tests, so this is CPU and not memory bound: the job installs --no-torch
-        # style CPU wheels and loads no model, unlike the inference smoke workflows
-        # where four workers on one runner would not fit.
+        # -n 4 verified order-independent (same failure set as serial).
         #
         # test_streaming_stripper is ignored here and run serially below, for the reason
-        # repo-cpu-tests already isolates load_freeze: it compares its own measured cost
-        # against a reference implementation timed in the same process, and a worker
-        # descheduled by the other three inflates one side of that ratio. Observed on
-        # staging, where the 3.10 leg reported "early markup cost 1.354s against the
-        # reference's 0.854s" while 3.13 passed the same commit.
+        # Wall-clock-bound files run isolated; the isolation guard catches new tight bounds.
         #
-        # The other two assert ABSOLUTE elapsed time, and tightly: 50ms for a
-        # short-circuit that should not run at all, and 100ms for a regex backtracking
-        # guard. Bounds that small are inside one scheduler quantum, so under four
-        # workers they measure the scheduler as much as the code. Bounds of 0.5s and up
-        # are left in the parallel run; there are 22 files with elapsed-time bounds and
-        # serialising all of them would give back most of what this change buys. The
-        # isolation guard scans for the tight ones, so a new test below the threshold
-        # fails that guard instead of flaking here.
+        # Outer `timeout` catches a wedged xdist controller that per-test --timeout cannot; SIGINT dumps the stuck frame.
+        # --timeout-method=thread: the default SIGALRM handler never runs while a test is blocked in C code (a lock,
+        # a collective, a native wait), so the shard sat at 99% until the outer timeout and named nothing. The thread
+        # method ends the worker, but under xdist its stack dump is lost, so faulthandler_timeout (fd 2, which reaches
+        # the log) dumps the stacks 30 s earlier. --max-worker-restart=0: a loadgroup/loadfile replacement worker is
+        # handed one work unit and never runs it (xdist 3.8), so a crash wedged the shard; now it fails, naming the test.
         #
-        # test_media_auto_switch has a 0.4s budget that xdist scheduling can exceed.
-        #
-        # --timeout: a per-test wall-clock cap, so a test that never returns fails with its
-        # own name in the summary instead of taking the job's 45 minutes down with it and
-        # reporting "cancelled". 330s comes off the measured distribution rather than taste:
-        # the slowest legitimate test in this suite is
-        # test_conversation_archive.py::test_the_newest_revision_survives_a_tied_run_LONGER_than_the_cap
-        # at 82.5s (measured under -n 4 on a contended box; 75.4s serially), and the next
-        # ones down are 76s and 25s, so the cap is 4x the worst real test. Nothing here is
-        # near it, and a deadlock is caught in minutes rather than never.
-        #
-        # --timeout arms inside each xdist worker, so a stuck CONTROLLER escapes it: when a
-        # worker wedges holding the pipe, the session waits forever and no per-test cap is
-        # consulted. On the #9473 branch this step sat silent from 95% for 36.8 minutes,
-        # three runs running, each burning the whole 45 minute budget and reporting
-        # "cancelled" -- unreadable against ordinary concurrency supersession.
-        #
-        # So bound the session from outside, where a wedged worker cannot defeat it. SIGINT
-        # first so pytest dumps where it was stuck, SIGKILL 60s later if it will not.
-        # Reproduced with a test forking a child that never exits: unwrapped it hangs
-        # silently, wrapped it exits 124 through execnet safe_terminate -> workerpool.waitall.
-        # Expect a stuck FRAME, not always a test name. 1500s is ~3x the 8-10 minute norm.
+        # Shared selection lives here so every shard inherits one list; shards differ only in matrix.selection.
         run: |
           timeout --signal=INT --kill-after=60 1500 \
-          python -m pytest tests/ -q --tb=short -n 4 --timeout=330 \
+          python -m pytest ${{ matrix.selection }} -q -rs --tb=short -n 4 --dist loadgroup --max-worker-restart=0 --timeout=330 --timeout-method=thread -o faulthandler_timeout=300 \
             --ignore=tests/test_studio_api.py \
             --ignore=tests/test_streaming_stripper.py \
             --ignore=tests/test_llama_cpp_wait_for_vram_settle.py \
@@ -291,13 +299,14 @@ jobs:
             --ignore=tests/test_anthropic_messages.py \
             --ignore=tests/test_profile_stats.py \
             --ignore=tests/test_media_auto_switch.py \
-            -k 'not llama_cpp_load_progress_live and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not TestTransformersIntrospection and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda'
+            --ignore=tests/test_pr5624_regressions.py \
+            --ignore=tests/test_web_tools_overlap.py \
+            -k 'not llama_cpp_load_progress_live'
 
       - name: Backend tests that cannot share a worker
-        if: matrix.scope == 'full'
+        if: matrix.scope == 'full' && matrix.shard == 'a-f'
         working-directory: studio/backend
-        # Relative timing against a reference measured in the same process. Serial, so the
-        # comparison is between two implementations rather than between two schedulings.
+        # Relative timing tests run serially in one process.
         run: |
           python -m pytest -q --tb=short --timeout=330 \
             tests/test_streaming_stripper.py \
@@ -311,27 +320,43 @@ jobs:
             tests/test_scan_loras_off_event_loop.py \
             tests/test_anthropic_messages.py \
             tests/test_profile_stats.py \
-            tests/test_media_auto_switch.py
+            tests/test_media_auto_switch.py \
+            tests/test_pr5624_regressions.py \
+            tests/test_web_tools_overlap.py
+
+      - name: Decision model training and unsloth-backed early stopping tests
+        # Their worker imports unsloth, so unsloth_zoo is installed here, after the suite above ran
+        # without it (it skipped these cases). trl stays at Studio's pin, which keeps datasets at the studio.txt version.
+        # test_drafter_effective_labels.py checks the drafter's labels against that trl's collator (skipped above).
+        if: matrix.scope == 'full' && matrix.shard == 'a-f'
+        working-directory: studio/backend
+        run: |
+          pip install unsloth_zoo "$(grep -m1 -E '^trl==' requirements/extras-no-deps.txt)"
+          python -m pytest -q --tb=short --timeout=330 tests/test_decision_training.py tests/test_early_stopping.py \
+            tests/test_drafter_effective_labels.py
+
+      - name: Studio vs Core parity on tiny models
+        # bitsandbytes enables the 4-bit CPU case; torchao uses Studio's installer pin (peft's pin can't load the newest).
+        if: matrix.scope == 'full' && matrix.shard == 'a-f'
+        working-directory: studio/backend
+        run: |
+          torchao_spec="$(python -c 'import sys, torch; sys.path.insert(0, ".."); from install_python_stack import _select_torchao_spec; print(_select_torchao_spec(torch.__version__))' | tail -n 1)"
+          pip install 'bitsandbytes>=0.45' "$torchao_spec"
+          python -m pytest -q -rs --tb=short --timeout=900 tests/test_studio_core_parity.py
 
       - name: Pre-3.12 branches, on the newest interpreter that takes them
         if: matrix.scope == 'floor-spot-check'
         working-directory: studio/backend
-        # Not a second copy of the suite. Seven backend files carry a sys.version_info
-        # branch, at 3.10, 3.12 and 3.14. The 3.10 ones were never straddled even by the
-        # old four-leg matrix, whose oldest leg WAS 3.10, so every leg took the same side
-        # and dropping legs loses nothing there. 3.14 is above every leg there has ever
-        # been. What a 3.13-only matrix genuinely stops executing is the pre-3.12 side of
-        # these files, and that is small enough to keep running rather than argue about.
-        #
-        # 3.11 because it is the newest version that still takes that side: closest to
-        # the ceiling, so anything it catches is about the boundary rather than about
-        # being old. Roughly 40 tests in under ten seconds, beside the full leg rather
-        # than in front of it, so the critical path is the full leg either way.
         run: |
           python -m pytest -q --tb=short --timeout=330 \
             tests/test_third_party_source.py \
             tests/test_recommended_folders_permission.py \
             tests/test_hf_cache_settings.py
+
+      - name: Why a failure here might already be fixed on the base branch
+        # Only on failure; the action reports when the base branch moved since the merge ref.
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/merge-ref-age
 
       - name: Save the pip cache
         if: always()
@@ -342,23 +367,88 @@ jobs:
           cache-hit: ${{ steps.pip-cache.outputs.cache-hit }}
 
   repo-cpu-tests:
-    # Auto-discover everything under tests/ that is not GPU-bound by
-    # design. New tests added in covered directories are picked up
-    # without a workflow edit. Locally validated: 760 passed, 1 skipped,
-    # 23 deselected. tests/conftest.py (mirroring unsloth-zoo PR #624)
-    # pre-loads unsloth_zoo.device_type and unsloth.device_type under a
-    # mocked torch.cuda.is_available so the unsloth import chain
-    # succeeds on CPU.
-    name: Repo tests (CPU)
-    runs-on: ubuntu-latest
-    # Same reason as the matrix above: this one measured 13.4 minutes against the same 15.
-    timeout-minutes: 30
+    # tests/conftest.py mocks torch.cuda.is_available for the import chain.
+    name: Repo tests (CPU, ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      # Shards balanced on measured runner time. `rest` is "tests/ minus the other roots"
+      # so new files land in exactly one shard (tests/test_ci_repo_cpu_shards.py). Shard 1's
+      # roots are under tests/studio, which shards 2 and 3 exclude. The multi-rank fsdp2 / gloo
+      # shards live in distributed-cpu-ci.yml, which runs only when what they import changes;
+      # the shard guard reads both matrices. Renaming a shard changes a check name: update
+      # required checks together. fail-fast off to show every red shard.
+      fail-fast: false
+      matrix:
+        include:
+          - shard: studio-install
+            selection: >-
+              tests/studio/install
+              tests/studio/studiobench
+          # Named `studio`: the spoof and load_freeze steps below select on it.
+          - shard: studio
+            selection: >-
+              tests/studio
+              tests/python
+              --ignore=tests/studio/install
+              --ignore=tests/studio/studiobench
+              --ignore=tests/studio/load_freeze
+              --ignore=tests/studio/test_hardware_dispatch_matrix.py
+              --ignore=tests/studio/test_is_mlx_dispatch_gate.py
+              --ignore=tests/studio/test_xpu_spoof_pipeline.py
+              --ignore=tests/studio/test_mlx_context_platform_matrix.py
+          - shard: rest
+            selection: >-
+              tests/
+              --ignore=tests/studio
+              --ignore=tests/python
+              --ignore=tests/qlora
+              --ignore=tests/saving
+              --ignore=tests/utils
+              --ignore=tests/sh
+              --ignore=tests/vllm_compat
+              --ignore=tests/version_compat
+              --ignore=tests/diffusion
+              --ignore=tests/kaggle
+              --ignore=tests/security
+              --ignore-glob=tests/test_[dimsu]*.py
+              --ignore-glob=tests/test_cpu*.py
+              --ignore-glob=tests/test_gc_skip_auto_dist_c*.py
+              --ignore-glob=tests/test_ge*.py
+              --ignore-glob=tests/test_gra*.py
+              --ignore-glob=tests/test_to*.py
+              --ignore-glob=tests/test_w*.py
+              --ignore-glob=tests/test_y*.py
+              --ignore-glob=tests/test_fsdp2*.py
+              --ignore-glob=tests/test_[!f]*gloo*.py
+              --ignore-glob=tests/test_f[!s]*gloo*.py
+          # Split from rest at its 2100 s cap; no gloo or fsdp2 file may match (tests/test_ci_repo_cpu_shards.py).
+          - shard: rest-3
+            selection: >-
+              tests/test_cpu*.py
+              tests/test_gc_skip_auto_dist_c*.py
+              tests/test_ge*.py
+              tests/test_gra*.py
+              tests/test_to*.py
+              tests/test_w*.py
+              tests/test_y*.py
+          # rest-2 takes diffusion, kaggle, security and top-level test_d/i/m/s/u files as the
+          # catch-all neared its cap; no gloo or fsdp2 file starts with d, i, m, s or u, so the glob
+          # cannot take a file another shard names (tests/test_ci_repo_cpu_shards.py checks it).
+          - shard: rest-2
+            selection: >-
+              tests/diffusion
+              tests/kaggle
+              tests/security
+              tests/test_[dimsu]*.py
+              --deselect tests/test_model_registry.py::test_model_registration
+              --deselect tests/test_model_registry.py::test_all_model_registration
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -371,12 +461,8 @@ jobs:
             pyproject.toml
             studio/backend/requirements/*.txt
 
-      # node + uv unlock ~60 tests that previously skipped on CI:
-      #   - 9 tests in test_chat_preset_builtin_invariants.py need node to
-      #     compile a tiny TS harness against the frontend chat sources.
-      #   - tests/python/* spawn fresh `uv venv`s to verify the no-torch
-      #     install path; they self-skip when uv is missing.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+      # node and uv are optional; dependent suites self-skip without them.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '22'
 
@@ -384,156 +470,109 @@ jobs:
         run: pip install uv
 
       - name: Install deps (shared shape with backend pytest job)
+        env:
+          # uv installs exactly what pip installed here (same packages and versions, checked by
+          # comparing pip freeze): unsafe-best-match picks across both indexes the way pip's
+          # --extra-index-url does, and bytecode is compiled like pip's. uv's cache stays in the
+          # runner's temp dir: it is never saved, so the pip cache family keeps what it held.
+          UV_INDEX_STRATEGY: unsafe-best-match
+          UV_COMPILE_BYTECODE: '1'
+          UV_LINK_MODE: copy
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+          # No uv.toml or user config may add an index or change how it resolves.
+          UV_NO_CONFIG: '1'
         run: |
           python -m pip install --upgrade pip
-          pip install -r studio/backend/requirements/studio.txt
-          pip install \
+          uv pip install --system -r studio/backend/requirements/studio.txt
+          uv pip install --system \
             python-multipart aiofiles sqlalchemy cryptography psutil \
             pyyaml jinja2 mammoth unpdf requests typer \
-            'numpy<3' pytest pytest-asyncio pytest-xdist httpx
+            'numpy<3' 'pytest<9.2' pytest-asyncio pytest-xdist pytest-timeout httpx
+          # pytest<9.2: see the first install step. pytest-timeout names a hung test instead of a `cancelled` job.
           # torchvision: unsloth_zoo.vision_utils imports it at module scope.
-          pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+          uv pip install --system --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
             'torch>=2.4,<2.11' 'torchvision<0.26' 'torchaudio<2.11'
-          pip install 'transformers>=4.51,<5.5'
-          # bitsandbytes: hard import in unsloth/models/_utils.py. Recent
-          # versions ship a CPU build that imports cleanly on Linux.
-          pip install 'bitsandbytes>=0.45'
-          # unsloth.device_type imports unsloth_zoo.utils.Version at module
-          # scope, so the conftest preload needs unsloth_zoo. Pull from
-          # git main so this job sees the same zoo HEAD as Core / MLX /
-          # install.sh do (otherwise a fix on zoo main hides until release).
-          # No --no-deps: matches prior `pip install 'unsloth_zoo>=2026.5.1'`
-          # behaviour so triton etc. still come in for the Repo tests CPU
-          # collection imports.
+          # sentence-transformers rides the transformers pin so it cannot raise the ceiling, and
+          # makes tests/test_st_modules_json_trust_gate.py run instead of skip.
+          uv pip install --system 'transformers>=4.51,<=5.18.0' sentence-transformers
+          # bitsandbytes: hard import in unsloth/models/_utils.py; recent versions import on CPU.
+          uv pip install --system 'bitsandbytes>=0.45'
+          # zoo from git main (needed by the conftest preload), with deps so triton is installed.
           for attempt in 1 2 3; do
-            if pip install "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo"; then
+            if uv pip install --system "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo"; then
               break
             fi
             [ "$attempt" -eq 3 ] && { echo "::error::unsloth_zoo install failed after 3 attempts"; exit 1; }
             sleep $((5 * attempt))
           done
-          pip install -e . --no-deps
+          uv pip install --system -e . --no-deps
+
+      # ruff-unsloth wheels read from .pre-commit-config.yaml so test_formatter_fixed_point.py
+      # does not skip. pip keeps the one whose marker matches this runner and checks its sha256.
+      - name: Install the pinned ruff-unsloth (formatter fixed-point guard)
+        run: |
+          python -c 'import sys; sys.path.insert(0, "scripts"); import run_ruff_format as r; print("\n".join(r.pinned_requirements(r.CONFIG.read_text(encoding = "utf-8"))))' > "$RUNNER_TEMP/ruff-unsloth.txt"
+          if [ ! -s "$RUNNER_TEMP/ruff-unsloth.txt" ]; then
+            echo "::error::.pre-commit-config.yaml no longer pins ruff-unsloth for ruff-format-with-kwargs"
+            exit 1
+          fi
+          # The wheel is a GitHub release asset; a 504 there is not retried by pip, so retry here.
+          # Those 504s come in bursts lasting minutes, so back off for about five minutes in total.
+          for attempt in 1 2 3 4 5 6; do
+            if pip install -r "$RUNNER_TEMP/ruff-unsloth.txt"; then
+              break
+            fi
+            [ "$attempt" -eq 6 ] && { echo "::error::ruff-unsloth install failed after 6 attempts"; exit 1; }
+            sleep $((10 << (attempt - 1)))
+          done
 
       - name: Repo tests (CPU, auto-discovered)
         env:
           # tests/python/* import install_python_stack from studio/.
           PYTHONPATH: ${{ github.workspace }}/studio
-          # Skip lazy compilation work the unsloth import chain wants to
-          # do at import time on a real GPU.
           UNSLOTH_COMPILE_DISABLE: '1'
-        # --ignore: GPU-bound directories (qlora/saving need real weights;
-        #   tests/sh is the shell suite the next step handles; tests/utils
-        #   is a helpers folder); tests/vllm_compat + tests/version_compat
-        #   are dedicated multi-version drift canaries with their own job
-        #   in version-compat-ci.yml that installs the heavier dep set
-        #   (torchcodec, full transformers/peft/bnb pins) those tests need.
-        # State-sensitive hardware-spoofing files run in isolation in the
-        # next step because they mutate hardware.py module globals, and
-        # tests/studio/load_freeze in the step after that because its
-        # assertions are wall-clock latency bounds.
-        # -m: honour markers from tests/python/conftest.py (`server` =
-        #   needs studio venv, `e2e` = needs network).
-        # --deselect:
-        #   - test_model_registration / test_all_model_registration:
-        #     hit huggingface_hub for live model existence checks.
-        #   - test_autoconfig_works_with_no_torch_runtime / test_autoconfig_succeeds:
-        #     fail because no-torch-runtime.txt does not pin tokenizers
-        #     and the latest tokenizers (0.23.1) is incompatible with the
-        #     transformers it resolves to. Tracked separately; this is a
-        #     real bug in the no-torch install path, not a CI issue.
-        #
-        # -n 4: 806.1s -> 219.7s locally on the same 4-worker shape as the runner, with an
-        # identical 2-failed / 8066-passed / 178-skipped / 40-subtest result. The three pytest
-        # steps below stay serial deliberately: the hardware-spoof step exists precisely
-        # because those files mutate hardware.py module globals, and all three already measure
-        # under 0.1 minutes on the runner, so there is nothing to win and isolation to lose.
+        # Spoofing and load_freeze files run isolated below: hardware-spoof files mutate module
+        # globals. The outer timeout must fire before the job cap. --timeout-method=thread: see the backend shards.
         run: |
-          python -m pytest tests/ -q --tb=short -n 4 \
-            --ignore=tests/qlora \
-            --ignore=tests/saving \
-            --ignore=tests/utils \
-            --ignore=tests/sh \
-            --ignore=tests/studio/load_freeze \
-            --ignore=tests/studio/test_hardware_dispatch_matrix.py \
-            --ignore=tests/studio/test_is_mlx_dispatch_gate.py \
-            --ignore=tests/studio/test_xpu_spoof_pipeline.py \
-            --ignore=tests/vllm_compat \
-            --ignore=tests/version_compat \
-            -m 'not server and not e2e' \
-            --deselect tests/test_model_registry.py::test_model_registration \
-            --deselect tests/test_model_registry.py::test_all_model_registration \
-            --deselect 'tests/python/test_tokenizers_and_torch_constraint.py::TestE2ETokenizersFix::test_autoconfig_works_with_no_torch_runtime' \
-            --deselect 'tests/python/test_tokenizers_and_torch_constraint.py::TestE2EFullNoTorchSandbox::test_autoconfig_succeeds'
+          timeout --signal=INT --kill-after=60 2100 \
+          python -m pytest ${{ matrix.selection }} -q -rs --tb=short -n ${{ matrix.workers || 4 }} --dist loadgroup --max-worker-restart=0 --timeout=330 --timeout-method=thread -o faulthandler_timeout=300 \
+            -m 'not server and not e2e'
 
       - name: Hardware-spoof tests (state-sensitive, run in isolation)
+        if: matrix.shard == 'studio'
         env:
           PYTHONPATH: ${{ github.workspace }}/studio
           UNSLOTH_COMPILE_DISABLE: '1'
-        # These files mutate hardware.py module globals at runtime via the
-        # spoof fixtures (CUDA/ROCm/XPU/MLX/CPU), which leaks state into any
-        # other test that imports hardware. Run them in their own pytest
-        # invocation so the leak does not cross file boundaries.
         run: |
           python -m pytest -q --tb=short \
             tests/studio/test_hardware_dispatch_matrix.py \
             tests/studio/test_is_mlx_dispatch_gate.py \
-            tests/studio/test_xpu_spoof_pipeline.py
+            tests/studio/test_xpu_spoof_pipeline.py \
+            tests/studio/test_mlx_context_platform_matrix.py
 
       - name: Event-loop latency tests (wall clock, run without CPU contention)
+        if: matrix.shard == 'studio'
         env:
           PYTHONPATH: ${{ github.workspace }}/studio
           UNSLOTH_COMPILE_DISABLE: '1'
-        # These drive a live uvicorn server and assert upper bounds on real elapsed
-        # time: 50 concurrent probes under 15s, a fast-shim probe under 2s, five
-        # sequential probes under 10s, and a not-loaded short circuit under 50 ms.
-        # A descheduled worker inflates them, so they run alone.
-        #
-        # The two tightest bounds this step used to carry, 250 ms for a /health burst
-        # and 350 ms for a 100-request burst, are gone. Both were proxies for one
-        # property, that the route hands its blocking call to a thread and leaves the
-        # event loop free, and both could be falsified by a descheduled thread with the
-        # code entirely correct. Those two tests now hold the blocking call open on an
-        # event and require /health to answer while it is held, which asserts the
-        # property itself and does not move with load.
-        # 20s serially, against the ~10 minutes -n 4 saves on this job.
+        # Live uvicorn server with wall-clock bounds, so run alone.
         run: python -m pytest tests/studio/load_freeze -q --tb=short
 
       - name: CLI tests (unsloth_cli)
-        # unsloth_cli/tests had no CI at all: `unsloth_cli/**` was only a paths
-        # trigger and a ruff target, so 673 tests covering the studio launcher,
-        # the pre-exposure gate and the auth secret writers ran nowhere, and
-        # four of them had been failing on main unnoticed.
-        # Own step, not folded into the tests/ discovery above: pyproject's
-        # testpaths is tests/, and this suite needs no PYTHONPATH or CUDA spoof
-        # (it self-bootstraps sys.path and imports neither unsloth nor torch).
+        # Not under tests/, so no shard discovers it; it rides `rest`.
+        if: matrix.shard == 'rest'
+        # Own step: pyproject's testpaths is tests/, and this suite self-bootstraps sys.path.
         run: python -m pytest unsloth_cli/tests -q --tb=short
 
-      - name: Shell installer tests
-        # Auto-discovered rather than allowlisted. The old hardcoded list had
-        # silently fallen seven files behind tests/run_all.sh, including
-        # test_strixhalo_wsl_reroute.sh -- the only shell coverage of the ROCm
-        # WSL reroute -- so that suite never ran on a PR. Skips are explicit,
-        # each with a reason, and tests/studio/test_ci_shell_suite_coverage.py
-        # fails if this step stops discovering the directory or the skip list
-        # grows without one.
-        #
-        # Skipped:
-        #   test_install_rollback_lifecycle.sh: covered by cross-platform-parity-ci.yml.
-        run: |
-          set -e
-          skip="test_install_rollback_lifecycle.sh"
-          found=0
-          for s in tests/sh/test_*.sh; do
-              case " $skip " in
-                  *" $(basename "$s") "*) echo "skipping $s (see workflow comment)"; continue ;;
-              esac
-              found=$((found + 1))
-              echo "::group::$s"
-              bash "$s"
-              echo "::endgroup::"
-          done
-          [ "$found" -gt 0 ] || { echo "::error::no shell tests discovered under tests/sh"; exit 1; }
-          echo "ran $found shell installer test files"
+      - name: Docker JupyterLab/notebook feature validation
+        # Not test_*.py so pytest skips it; run explicitly.
+        if: matrix.shard == 'rest'
+        run: python tests/validate_studio_features.py
+
+      - name: Why a failure here might already be fixed on the base branch
+        # Only on failure; the action reports when the base branch moved since the merge ref.
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/merge-ref-age
 
       - name: Save the pip cache
         if: always()
@@ -542,3 +581,61 @@ jobs:
           dir: ${{ steps.pip-cache.outputs.dir }}
           key: ${{ steps.pip-cache.outputs.key }}
           cache-hit: ${{ steps.pip-cache.outputs.cache-hit }}
+
+  shell-installer-tests:
+    name: Shell installer tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - run: pip install uv
+
+      - name: Shell installer tests
+        # Auto-discovered; tests/studio/test_ci_shell_suite_coverage.py guards discovery and skips.
+        # Skipped: test_install_rollback_lifecycle.sh (covered by cross-platform-parity-ci.yml).
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          skip="test_install_rollback_lifecycle.sh"
+          suites=()
+          for s in tests/sh/test_*.sh; do
+              case " $skip " in
+                  *" $(basename "$s") "*) echo "skipping $s (see workflow comment)"; continue ;;
+              esac
+              suites+=("$s")
+          done
+          found=${#suites[@]}
+          [ "$found" -gt 0 ] || { echo "::error::no shell tests discovered under tests/sh"; exit 1; }
+          export suite_logs
+          suite_logs=$(mktemp -d "$RUNNER_TEMP/shell-suites.XXXXXX")
+          # Suites own fixtures; keep output and status apart; collect all even on failure.
+          failed=0
+          printf '%s\0' "${suites[@]}" | xargs -0 -P 4 -n 1 bash -c '
+              s=$1
+              name=${s##*/}
+              echo "Starting $s"
+              rc=0
+              timeout --signal=TERM --kill-after=10s 480s bash "$s" > "$suite_logs/$name.log" 2>&1 || rc=$?
+              printf "%s\n" "$rc" > "$suite_logs/$name.status"
+              echo "Finished $s (exit $rc)"
+          ' _ || failed=1
+          for s in "${suites[@]}"; do
+              name=${s##*/}
+              echo "::group::$s"
+              cat "$suite_logs/$name.log" || failed=1
+              rc=$(cat "$suite_logs/$name.status" 2>/dev/null) || rc=1
+              if [ "$rc" != 0 ]; then
+                  echo "::error::$s exited $rc (124 means the suite timed out)"
+                  failed=1
+              fi
+              echo "::endgroup::"
+          done
+          echo "ran $found shell installer test files"
+          exit "$failed"

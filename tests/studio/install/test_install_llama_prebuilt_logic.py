@@ -1,12 +1,14 @@
 import errno
 import importlib.util
 import io
+import dataclasses
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import types
 import tarfile
 import urllib.error
 import zipfile
@@ -41,6 +43,7 @@ activate_install_tree = INSTALL_LLAMA_PREBUILT.activate_install_tree
 activate_staged_dir = INSTALL_LLAMA_PREBUILT.activate_staged_dir
 create_install_staging_dir = INSTALL_LLAMA_PREBUILT.create_install_staging_dir
 replace_with_busy_retry = INSTALL_LLAMA_PREBUILT.replace_with_busy_retry
+blocked_replace_hint = INSTALL_LLAMA_PREBUILT.blocked_replace_hint
 remove_tree_logged = INSTALL_LLAMA_PREBUILT.remove_tree_logged
 prune_stale_install_side_paths = INSTALL_LLAMA_PREBUILT.prune_stale_install_side_paths
 sha256_file = INSTALL_LLAMA_PREBUILT.sha256_file
@@ -50,17 +53,102 @@ write_prebuilt_metadata = INSTALL_LLAMA_PREBUILT.write_prebuilt_metadata
 existing_install_matches_plan = INSTALL_LLAMA_PREBUILT.existing_install_matches_plan
 existing_install_matches_choice = INSTALL_LLAMA_PREBUILT.existing_install_matches_choice
 ensure_diffusion_visual_server = INSTALL_LLAMA_PREBUILT.ensure_diffusion_visual_server
+runtime_payload_health_groups = INSTALL_LLAMA_PREBUILT.runtime_payload_health_groups
 
 
-def linux_host() -> HostInfo:
-    return HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
+def write_metadata(
+    install_dir,
+    choice,
+    approved_checksums,
+    *,
+    requested_tag = "latest",
+    llama_tag = "b9001",
+    release_tag = "release-1",
+    prebuilt_fallback_used = False,
+):
+    write_prebuilt_metadata(
+        install_dir,
+        requested_tag = requested_tag,
+        llama_tag = llama_tag,
+        release_tag = release_tag,
+        choice = choice,
+        approved_checksums = approved_checksums,
+        prebuilt_fallback_used = prebuilt_fallback_used,
+    )
+
+
+def release_plan(
+    attempts,
+    approved_checksums,
+    *,
+    requested_tag = "latest",
+    llama_tag = "b9001",
+    release_tag = "release-1",
+):
+    return INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
+        requested_tag = requested_tag,
+        llama_tag = llama_tag,
+        release_tag = release_tag,
+        attempts = attempts,
+        approved_checksums = approved_checksums,
+    )
+
+
+def asset_choice(**overrides) -> AssetChoice:
+    """The b9001 linux-cpu upstream asset; `overrides` swaps any field. A `name`
+    override re-derives `url` as https://example.com/<name>, so pass `url` explicitly
+    only when it must differ."""
+    name = overrides.pop("name", "llama-b9001-bin-ubuntu-x64.tar.gz")
+    defaults = dict(
+        repo = "unslothai/llama.cpp",
+        tag = "release-1",
+        name = name,
+        url = f"https://example.com/{name}",
+        source_label = "upstream",
+        install_kind = "linux-cpu",
+        expected_sha256 = "a" * 64,
+    )
+    defaults.update(overrides)
+    return AssetChoice(**defaults)
+
+
+UPSTREAM = ("ggml-org/llama.cpp", "upstream-prebuilt")
+PREBUILT = ("unslothai/llama.cpp", "prebuilt")
+_SOURCE = ("ggml-org/llama.cpp", "upstream-source")
+
+
+def _artifact_hash(asset_name: str, sha256: str, origin: tuple[str, str]) -> ApprovedArtifactHash:
+    repo, kind = origin
+    return ApprovedArtifactHash(asset_name = asset_name, sha256 = sha256, repo = repo, kind = kind)
+
+
+def release_checksums(
+    *assets: tuple[str, str, tuple[str, str]],
+    release_tag: str = "release-1",
+    upstream_tag: str = "b9001",
+    source_commit: str | None = "deadbeef",
+    source_sha256: str = "b" * 64,
+) -> ApprovedReleaseChecksums:
+    """Approved checksums for one unslothai/llama.cpp release: the upstream source
+    archive plus one entry per (asset_name, sha256, origin). source_commit = None
+    means "no source archive approved" and drops that entry."""
+    artifacts = {}
+    if source_commit is not None:
+        logical = source_archive_logical_name(upstream_tag)
+        artifacts[logical] = _artifact_hash(logical, source_sha256, _SOURCE)
+    for asset_name, sha256, origin in assets:
+        artifacts[asset_name] = _artifact_hash(asset_name, sha256, origin)
+    return ApprovedReleaseChecksums(
+        repo = "unslothai/llama.cpp",
+        release_tag = release_tag,
+        upstream_tag = upstream_tag,
+        source_commit = source_commit,
+        artifacts = artifacts,
+    )
+
+
+def _host(platform: dict, **overrides) -> HostInfo:
+    base = dict(
         nvidia_smi = None,
         driver_cuda_version = None,
         compute_caps = [],
@@ -68,6 +156,46 @@ def linux_host() -> HostInfo:
         has_physical_nvidia = False,
         has_usable_nvidia = False,
     )
+    return HostInfo(**{**platform, **base, **overrides})
+
+
+def linux_host(**overrides) -> HostInfo:
+    platform = dict(
+        system = "Linux",
+        machine = "x86_64",
+        is_windows = False,
+        is_linux = True,
+        is_macos = False,
+        is_x86_64 = True,
+        is_arm64 = False,
+    )
+    return _host(platform, **overrides)
+
+
+def windows_host(**overrides) -> HostInfo:
+    platform = dict(
+        system = "Windows",
+        machine = "AMD64",
+        is_windows = True,
+        is_linux = False,
+        is_macos = False,
+        is_x86_64 = True,
+        is_arm64 = False,
+    )
+    return _host(platform, **overrides)
+
+
+def macos_host(**overrides) -> HostInfo:
+    platform = dict(
+        system = "Darwin",
+        machine = "arm64",
+        is_windows = False,
+        is_linux = False,
+        is_macos = True,
+        is_x86_64 = False,
+        is_arm64 = True,
+    )
+    return _host(platform, **overrides)
 
 
 def approved_release_checksums_for_asset(asset_name: str, sha256: str) -> ApprovedReleaseChecksums:
@@ -109,12 +237,6 @@ def approved_checksums_for(
             ),
         },
     )
-
-
-# The extract_archive guard tests (safe symlink chain / hardlink, absolute or
-# escaping or unresolved symlink targets, zip symlink entries) moved verbatim
-# to tests/studio/install/test_prebuilt_core.py: extract_archive is the shared
-# prebuilt_core implementation, re-exported by this installer.
 
 
 def test_remove_agent_instruction_files_does_not_follow_links(tmp_path: Path):
@@ -278,8 +400,6 @@ def test_install_prebuilt_uses_explicit_instruction_cleanup_root(
     )
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "collect_system_report", lambda *a, **k: "report")
 
-    # Resolver failures are reclassified as a fallback, so the abort sentinel
-    # surfaces as EXIT_FALLBACK with the original message on the chain.
     with pytest.raises(SystemExit) as caught:
         install_prebuilt(
             install_dir.resolve(),
@@ -367,7 +487,6 @@ def test_release_asset_download_url():
         "https://github.com/unslothai/llama.cpp/releases/download/"
         "b9000-mix-abc1234/llama.cpp-source-commit-deadbeef.tar.gz"
     )
-    # Any missing component -> None (no asset url, caller falls back to codeload).
     assert fn(None, "b9000", "x.tar.gz") is None
     assert fn("unslothai/llama.cpp", None, "x.tar.gz") is None
     assert fn("unslothai/llama.cpp", "b9000", None) is None
@@ -389,7 +508,6 @@ def _mk_source_tarball(path: Path, tag: str) -> None:
 def test_hydrate_source_tree_prefers_release_asset_for_mix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    # A mix build's merge commit 404s on codeload, so hydrate must fetch the release asset.
     commit = "a" * 40
     archive_path = tmp_path / "merged-source.tar.gz"
     _mk_source_tarball(archive_path, f"b9000-mix-{commit[:7]}")
@@ -430,7 +548,6 @@ def test_hydrate_source_tree_prefers_release_asset_for_mix(
 def test_hydrate_source_tree_falls_back_to_codeload_when_asset_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    # If the release asset 404s, fall back to codeload/archive (vanilla path).
     commit = "b" * 40
     archive_path = tmp_path / "vanilla-source.tar.gz"
     _mk_source_tarball(archive_path, f"commit-{commit[:7]}")
@@ -531,26 +648,12 @@ def test_validate_prebuilt_choice_creates_repo_shaped_linux_install(
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "validate_quantize", lambda *args, **kwargs: None)
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "validate_server", lambda *args, **kwargs: None)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "local",
-        tag = upstream_tag,
+    host = linux_host()
+    choice = asset_choice(
         name = bundle_name,
         url = "file://bundle",
+        repo = "local",
+        tag = upstream_tag,
         source_label = "local",
         is_ready_bundle = True,
         install_kind = "linux-cuda",
@@ -648,26 +751,12 @@ def test_validate_prebuilt_choice_creates_repo_shaped_windows_install(
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "validate_quantize", lambda *args, **kwargs: None)
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "validate_server", lambda *args, **kwargs: None)
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "local",
-        tag = upstream_tag,
+    host = windows_host()
+    choice = asset_choice(
         name = bundle_name,
         url = "file://bundle.zip",
+        repo = "local",
+        tag = upstream_tag,
         source_label = "local",
         is_ready_bundle = True,
         install_kind = "windows-cpu",
@@ -718,21 +807,7 @@ def test_activate_install_tree_restores_existing_install_after_activation_failur
     staging_dir = create_install_staging_dir(install_dir)
     (staging_dir / "new.txt").write_text("new install\n")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
 
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
@@ -790,21 +865,7 @@ def test_activate_install_tree_keeps_rollback_when_restore_fails(
     staging_dir = create_install_staging_dir(install_dir)
     (staging_dir / "new.txt").write_text("new install\n")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
 
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
@@ -822,8 +883,6 @@ def test_activate_install_tree_keeps_rollback_when_restore_fails(
         return original_replace(src, dst)
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", flaky_replace)
-    # A failed rename is retried by a copy, so retention is only reached once
-    # the copy is out of the running too (no space, no permission).
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT.shutil,
         "copytree",
@@ -889,9 +948,7 @@ def _fail_activation_then_restore_rename(
 @pytest.mark.parametrize(
     "make_copy_error",
     [
-        # copytree propagates the raw OSError when the destination root itself
-        # cannot be created; per-file failures arrive as Error(list-of-strings)
-        # with errno and the chain already gone, which only the text carries.
+        # Per-file copytree failures arrive as Error(list of strings); only the text carries errno.
         lambda: OSError(errno.ENOSPC, "No space left on device"),
         lambda: shutil.Error(
             [("src", "dst", "[Errno 28] No space left on device: 'llama-server'")]
@@ -902,10 +959,8 @@ def _fail_activation_then_restore_rename(
 def test_activate_install_tree_reports_a_recovery_disk_full_as_out_of_space(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_copy_error
 ):
-    """The copy back is the first step of this path that needs free space -- every
-    step before it renames or deletes -- so a full disk can show up there and
-    nowhere else. Dropping it would leave the caller starting a source build that
-    needs far more room than the copy that just failed."""
+    """The copy back is the first step that needs free space, so a full disk shows up only there;
+    dropping it would start a source build needing far more room than the failed copy."""
     install_dir, staging_dir = _fail_activation_then_restore_rename(
         tmp_path, monkeypatch, make_copy_error()
     )
@@ -916,7 +971,6 @@ def test_activate_install_tree_reports_a_recovery_disk_full_as_out_of_space(
     assert INSTALL_LLAMA_PREBUILT._environment_fatal_reason(excinfo.value) == (
         "no space left on device"
     )
-    # The point of the retention is unchanged: the previous install still exists.
     rollbacks = sorted((tmp_path / ".staging").glob("llama.cpp.rollback-*"))
     assert len(rollbacks) == 1
     assert (rollbacks[0] / "old.txt").read_text() == "old install\n"
@@ -967,7 +1021,6 @@ def test_activate_install_tree_copies_previous_install_back_when_restore_rename_
     with pytest.raises(PrebuiltFallback, match = "activation failed; restored previous install"):
         activate_install_tree(staging_dir, install_dir, linux_host())
 
-    # A copy is attempted before giving up on the install path itself.
     assert (install_dir / "old.txt").read_text() == "old install\n"
     assert not (install_dir / "new.txt").exists()
     assert not staging_dir.exists()
@@ -1049,6 +1102,148 @@ def test_replace_with_busy_retry_waits_out_a_transient_windows_lock(
     assert (destination / "payload.txt").read_text() == "payload\n"
 
 
+def test_blocked_replace_hint_names_the_cause_per_winerror():
+    assert "scanner" in blocked_replace_hint(32)
+    denied = blocked_replace_hint(5)
+    assert "access is denied" in denied and "ACL" in denied
+    not_empty = blocked_replace_hint(145)
+    assert "not empty" in not_empty and "scanner" not in not_empty
+
+
+def _run_denied_replace(tmp_path, monkeypatch, failures):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "payload.txt").write_text("payload\n")
+    destination = tmp_path / "dst"
+    original_replace = INSTALL_LLAMA_PREBUILT.os.replace
+    attempts = {"count": 0}
+
+    def access_denied(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] <= failures:
+            exc = OSError(errno.EACCES, "Access is denied")
+            exc.winerror = 5
+            raise exc
+        return original_replace(src, dst)
+
+    logged: list[str] = []
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "name", "nt")
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", access_denied)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "log", logged.append)
+    return source, destination, logged
+
+
+def test_replace_with_busy_retry_prints_acl_repair_once_when_denial_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+    with pytest.raises(OSError):
+        replace_with_busy_retry(source, destination, attempts = 3)
+    retry_lines = [line for line in logged if "blocked (5)" in line]
+    assert len(retry_lines) == 2 and "scanner" not in retry_lines[0].split("--")[0]
+    assert all("takeown" not in line for line in retry_lines)
+    assert logged.count(f'takeown /F "{source}" /R /D Y') == 1
+    assert logged.count(f'icacls "{source}" /reset /T') == 1
+    assert not any(str(destination) in line for line in logged if "takeown" in line)
+    assert any("Controlled folder access" in line for line in logged)
+
+
+def test_replace_with_busy_retry_offers_no_recursive_repair_for_a_linked_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "external"
+    target.mkdir()
+    link = tmp_path / "linked"
+    try:
+        link.symlink_to(target, target_is_directory = True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    _source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_is_link_or_junction", lambda p: p == link)
+    with pytest.raises(OSError):
+        replace_with_busy_retry(link, destination, attempts = 2)
+    assert not any("takeown" in line or "icacls" in line for line in logged)
+    assert any("contains a link" in line for line in logged)
+
+
+def test_replace_with_busy_retry_offers_no_recursive_repair_over_a_nested_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+    try:
+        (source / "link-out").symlink_to(outside, target_is_directory = True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_is_link_or_junction", lambda p: p.is_symlink())
+    with pytest.raises(OSError):
+        replace_with_busy_retry(source, destination, attempts = 2)
+    assert not any("takeown" in line or "icacls" in line for line in logged)
+
+
+def test_replace_with_busy_retry_offers_only_a_root_repair_for_an_unlistable_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+
+    def denied_walk(
+        top,
+        onerror = None,
+        **_kwargs,
+    ):
+        onerror(PermissionError(errno.EACCES, "Access is denied", str(top)))
+        return iter(())
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_is_link_or_junction", lambda p: False)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "walk", denied_walk)
+    with pytest.raises(OSError):
+        replace_with_busy_retry(source, destination, attempts = 2)
+    assert f'takeown /F "{source}"' in logged
+    assert f'icacls "{source}" /reset /L' in logged
+    assert not any(
+        "/R" in line or "/T" in line for line in logged if "takeown" in line or "icacls" in line
+    )
+
+
+def test_replace_with_busy_retry_offers_a_root_repair_when_the_root_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+    real_lstat = type(source).lstat
+
+    def denied_lstat(self):
+        if self == source:
+            raise PermissionError(errno.EACCES, "Access is denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(type(source), "lstat", denied_lstat)
+    with pytest.raises(OSError):
+        replace_with_busy_retry(source, destination, attempts = 2)
+    assert f'takeown /F "{source}"' in logged
+    assert not any("contains a link" in line for line in logged)
+
+
+def test_replace_with_busy_retry_can_withhold_the_acl_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 99)
+    with pytest.raises(OSError):
+        replace_with_busy_retry(source, destination, attempts = 2, acl_repair = False)
+    assert not any("takeown" in line or "icacls" in line for line in logged)
+
+
+def test_replace_with_busy_retry_skips_acl_repair_when_denial_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source, destination, logged = _run_denied_replace(tmp_path, monkeypatch, failures = 1)
+    replace_with_busy_retry(source, destination)
+    assert (destination / "payload.txt").read_text() == "payload\n"
+    assert any("blocked (5)" in line for line in logged)
+    assert not any("takeown" in line for line in logged)
+
+
 def test_replace_with_busy_retry_does_not_retry_a_posix_permission_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1096,8 +1291,6 @@ def test_remove_tree_logged_refuses_a_symlinked_root_without_touching_the_target
     except OSError as exc:
         pytest.skip(f"directory symlinks unavailable: {exc}")
 
-    # rmtree reports its refusal to run on a link through the read-only
-    # handler, which must not chmod or delete through it.
     with pytest.raises(OSError):
         remove_tree_logged(link, "symlinked tree")
 
@@ -1126,8 +1319,6 @@ def test_activate_install_tree_leaves_a_symlinked_install_target_intact(
 
     activate_install_tree(staging_dir, install_dir, linux_host())
 
-    # The link is renamed aside as a link, so the tree it points at, outside
-    # anything this installer owns, must come through untouched.
     assert (install_dir / "new.txt").read_text() == "new install\n"
     assert (target / "old.txt").read_text() == "old install\n"
     assert stat.S_IMODE(os.stat(target).st_mode) == original_mode
@@ -1154,8 +1345,6 @@ def test_successful_activation_reclaims_side_paths_from_earlier_failed_updates(
 
     activate_install_tree(staging_dir, install_dir, linux_host())
 
-    # A confirmed install is the one moment where a retained copy is provably
-    # not the last one, so that is where accumulated trees are reclaimed.
     assert (install_dir / "new.txt").read_text() == "new install\n"
     assert not stranded.exists()
     assert not stale_failed.exists()
@@ -1229,8 +1418,6 @@ def test_repeated_retention_keeps_exactly_one_previous_install(
             activate_install_tree(staging_dir, install_dir, linux_host())
         monkeypatch.undo()
 
-    # Each retained tree supersedes the last, so repeated failure parks one
-    # copy rather than one per attempt.
     rollbacks = sorted(staging_root.glob("llama.cpp.rollback-*"))
     assert len(rollbacks) == 1
     assert (rollbacks[0] / "old.txt").read_text() == "install 2\n"
@@ -1251,13 +1438,7 @@ def _write_usable_install(root: Path, marker: bytes) -> None:
 def test_retention_keeps_a_known_good_install_over_an_unvalidated_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Two failed updates in a row must not trade the last good install for a stub.
-
-    Attempt 1 leaves a tree at install_dir that is not a usable install and that
-    cleanup cannot remove, so attempt 2 moves exactly that tree into the new
-    rollback path. Capping retention on the newer path alone would then delete
-    the only llama.cpp the user still has.
-    """
+    """Two failed updates must not replace the last known-good install with a stub."""
     good = b"GOOD-LLAMA-CPP\n"
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
@@ -1270,8 +1451,6 @@ def test_retention_keeps_a_known_good_install_over_an_unvalidated_one(
     real_rmtree = INSTALL_LLAMA_PREBUILT.shutil.rmtree
 
     def confirm_bad_prebuilt(path, host_info, *args, **kwargs):
-        # The staged prebuilt is the broken thing, not the check itself, so a
-        # check of any other tree still reports the truth about that tree.
         if Path(path) == install_dir:
             raise RuntimeError("activation confirm failed")
         return real_confirm(Path(path), host_info, *args, **kwargs)
@@ -1286,9 +1465,6 @@ def test_retention_keeps_a_known_good_install_over_an_unvalidated_one(
             raise OSError(errno.EACCES, "Access is denied")
         return real_rmtree(path, *args, **kwargs)
 
-    # Attempt 1: the failed active install can be neither renamed aside nor
-    # removed, so install_dir is left holding the unusable staged tree while
-    # the working install waits in the rollback path.
     staging_dir = create_install_staging_dir(install_dir)
     (staging_dir / "new.txt").write_text("new install\n")
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "confirm_install_tree", confirm_bad_prebuilt)
@@ -1304,8 +1480,6 @@ def test_retention_keeps_a_known_good_install_over_an_unvalidated_one(
     with pytest.raises(RuntimeError):
         real_confirm(install_dir, host)
 
-    # Attempt 2: that unusable tree becomes the new rollback path, and the
-    # restore fails, which is where retention decides what to drop.
     staging_dir = create_install_staging_dir(install_dir)
     (staging_dir / "new.txt").write_text("new install\n")
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "confirm_install_tree", confirm_bad_prebuilt)
@@ -1329,7 +1503,6 @@ def test_retention_keeps_a_known_good_install_over_an_unvalidated_one(
 
     survivors = [path for path in staging_root.rglob("llama-server") if path.read_bytes() == good]
     assert survivors, "the last known-good llama.cpp was deleted as superseded"
-    # Still capped at one tree: which one is kept changed, not how many.
     rollbacks = sorted(staging_root.glob("llama.cpp.rollback-*"))
     assert len(rollbacks) == 1
     real_confirm(rollbacks[0], host)
@@ -1376,9 +1549,7 @@ def test_retention_does_not_copy_a_linked_previous_install(
     with pytest.raises(PrebuiltFallback, match = "previous install kept at"):
         activate_install_tree(staging_dir, install_dir, linux_host())
 
-    # copytree follows its source root even with symlinks = True, so copying a
-    # linked install would replace the user's own checkout link with a real
-    # duplicate of a tree the installer does not own.
+    # copytree follows its source root even with symlinks=True.
     assert copied == []
     assert (target / "old.txt").read_text() == "user build\n"
     assert not (target / "new.txt").exists()
@@ -1386,8 +1557,6 @@ def test_retention_does_not_copy_a_linked_previous_install(
 
 
 def test_prune_stale_install_side_paths_ignores_another_installs_side_paths(tmp_path: Path):
-    # The install directory name comes from UNSLOTH_LLAMA_CPP_PATH, so a glob
-    # metacharacter in it must not reach through to a sibling.
     bracketed = tmp_path / "llama[1].cpp"
     bracketed.mkdir()
     sibling = tmp_path / "llama1.cpp"
@@ -1402,12 +1571,7 @@ def test_prune_stale_install_side_paths_ignores_another_installs_side_paths(tmp_
 
 
 def test_prune_stale_install_side_paths_ignores_a_sibling_named_like_a_side_path(tmp_path: Path):
-    # Two installs in one parent share a .staging root but hold *different*
-    # locks, since install_lock_path keys on the directory name. glob.escape
-    # only neutralises * ? and [, so "<name>.rollback-*" can still run past the
-    # end of <name> into a sibling called "<name>.rollback-special": updating
-    # the first install would delete that sibling's retained rollback tree,
-    # possibly its last copy, along with its live staging dir.
+    # glob.escape only neutralises * ? [, so rollback-* could reach a sibling's rollback-special.
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     sibling = tmp_path / "llama.cpp.rollback-special"
@@ -1428,7 +1592,6 @@ def test_prune_stale_install_side_paths_ignores_a_sibling_named_like_a_side_path
     sibling_live_staging = staging_root / "llama.cpp.rollback-special.staging-abcd1234"
     sibling_live_staging.mkdir()
 
-    # Its own retained copies are still reclaimed, counter form included.
     assert prune_stale_install_side_paths(install_dir) == 2
     assert not own_stale.exists()
     assert not own_stale_with_counter.exists()
@@ -1438,7 +1601,6 @@ def test_prune_stale_install_side_paths_ignores_a_sibling_named_like_a_side_path
     assert sibling_failed.exists()
     assert sibling_live_staging.exists()
 
-    # And the sibling reclaims its own, without touching its staging dir.
     assert prune_stale_install_side_paths(sibling) == 2
     assert not sibling_sole_copy.exists()
     assert not sibling_failed.exists()
@@ -1446,8 +1608,6 @@ def test_prune_stale_install_side_paths_ignores_a_sibling_named_like_a_side_path
 
 
 def test_replace_with_busy_retry_rejects_a_zero_attempt_budget(tmp_path: Path):
-    # Falling off the loop would report a move that never happened, the exact
-    # failure the aside-move must never fake.
     with pytest.raises(ValueError):
         replace_with_busy_retry(tmp_path / "src", tmp_path / "dst", attempts = 0)
 
@@ -1458,8 +1618,6 @@ def test_readonly_rmtree_handler_only_retries_the_removal_calls(tmp_path: Path):
     victim.mkdir()
     error = PermissionError(errno.EACCES, "Permission denied")
 
-    # rmtree routes lstat/open/scandir/islink/close failures through the same
-    # hook, and none of those takes a lone path.
     for rejected in (os.open, os.scandir, os.lstat):
         with pytest.raises(PermissionError):
             handler(rejected, str(victim), error)
@@ -1500,10 +1658,7 @@ def test_remove_tree_logged_leaves_posix_directory_modes_alone(tmp_path: Path):
     try:
         with pytest.raises(OSError):
             remove_tree_logged(tree, "unreadable tree")
-        # S_IWRITE is an assignment, not a bit clear, so a handler here would
-        # leave the directory at 0o200 and harder to delete by hand. On POSIX
-        # the unlink permission lives on the parent anyway, so a chmod of this
-        # entry could not have fixed anything.
+        # S_IWRITE assigns rather than clears a bit; on POSIX unlink permission is on the parent.
         assert stat.S_IMODE(os.stat(unreadable).st_mode) == 0o500
     finally:
         if unreadable.exists():
@@ -1537,12 +1692,13 @@ def test_activate_install_tree_keeps_existing_install_when_aside_move_fails(
 
     original_replace = INSTALL_LLAMA_PREBUILT.os.replace
 
-    def cross_device_replace(src, dst):
+    # EIO, not EXDEV: a cross-device rename is now completed by copy.
+    def failing_replace(src, dst):
         if Path(src) == install_dir:
-            raise OSError(errno.EXDEV, "Invalid cross-device link")
+            raise OSError(errno.EIO, "Input/output error")
         return original_replace(src, dst)
 
-    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", cross_device_replace)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", failing_replace)
 
     with pytest.raises(
         PrebuiltFallback,
@@ -1557,6 +1713,88 @@ def test_activate_install_tree_keeps_existing_install_when_aside_move_fails(
     captured = capsys.readouterr()
     output = captured.out + captured.err
     assert "existing install could not be moved aside; leaving it in place" in output
+
+
+def test_activate_install_tree_copies_the_existing_install_aside_across_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    (install_dir / "old.txt").write_text("old install\n")
+
+    staging_dir = create_install_staging_dir(install_dir)
+    (staging_dir / "new.txt").write_text("new install\n")
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "confirm_install_tree", lambda *_args: None)
+
+    original_replace = INSTALL_LLAMA_PREBUILT.os.replace
+
+    def cross_device_replace(src, dst):
+        if Path(src) == install_dir:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", cross_device_replace)
+
+    activate_install_tree(staging_dir, install_dir, linux_host())
+
+    assert (install_dir / "new.txt").read_text() == "new install\n"
+    assert not staging_dir.exists()
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "copy+publish" in output
+
+
+def test_move_install_dir_aside_leaves_no_partial_tree_when_the_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    src = tmp_path / "llama.cpp"
+    src.mkdir()
+    (src / "old.txt").write_text("old install\n")
+    dst = tmp_path / "llama.cpp.rollback-20250101000000-1"
+
+    def cross_device_replace(from_path, to_path):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    def failing_copytree(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", cross_device_replace)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.shutil, "copytree", failing_copytree)
+
+    with pytest.raises(OSError, match = "No space left on device"):
+        INSTALL_LLAMA_PREBUILT.move_install_dir_aside(src, dst)
+
+    assert not dst.exists()
+    assert not dst.with_name(dst.name + ".copying").exists()
+    assert (src / "old.txt").read_text() == "old install\n"
+
+
+def test_move_install_dir_aside_refuses_to_copy_a_linked_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "real-install-elsewhere"
+    target.mkdir()
+    (target / "old.txt").write_text("old install\n")
+
+    src = tmp_path / "llama.cpp"
+    try:
+        src.symlink_to(target, target_is_directory = True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    dst = tmp_path / "llama.cpp.rollback-20250101000000-1"
+
+    def cross_device_replace(from_path, to_path):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", cross_device_replace)
+
+    with pytest.raises(OSError, match = "cross-device"):
+        INSTALL_LLAMA_PREBUILT.move_install_dir_aside(src, dst)
+
+    assert not dst.exists()
+    assert src.is_symlink()
+    assert (target / "old.txt").read_text() == "old install\n"
 
 
 def test_activate_install_tree_keeps_existing_install_when_aside_move_hits_busy_lock(
@@ -1733,6 +1971,49 @@ def test_activate_staged_dir_copies_when_replace_hits_busy_lock(
     assert "falling back to file-by-file copy" in captured.out + captured.err
 
 
+@pytest.mark.skipif(os.name == "nt", reason = "soname links are a Unix bundle layout")
+@pytest.mark.parametrize("dst_exists", [False, True])
+def test_activate_staged_dir_copy_keeps_soname_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dst_exists: bool
+):
+    """The EXDEV copy must not turn a bundle's soname chain into duplicate libraries.
+
+    A Linux llama.cpp release ships libllama.so -> libllama.so.0 -> libllama.so.0.3.0
+    (10 such links in b10715), and copytree's default symlinks = False dereferences
+    every one of them into a full copy of the shared library.
+    """
+    staging_dir = tmp_path / "llama.cpp.staging-test"
+    staging_dir.mkdir()
+    real = staging_dir / "libllama.so.0.3.0"
+    real.write_bytes(b"\0" * 4096)
+    (staging_dir / "libllama.so.0").symlink_to("libllama.so.0.3.0")
+    (staging_dir / "libllama.so").symlink_to("libllama.so.0")
+    dst = tmp_path / "llama.cpp"
+    if dst_exists:
+        # os.replace also refuses an EMPTY existing dst cross-device, and the copy
+        # still has to complete there
+        dst.mkdir()
+
+    def cross_device_replace(src, dst_arg):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(src))
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "replace", cross_device_replace)
+
+    activate_staged_dir(staging_dir, dst)
+
+    assert (dst / "libllama.so.0.3.0").read_bytes() == b"\0" * 4096
+    for link, target in (("libllama.so.0", "libllama.so.0.3.0"), ("libllama.so", "libllama.so.0")):
+        assert (
+            dst / link
+        ).is_symlink(), f"{link} was dereferenced into a copy of the library it aliases"
+        assert os.readlink(dst / link) == target
+    on_disk = sum(p.lstat().st_size for p in dst.iterdir())
+    assert on_disk < 2 * len(
+        b"\0" * 4096
+    ), f"the activated tree duplicated libraries ({on_disk} bytes)"
+    assert not staging_dir.exists()
+
+
 def test_activate_staged_dir_reraises_non_busy_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1762,21 +2043,7 @@ def test_binary_env_linux_includes_binary_parent_in_ld_library_path(
     binary_path = bin_dir / "llama-server"
     binary_path.write_bytes(b"fake")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "linux_runtime_dirs", lambda _bp: [])
 
@@ -1815,23 +2082,8 @@ def test_binary_env_windows_skips_inaccessible_inherited_path_entry(
         def resolve(self):
             return Path(self.raw).resolve()
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = windows_host()
 
-    # Exercise Windows PATH parsing even when this test runs on a POSIX host.
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.os, "pathsep", ";")
     monkeypatch.setenv(
         "PATH",
@@ -1860,7 +2112,6 @@ def test_binary_env_windows_skips_inaccessible_inherited_path_entry(
 
 def test_scrub_env_drops_secrets_and_keeps_runtime_vars():
     raw = {
-        # secrets
         "HF_TOKEN": "hf_x",
         "HUGGING_FACE_HUB_TOKEN": "hf_y",
         "GH_TOKEN": "gh_x",
@@ -1875,7 +2126,6 @@ def test_scrub_env_drops_secrets_and_keeps_runtime_vars():
         "KUBECONFIG": "/home/runner/.kube/config",
         "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
         "SSH_PASSPHRASE": "ssh_pass",
-        # runtime vars to keep
         "PATH": "/usr/bin",
         "LD_LIBRARY_PATH": "/opt/lib",
         "DYLD_LIBRARY_PATH": "/opt/dyld",
@@ -1924,15 +2174,12 @@ def test_scrub_env_drops_secrets_and_keeps_runtime_vars():
 
 def test_scrub_env_drops_proxy_index_and_embedded_url_credentials():
     raw = {
-        # proxy / package-index URLs whose values commonly embed credentials
         "HTTPS_PROXY": "https://user:secret@proxy:8080",
-        "https_proxy": "https://user:secret@proxy:8080",  # lower-case variant
+        "https_proxy": "https://user:secret@proxy:8080",
         "ALL_PROXY": "socks5://user:secret@proxy:1080",
         "PIP_INDEX_URL": "https://u:p@pypi.internal/simple",
         "UV_INDEX_URL": "https://u:p@index.internal/simple",
-        # credentials embedded in an otherwise benign-named variable's value
         "MY_DB_DSN": "postgres://admin:secret@db:5432/app",
-        # benign vars the binary needs, including a URL with no userinfo
         "PATH": "/usr/bin",
         "CUDA_VISIBLE_DEVICES": "0",
         "NO_PROXY": "localhost,127.0.0.1",
@@ -1967,21 +2214,7 @@ def test_binary_env_strips_secrets_from_downloaded_binary_environment(
     binary_path = bin_dir / "llama-server"
     binary_path.write_bytes(b"fake")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "linux_runtime_dirs", lambda _bp: [])
 
     monkeypatch.setenv("HF_TOKEN", "hf_secret_from_ci")
@@ -1996,7 +2229,6 @@ def test_binary_env_strips_secrets_from_downloaded_binary_environment(
     assert "GITHUB_TOKEN" not in env
     assert "GH_TOKEN" not in env
     assert "WANDB_API_KEY" not in env
-    # library/runtime resolution unaffected
     assert str(bin_dir) in env["LD_LIBRARY_PATH"].split(os.pathsep)
     assert env["CUDA_VISIBLE_DEVICES"] == "1"
 
@@ -2010,21 +2242,7 @@ def test_binary_env_redirects_home_away_from_real_credential_stores(
     binary_path = bin_dir / "llama-server"
     binary_path.write_bytes(b"fake")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "linux_runtime_dirs", lambda _bp: [])
 
     real_home = str(tmp_path / "real_home")
@@ -2033,7 +2251,6 @@ def test_binary_env_redirects_home_away_from_real_credential_stores(
 
     env = binary_env(binary_path, install_dir, host)
 
-    # HOME and the cache pointers are redirected to a single empty, existing dir.
     assert env["HOME"] != real_home
     assert env["HF_HOME"] == env["HOME"]
     assert env["HOME"] == isolated_runtime_home()
@@ -2056,21 +2273,7 @@ def test_scrub_env_drops_token_only_url_userinfo():
 def test_binary_env_drops_explicit_credential_file_pointers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "linux_runtime_dirs", lambda _bp: [])
     dropped = (
         "NETRC",
@@ -2115,64 +2318,25 @@ def test_install_prebuilt_falls_back_to_older_release_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     install_dir = tmp_path / "llama.cpp"
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
 
-    first_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "old-release",
+    first_choice = asset_choice(
         name = "app-b9002-linux-x64.tar.gz",
-        url = "https://example.com/app-b9002-linux-x64.tar.gz",
+        tag = "old-release",
         source_label = "published",
-        install_kind = "linux-cpu",
     )
-    second_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "older-release",
+    second_choice = asset_choice(
         name = "app-b9001-linux-x64.tar.gz",
-        url = "https://example.com/app-b9001-linux-x64.tar.gz",
+        tag = "older-release",
         source_label = "published",
-        install_kind = "linux-cpu",
     )
-    first_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
+    first_plan = release_plan(
+        [first_choice],
+        release_checksums(release_tag = "release-2", upstream_tag = "b9002", source_commit = None),
         llama_tag = "b9002",
         release_tag = "release-2",
-        attempts = [first_choice],
-        approved_checksums = ApprovedReleaseChecksums(
-            repo = "unslothai/llama.cpp",
-            release_tag = "release-2",
-            upstream_tag = "b9002",
-            source_commit = None,
-            artifacts = {},
-        ),
     )
-    second_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [second_choice],
-        approved_checksums = ApprovedReleaseChecksums(
-            repo = "unslothai/llama.cpp",
-            release_tag = "release-1",
-            upstream_tag = "b9001",
-            source_commit = None,
-            artifacts = {},
-        ),
-    )
+    second_plan = release_plan([second_choice], release_checksums(source_commit = None))
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda: host)
     monkeypatch.setattr(
@@ -2208,6 +2372,7 @@ def test_install_prebuilt_falls_back_to_older_release_plan(
         llama_backend = None,
         backend_request = None,
         rocm_gfx = None,
+        walk_back = None,
     ):
         call_log.append((llama_tag, initial_fallback_used))
         if llama_tag == "b9002":
@@ -2234,7 +2399,7 @@ def test_install_prebuilt_falls_back_to_older_release_plan(
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "ensure_converter_scripts",
-        lambda install_dir, llama_tag: ensured_tags.append(llama_tag),
+        lambda install_dir, llama_tag, **kwargs: ensured_tags.append(llama_tag),
     )
 
     install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
@@ -2244,14 +2409,23 @@ def test_install_prebuilt_falls_back_to_older_release_plan(
     assert ensured_tags == ["b9001"]
 
 
-def write_linux_install_shape(install_dir: Path) -> None:
+def _write_entrypoints(install_dir: Path) -> None:
+    """Reuse checks runnability, not existence, so the entrypoints must be executable."""
     runtime_dir = install_dir / "build" / "bin"
     runtime_dir.mkdir(parents = True, exist_ok = True)
-    (install_dir / "llama-server").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (install_dir / "llama-quantize").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (runtime_dir / "llama-server").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (runtime_dir / "llama-quantize").write_text("#!/bin/sh\n", encoding = "utf-8")
-    # libllama-common.so* (PR #5135) is a required runtime payload health group.
+    for directory in (install_dir, runtime_dir):
+        for name in ("llama-server", "llama-quantize"):
+            binary = directory / name
+            binary.write_text("#!/bin/sh\n", encoding = "utf-8")
+            binary.chmod(0o755)
+
+
+def write_linux_install_shape(install_dir: Path) -> None:
+    runtime_dir = install_dir / "build" / "bin"
+    _write_entrypoints(install_dir)
+    # After the upstream impl split, llama-server and llama-quantize load these via DT_NEEDED.
+    (runtime_dir / "libllama-server-impl.so").write_bytes(b"DLL")
+    (runtime_dir / "libllama-quantize-impl.so").write_bytes(b"DLL")
     (runtime_dir / "libllama-common.so.0").write_bytes(b"DLL")
     (runtime_dir / "libllama.so.0").write_bytes(b"DLL")
     (runtime_dir / "libggml.so.0").write_bytes(b"DLL")
@@ -2268,11 +2442,24 @@ def write_windows_install_shape(
     include_llama_dll: bool = True,
     include_cuda_dll: bool = False,
     include_cudart_dlls: bool = False,
+    include_shared_runtime: bool = True,
 ) -> None:
     runtime_dir = install_dir / "build" / "bin" / "Release"
     runtime_dir.mkdir(parents = True, exist_ok = True)
     (runtime_dir / "llama-server.exe").write_bytes(b"MZ")
     (runtime_dir / "llama-quantize.exe").write_bytes(b"MZ")
+    if include_shared_runtime:
+        # What a BUILD_SHARED_LIBS bundle carries alongside llama.dll.
+        for name in (
+            "llama-common.dll",
+            "llama-server-impl.dll",
+            "llama-quantize-impl.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-cpu-x64.dll",
+            "mtmd.dll",
+        ):
+            (runtime_dir / name).write_bytes(b"DLL")
     if include_llama_dll:
         (runtime_dir / "llama.dll").write_bytes(b"DLL")
     if include_cuda_dll:
@@ -2294,11 +2481,11 @@ def write_macos_install_shape(
     include_libmtmd: bool = True,
 ) -> None:
     runtime_dir = install_dir / "build" / "bin"
-    runtime_dir.mkdir(parents = True, exist_ok = True)
-    (install_dir / "llama-server").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (install_dir / "llama-quantize").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (runtime_dir / "llama-server").write_text("#!/bin/sh\n", encoding = "utf-8")
-    (runtime_dir / "llama-quantize").write_text("#!/bin/sh\n", encoding = "utf-8")
+    _write_entrypoints(install_dir)
+    for name in ("libllama-common.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib"):
+        (runtime_dir / name).write_bytes(b"DLL")
+    (runtime_dir / "libllama-server-impl.dylib").write_bytes(b"DLL")
+    (runtime_dir / "libllama-quantize-impl.dylib").write_bytes(b"DLL")
     if include_libllama:
         (runtime_dir / "libllama.0.dylib").write_bytes(b"DLL")
     if include_libggml:
@@ -2314,67 +2501,12 @@ def test_existing_install_matches_plan_with_fingerprint_linux(tmp_path: Path):
     install_dir.mkdir()
     write_linux_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    host = linux_host()
+    choice = asset_choice()
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    plan = release_plan([choice], checksums)
 
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    write_metadata(install_dir, choice, checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is True
 
@@ -2388,57 +2520,10 @@ def test_existing_install_matches_plan_false_without_fingerprint(tmp_path: Path)
         encoding = "utf-8",
     )
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/x.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    host = linux_host()
+    choice = asset_choice(url = "https://example.com/x.tar.gz")
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    plan = release_plan([choice], checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is False
 
@@ -2449,57 +2534,10 @@ def test_existing_install_matches_plan_false_with_malformed_metadata(tmp_path: P
     write_linux_install_shape(install_dir)
     (install_dir / "UNSLOTH_PREBUILT_INFO.json").write_text("{not-json\n", encoding = "utf-8")
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/x.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    host = linux_host()
+    choice = asset_choice(url = "https://example.com/x.tar.gz")
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    plan = release_plan([choice], checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is False
 
@@ -2509,70 +2547,47 @@ def test_existing_install_matches_plan_windows_cpu_requires_llama_dll(tmp_path: 
     install_dir.mkdir()
     write_windows_install_shape(install_dir, include_llama_dll = True)
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = windows_host()
+    choice = asset_choice(
         name = "llama-b9001-bin-win-cpu-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cpu",
-        expected_sha256 = "a" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is True
     (install_dir / "build" / "bin" / "Release" / "llama.dll").unlink()
     assert existing_install_matches_plan(install_dir, host, plan) is False
+
+
+def test_existing_install_matches_plan_windows_rejects_an_empty_executable(tmp_path: Path):
+    """Windows has no executable-image preflight and an older marker carries no runtime
+    record, so a zero-byte llama-server.exe passed every other check and was reused."""
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_windows_install_shape(install_dir, include_llama_dll = True)
+
+    host = windows_host()
+    choice = asset_choice(
+        name = "llama-b9001-bin-win-cpu-x64.zip",
+        url = "https://example.com/x.zip",
+        source_label = "published",
+        install_kind = "windows-cpu",
+    )
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
+
+    assert existing_install_matches_plan(install_dir, host, plan) is True
+    server = install_dir / "build" / "bin" / "Release" / "llama-server.exe"
+    saved = server.read_bytes()
+    server.write_bytes(b"")
+    assert existing_install_matches_plan(install_dir, host, plan) is False
+    server.write_bytes(saved)
+    assert existing_install_matches_plan(install_dir, host, plan) is True
 
 
 def test_existing_install_matches_plan_windows_cuda_requires_cuda_dll(tmp_path: Path):
@@ -2580,67 +2595,17 @@ def test_existing_install_matches_plan_windows_cuda_requires_cuda_dll(tmp_path: 
     install_dir.mkdir()
     write_windows_install_shape(install_dir, include_llama_dll = True, include_cuda_dll = True)
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (12, 4),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = True,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = windows_host(driver_cuda_version = (12, 4), has_usable_nvidia = True)
+    choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is True
     (install_dir / "build" / "bin" / "Release" / "ggml-cuda.dll").unlink()
@@ -2658,85 +2623,29 @@ def test_existing_install_matches_plan_windows_cuda_paired_requires_cudart(tmp_p
         include_cudart_dlls = True,
     )
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (12, 4),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = True,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = windows_host(driver_cuda_version = (12, 4), has_usable_nvidia = True)
+    choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
         runtime_name = "cudart-llama-bin-win-cuda-12.4-x64.zip",
         runtime_url = "https://example.com/cudart.zip",
         runtime_sha256 = "c" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-            choice.runtime_name: ApprovedArtifactHash(
-                asset_name = choice.runtime_name,
-                sha256 = choice.runtime_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
+    checksums = release_checksums(
+        (choice.name, choice.expected_sha256, PREBUILT),
+        (choice.runtime_name, choice.runtime_sha256, PREBUILT),
     )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
 
-    # Fully populated install (main archive + cudart DLLs) matches.
     assert existing_install_matches_plan(install_dir, host, plan) is True
 
-    # cublas missing -- stale, must reinstall.
     (install_dir / "build" / "bin" / "Release" / "cublas64_12.dll").unlink()
     assert existing_install_matches_plan(install_dir, host, plan) is False
 
-    # cudart missing -- stale, must reinstall.
     write_windows_install_shape(
         install_dir,
         include_llama_dll = True,
@@ -2746,7 +2655,6 @@ def test_existing_install_matches_plan_windows_cuda_paired_requires_cudart(tmp_p
     (install_dir / "build" / "bin" / "Release" / "cudart64_12.dll").unlink()
     assert existing_install_matches_plan(install_dir, host, plan) is False
 
-    # cublasLt missing -- stale, must reinstall (all three DLLs are required).
     write_windows_install_shape(
         install_dir,
         include_llama_dll = True,
@@ -2768,76 +2676,23 @@ def test_existing_install_matches_plan_windows_cuda_unpaired_skips_cudart_check(
         include_cudart_dlls = False,
     )
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (12, 4),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = True,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = windows_host(driver_cuda_version = (12, 4), has_usable_nvidia = True)
+    choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is True
 
 
 def test_arch_fields_do_not_change_the_install_fingerprint(tmp_path: Path):
-    """gfx_target/mapped_targets must be invisible to the fingerprint (#7624): the
-    same asset with the same sha256 is the same install whether or not the marker
-    names its built archs, and leaking them in would stale every existing ROCm install
-    the moment this shipped. Inverse of the cudart-pair test below."""
+    """gfx_target and mapped_targets stay out of the fingerprint, or every ROCm install goes stale."""
     choice_kwargs = dict(
         repo = "unslothai/llama.cpp",
         tag = "release-1",
@@ -2848,28 +2703,13 @@ def test_arch_fields_do_not_change_the_install_fingerprint(tmp_path: Path):
         runtime_line = "rocm7",
         expected_sha256 = "a" * 64,
     )
-    # The pre-PR marker shape: no arch fields at all.
     old_choice = AssetChoice(**choice_kwargs)
-    # Verbatim from the published manifest for this asset.
     new_choice = AssetChoice(
         **choice_kwargs,
         gfx_target = "gfx110X",
         mapped_targets = ["gfx1100", "gfx1101", "gfx1102", "gfx1103"],
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-        },
-    )
+    checksums = release_checksums()
     fingerprint_kwargs = dict(
         llama_tag = "b9001", release_tag = "release-1", approved_checksums = checksums
     )
@@ -2884,20 +2724,9 @@ def test_arch_fields_do_not_change_the_install_fingerprint(tmp_path: Path):
         "every existing install would refresh on upgrade"
     )
 
-    # And end to end through the marker: a marker written with the arch fields
-    # still satisfies the reuse check computed from a choice without them, so an
-    # upgraded client does not decide the install on disk is stale.
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = new_choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    write_metadata(install_dir, new_choice, checksums)
     marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text())
     assert marker["mapped_targets"] == ["gfx1100", "gfx1101", "gfx1102", "gfx1103"]
     assert marker["gfx_target"] == "gfx110X"
@@ -2905,23 +2734,9 @@ def test_arch_fields_do_not_change_the_install_fingerprint(tmp_path: Path):
 
 
 def test_non_rocm_bundles_record_no_mapped_targets(tmp_path: Path):
-    """CPU/CUDA/Vulkan/macOS choices never populate the arch fields (#7624): only
-    published_rocm_choice_for_host sets them, so the marker records [] and the runtime
-    gate fails open on a non-ROCm bundle."""
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-        },
-    )
+    """Only published_rocm_choice_for_host sets the arch fields (issue 7624), so CPU, CUDA, Vulkan
+    and macOS bundles record an empty list and the runtime gate fails open."""
+    checksums = release_checksums()
     for kind, asset in (
         ("linux-cpu", "app-b9001-linux-x64-cpu.tar.gz"),
         ("linux-cuda12", "app-b9001-linux-x64-cuda12-portable.tar.gz"),
@@ -2931,22 +2746,15 @@ def test_non_rocm_bundles_record_no_mapped_targets(tmp_path: Path):
     ):
         install_dir = tmp_path / kind
         install_dir.mkdir()
-        write_prebuilt_metadata(
+        write_metadata(
             install_dir,
-            requested_tag = "latest",
-            llama_tag = "b9001",
-            release_tag = "release-1",
-            choice = AssetChoice(
-                repo = "unslothai/llama.cpp",
-                tag = "release-1",
+            asset_choice(
                 name = asset,
                 url = "https://example.com/x",
                 source_label = "published",
                 install_kind = kind,
-                expected_sha256 = "a" * 64,
             ),
-            approved_checksums = checksums,
-            prebuilt_fallback_used = False,
+            checksums,
         )
         marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text())
         assert marker["mapped_targets"] == [], kind
@@ -2954,8 +2762,7 @@ def test_non_rocm_bundles_record_no_mapped_targets(tmp_path: Path):
 
 
 def _rocm_choice(**overrides):
-    """A published ROCm bundle choice, the shape published_rocm_choice_for_host
-    returns."""
+    """A published ROCm bundle choice, as published_rocm_choice_for_host returns."""
     fields = dict(
         repo = "unslothai/llama.cpp",
         tag = "b10360",
@@ -3000,8 +2807,34 @@ def test_reused_install_backfills_the_arch_coverage(tmp_path: Path):
     marker = json.loads(marker_path.read_text(encoding = "utf-8"))
     assert marker["mapped_targets"] == ["gfx1100", "gfx1101", "gfx1102", "gfx1103"]
     assert marker["gfx_target"] == "gfx110X"
-    assert marker["release_tag"] == "b10360"  # nothing else lost
+    assert marker["release_tag"] == "b10360"
     assert marker["llama_backend"] == "auto"
+
+
+def test_a_reused_bundle_records_whether_it_is_this_runs_fallback(tmp_path: Path):
+    """A reused fallback must be recorded as one, or the no-network check keeps it forever."""
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
+    marker_path.write_text(
+        json.dumps({"release_tag": "b10360", "prebuilt_fallback_used": False}) + "\n",
+        encoding = "utf-8",
+    )
+    INSTALL_LLAMA_PREBUILT.sync_marker_selection(
+        install_dir, choice = _rocm_choice(), backend_request = None, prebuilt_fallback_used = True
+    )
+    assert json.loads(marker_path.read_text(encoding = "utf-8"))["prebuilt_fallback_used"] is True
+    INSTALL_LLAMA_PREBUILT.sync_marker_selection(
+        install_dir, choice = _rocm_choice(), backend_request = None
+    )
+    assert json.loads(marker_path.read_text(encoding = "utf-8"))["prebuilt_fallback_used"] is True
+    INSTALL_LLAMA_PREBUILT.sync_marker_selection(
+        install_dir, choice = _rocm_choice(), backend_request = None, prebuilt_fallback_used = False
+    )
+    assert json.loads(marker_path.read_text(encoding = "utf-8"))["prebuilt_fallback_used"] is False
+    source = open(INSTALL_LLAMA_PREBUILT.__file__, encoding = "utf-8").read()
+    assert 'marker.get("prebuilt_fallback_used") is True' in source
+    assert "_record_reused_selection(plan, satisfied.choice, satisfied.used_fallback)" in source
 
 
 def test_reused_install_refreshes_corrected_arch_coverage(tmp_path: Path):
@@ -3046,8 +2879,6 @@ def test_a_bundle_that_declares_no_arch_leaves_the_marker_alone(tmp_path: Path, 
 
     _sync_arch_coverage(install_dir, _rocm_choice(gfx_target = None, mapped_targets = targets))
 
-    # The arch fields specifically: the shared writer may still record other
-    # selection fields from this run, which is not what this test is about.
     marker = json.loads(marker_path.read_text(encoding = "utf-8"))
     assert marker["gfx_target"] == original["gfx_target"]
     assert marker["mapped_targets"] == original["mapped_targets"]
@@ -3058,11 +2889,9 @@ def test_arch_coverage_sync_survives_a_missing_or_broken_marker(tmp_path: Path):
     an unexpected exit here no longer falls back to a source build."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
-    # No marker at all.
     _sync_arch_coverage(install_dir, _rocm_choice())
     marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
     assert not marker_path.exists()
-    # A marker that is not JSON, and one that is JSON but not an object.
     for payload in ("{not json", "[1, 2]"):
         marker_path.write_text(payload, encoding = "utf-8")
         _sync_arch_coverage(install_dir, _rocm_choice())
@@ -3074,7 +2903,7 @@ def test_every_reuse_path_syncs_the_arch_coverage():
     one writer they all share. Source-level because reaching them needs a full install
     run: pinned on _record_reused_selection, which every reuse path calls."""
     source = MODULE_PATH.read_text(encoding = "utf-8")
-    assert source.count("_record_reused_selection(") == 4  # definition + 3 reuse paths
+    assert source.count("_record_reused_selection(") == 4
     patch = source[
         source.index("def _marker_selection_patch") : source.index("def sync_marker_selection")
     ]
@@ -3083,13 +2912,7 @@ def test_every_reuse_path_syncs_the_arch_coverage():
 
 @pytest.mark.parametrize("visual_server", [True, False], ids = ["present", "missing"])
 def test_a_published_bundle_owes_its_visual_server(tmp_path, monkeypatch, visual_server):
-    """The marker's source label decides, exactly as it does on the canonical reuse path.
-
-    runtime_payload_health_groups only adds llama-diffusion-gemma-visual-server for a
-    published bundle, so omitting the label let an incomplete published Vulkan tree read
-    as validated. setup.sh's source build has its own target for the binary, so exit 2 is
-    a recovery here rather than a detour.
-    """
+    """A published bundle must carry its source label, or an incomplete Vulkan tree reads as valid."""
     _listing_failure(monkeypatch, linux_host)
     install_dir = _complete_existing_llama_install(
         tmp_path, backend = "vulkan", source = "published", visual_server = visual_server
@@ -3116,12 +2939,7 @@ def test_an_upstream_bundle_does_not_owe_a_visual_server(tmp_path, monkeypatch):
 
 
 def test_a_reused_install_backfills_the_paired_runtime_asset(tmp_path: Path):
-    """An install predating runtime_asset only gains it on the reuse path.
-
-    The pairing is in install_fingerprint, but that is a hash: the kept-install payload
-    check reads the field, so without this backfill a paired Windows CUDA tree stays
-    "pair-less" forever and its cudart trio is never required.
-    """
+    """Reuse backfills runtime_asset on older installs, or its cudart trio is never required."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -3129,11 +2947,10 @@ def test_a_reused_install_backfills_the_paired_runtime_asset(tmp_path: Path):
         json.dumps({"release_tag": "release-1", "llama_backend": "auto", "force_cpu": False}),
         encoding = "utf-8",
     )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "b9002",
+    choice = asset_choice(
         name = "app-b9002-windows-cuda-x64.zip",
         url = "https://example/x",
+        tag = "b9002",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_name = "cudart-llama-bin-win-cuda-13.0-x64.zip",
@@ -3154,11 +2971,10 @@ def test_a_pair_less_reuse_does_not_invent_a_runtime_asset(tmp_path: Path):
         json.dumps({"release_tag": "release-1", "llama_backend": "auto", "force_cpu": False}),
         encoding = "utf-8",
     )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "b9002",
+    choice = asset_choice(
         name = "app-b9002-windows-cpu-x64.zip",
         url = "https://example/x",
+        tag = "b9002",
         source_label = "published",
         install_kind = "windows-cpu",
     )
@@ -3170,9 +2986,8 @@ def test_a_pair_less_reuse_does_not_invent_a_runtime_asset(tmp_path: Path):
 
 def test_marker_rewrite_preserves_arch_fields(tmp_path: Path):
     """A sync that touches other fields must not drop the arch ones (#7624).
-    sync_marker_selection reads the marker, applies a patch and writes the whole dict
-    back; a rebuild-from-known-keys implementation would strip mapped_targets on any
-    reused install, turning the gate off unnoticed."""
+    sync_marker_selection reads the marker, patches it and writes the whole dict back; a
+    rebuild-from-known-keys version would strip mapped_targets and silently kill the gate."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -3201,7 +3016,6 @@ def test_marker_rewrite_preserves_arch_fields(tmp_path: Path):
     marker = json.loads(marker_path.read_text())
     assert marker["gfx_target"] == "gfx110X"
     assert marker["mapped_targets"] == ["gfx1100", "gfx1101"]
-    # The syncs did their own job too, so this is not passing on a no-op.
     assert marker["force_cpu"] is True
     assert marker["rocm_gfx"] == "gfx1101"
     assert marker["ggml_tree"] == "tree-abc"
@@ -3231,14 +3045,12 @@ def test_write_prebuilt_metadata_records_supported_sms(tmp_path: Path):
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     choice = _cuda_choice()
-    write_prebuilt_metadata(
+    write_metadata(
         install_dir,
-        requested_tag = "latest",
+        choice,
+        approved_release_checksums_for_asset(choice.name, "a" * 64),
         llama_tag = "b10360",
         release_tag = "b10360",
-        choice = choice,
-        approved_checksums = approved_release_checksums_for_asset(choice.name, "a" * 64),
-        prebuilt_fallback_used = False,
     )
     marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text())
     assert marker["supported_sms"] == ["75", "80", "86", "89"]
@@ -3285,83 +3097,31 @@ def test_existing_install_fingerprint_changes_when_cudart_pair_added(tmp_path: P
         include_cudart_dlls = False,
     )
 
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (12, 4),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = True,
-    )
-    legacy_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = windows_host(driver_cuda_version = (12, 4), has_usable_nvidia = True)
+    legacy_choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
     )
-    paired_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    paired_choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "https://example.com/x.zip",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
         runtime_name = "cudart-llama-bin-win-cuda-12.4-x64.zip",
         runtime_url = "https://example.com/cudart.zip",
         runtime_sha256 = "c" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            legacy_choice.name: ApprovedArtifactHash(
-                asset_name = legacy_choice.name,
-                sha256 = legacy_choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-            paired_choice.runtime_name: ApprovedArtifactHash(
-                asset_name = paired_choice.runtime_name,
-                sha256 = paired_choice.runtime_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
+    checksums = release_checksums(
+        (legacy_choice.name, legacy_choice.expected_sha256, PREBUILT),
+        (paired_choice.runtime_name, paired_choice.runtime_sha256, PREBUILT),
     )
 
-    # Metadata written for the legacy (no-pair) choice.
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = legacy_choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    write_metadata(install_dir, legacy_choice, checksums)
 
-    # The paired choice's fingerprint must differ from the legacy one so the install refreshes.
     legacy_fingerprint = INSTALL_LLAMA_PREBUILT.expected_install_fingerprint(
         llama_tag = "b9001",
         release_tag = "release-1",
@@ -3379,13 +3139,7 @@ def test_existing_install_fingerprint_changes_when_cudart_pair_added(tmp_path: P
         "so pre-#5322 installs are not falsely considered up-to-date"
     )
 
-    paired_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [paired_choice],
-        approved_checksums = checksums,
-    )
+    paired_plan = release_plan([paired_choice], checksums)
     assert existing_install_matches_plan(install_dir, host, paired_plan) is False
 
 
@@ -3394,66 +3148,16 @@ def test_existing_install_matches_plan_macos_requires_dylibs(tmp_path: Path):
     install_dir.mkdir()
     write_macos_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Darwin",
-        machine = "arm64",
-        is_windows = False,
-        is_linux = False,
-        is_macos = True,
-        is_x86_64 = False,
-        is_arm64 = True,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = macos_host()
+    choice = asset_choice(
         name = "llama-b9001-bin-macos-arm64.tar.gz",
         url = "https://example.com/x.tar.gz",
         source_label = "published",
         install_kind = "macos-arm64",
-        expected_sha256 = "a" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    plan = release_plan([choice], checksums)
+    write_metadata(install_dir, choice, checksums)
 
     assert existing_install_matches_plan(install_dir, host, plan) is True
     (install_dir / "build" / "bin" / "libggml.0.dylib").unlink()
@@ -3467,67 +3171,12 @@ def test_install_prebuilt_skips_download_when_existing_install_matches(
     install_dir.mkdir()
     write_linux_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    host = linux_host()
+    choice = asset_choice()
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    plan = release_plan([choice], checksums)
 
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    write_metadata(install_dir, choice, checksums)
     (install_dir / "AGENTS.md").write_text("old root instructions", encoding = "utf-8")
     nested_agents = install_dir / "examples" / "AGENTS.md"
     nested_agents.parent.mkdir()
@@ -3563,10 +3212,20 @@ def test_setup_scripts_prune_agent_files_without_shipping_a_repo_copy():
     setup_sh = (PACKAGE_ROOT / "studio" / "setup.sh").read_text(encoding = "utf-8")
     setup_ps1 = (PACKAGE_ROOT / "studio" / "setup.ps1").read_text(encoding = "utf-8")
 
+    # A background frontend build installs the OXC runtime and prunes both trees itself.
     assert (
-        "_remove_agent_instruction_files \\\n"
-        '    "$SCRIPT_DIR/frontend/node_modules" \\\n'
-        '    "$_OXC_DIR/node_modules"'
+        'if [ -z "$_FRONTEND_BG_PID" ]; then\n'
+        "    _install_oxc_runtime\n"
+        '    _remove_agent_instruction_files "$SCRIPT_DIR/frontend/node_modules"\n'
+        '    _remove_agent_instruction_files "$_OXC_DIR/node_modules"\n'
+        "fi\n"
+    ) in setup_sh
+    assert (
+        "        _build_frontend\n"
+        "        _install_oxc_runtime\n"
+        '        rm -f "$_FRONTEND_BUILD_MARK"\n'
+        '        _remove_agent_instruction_files "$SCRIPT_DIR/frontend/node_modules"\n'
+        '        _remove_agent_instruction_files "$_OXC_DIR/node_modules"'
     ) in setup_sh
     assert '_remove_agent_instruction_files "$SCRIPT_DIR/frontend" "$_OXC_DIR"' not in setup_sh
     assert '_remove_agent_instruction_files "$LLAMA_CPP_DIR"' in setup_sh
@@ -3632,67 +3291,12 @@ def test_install_prebuilt_does_not_skip_unhealthy_existing_install(
     write_linux_install_shape(install_dir)
     (install_dir / "llama-quantize").unlink()
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    host = linux_host()
+    choice = asset_choice()
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    plan = release_plan([choice], checksums)
 
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    write_metadata(install_dir, choice, checksums)
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda: host)
     monkeypatch.setattr(
@@ -3703,9 +3307,6 @@ def test_install_prebuilt_does_not_skip_unhealthy_existing_install(
             [plan],
         ),
     )
-    # Trip on the first real step past the skip check. The probe download used to
-    # stand in for it, but it is fetched lazily now and an approved bundle never
-    # reads it, so that tripwire would sit unarmed while the flow ran on.
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "validate_prebuilt_attempts",
@@ -3727,103 +3328,32 @@ def test_install_prebuilt_skips_when_older_release_fallback_matches_existing_ins
     install_dir.mkdir()
     write_linux_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    latest_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-2",
+    host = linux_host()
+    latest_choice = asset_choice(
         name = "llama-b9002-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9002-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
+        tag = "release-2",
         expected_sha256 = "c" * 64,
     )
-    fallback_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    latest_checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
+    fallback_choice = asset_choice()
+    latest_checksums = release_checksums(
+        (latest_choice.name, latest_choice.expected_sha256, UPSTREAM),
         release_tag = "release-2",
         upstream_tag = "b9002",
         source_commit = "beadfeed",
-        artifacts = {
-            source_archive_logical_name("b9002"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9002"),
-                sha256 = "d" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            latest_choice.name: ApprovedArtifactHash(
-                asset_name = latest_choice.name,
-                sha256 = latest_choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
+        source_sha256 = "d" * 64,
     )
-    fallback_checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            fallback_choice.name: ApprovedArtifactHash(
-                asset_name = fallback_choice.name,
-                sha256 = fallback_choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
+    fallback_checksums = release_checksums(
+        (fallback_choice.name, fallback_choice.expected_sha256, UPSTREAM)
     )
-    latest_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
+    latest_plan = release_plan(
+        [latest_choice],
+        latest_checksums,
         llama_tag = "b9002",
         release_tag = "release-2",
-        attempts = [latest_choice],
-        approved_checksums = latest_checksums,
     )
-    fallback_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [fallback_choice],
-        approved_checksums = fallback_checksums,
-    )
+    fallback_plan = release_plan([fallback_choice], fallback_checksums)
 
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = fallback_choice,
-        approved_checksums = fallback_checksums,
-        prebuilt_fallback_used = True,
-    )
+    write_metadata(install_dir, fallback_choice, fallback_checksums, prebuilt_fallback_used = True)
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda: host)
     monkeypatch.setattr(
@@ -3859,6 +3389,7 @@ def test_install_prebuilt_skips_when_older_release_fallback_matches_existing_ins
         llama_backend = None,
         backend_request = None,
         rocm_gfx = None,
+        walk_back = None,
     ):
         call_log.append(llama_tag)
         raise PrebuiltFallback("validation failed for latest release")
@@ -3881,6 +3412,45 @@ def test_install_prebuilt_skips_when_older_release_fallback_matches_existing_ins
     assert call_log == ["b9002"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason = "the root wrapper is written on POSIX only")
+@pytest.mark.parametrize("name", ["llama-server", "llama-quantize"])
+def test_a_damaged_root_entrypoint_stops_the_release_being_reused(tmp_path: Path, name: str):
+    """Keep decisions read _damaged_entrypoint so a rotten root wrapper forces repair; the launch
+    check must not mark stale a tree the resolver can still run via build/bin."""
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_linux_install_shape(install_dir)
+    host = linux_host()
+    choice = asset_choice(name = "llama-b9001-bin-ubuntu-x64-good.tar.gz")
+    checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT))
+    write_metadata(install_dir, choice, checksums)
+    kwargs = dict(
+        llama_tag = "b9001",
+        release_tag = "release-1",
+        choice = choice,
+        approved_checksums = checksums,
+    )
+    assert existing_install_matches_choice(install_dir, host, **kwargs) is True
+    assert INSTALL_LLAMA_PREBUILT.installed_runtime_health(install_dir, host = host) == (True, "")
+
+    (install_dir / name).chmod(0o644)
+    assert INSTALL_LLAMA_PREBUILT.installed_runtime_health(install_dir, host = host) == (True, "")
+    assert (
+        existing_install_matches_choice(install_dir, host, **kwargs) is False
+    ), "a reinstall is what replaces a rotten root wrapper"
+
+    # is_file() and the exec bit survive truncation, so discovery picks it and exec hits ENOEXEC.
+    (install_dir / name).write_text("", encoding = "utf-8")
+    (install_dir / name).chmod(0o755)
+    assert INSTALL_LLAMA_PREBUILT.installed_runtime_health(install_dir, host = host) == (
+        False,
+        "llama_runtime_binaries_missing",
+    )
+    assert (
+        existing_install_matches_choice(install_dir, host, **kwargs) is False
+    ), "a tree the probe rejects and this keeps is a repair that changes nothing"
+
+
 def test_install_prebuilt_skips_same_release_fallback_attempt_when_installed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -3888,82 +3458,20 @@ def test_install_prebuilt_skips_same_release_fallback_attempt_when_installed(
     install_dir.mkdir()
     write_linux_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    first_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    host = linux_host()
+    first_choice = asset_choice(
         name = "llama-b9001-bin-ubuntu-x64-bad.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64-bad.tar.gz",
         source_label = "published",
-        install_kind = "linux-cpu",
         expected_sha256 = "c" * 64,
     )
-    fallback_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64-good.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64-good.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
+    fallback_choice = asset_choice(name = "llama-b9001-bin-ubuntu-x64-good.tar.gz")
+    checksums = release_checksums(
+        (first_choice.name, first_choice.expected_sha256, PREBUILT),
+        (fallback_choice.name, fallback_choice.expected_sha256, UPSTREAM),
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            first_choice.name: ApprovedArtifactHash(
-                asset_name = first_choice.name,
-                sha256 = first_choice.expected_sha256,
-                repo = "unslothai/llama.cpp",
-                kind = "prebuilt",
-            ),
-            fallback_choice.name: ApprovedArtifactHash(
-                asset_name = fallback_choice.name,
-                sha256 = fallback_choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [first_choice, fallback_choice],
-        approved_checksums = checksums,
-    )
+    plan = release_plan([first_choice, fallback_choice], checksums)
 
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = fallback_choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = True,
-    )
+    write_metadata(install_dir, fallback_choice, checksums, prebuilt_fallback_used = True)
     assert (
         existing_install_matches_choice(
             install_dir,
@@ -4010,6 +3518,7 @@ def test_install_prebuilt_skips_same_release_fallback_attempt_when_installed(
         llama_backend = None,
         backend_request = None,
         rocm_gfx = None,
+        walk_back = None,
     ):
         attempted_names.append(choice.name)
         if choice.name == first_choice.name:
@@ -4038,66 +3547,21 @@ def test_install_prebuilt_same_tag_upstream_failure_uses_older_unsloth_release_p
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     install_dir = tmp_path / "llama.cpp"
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    host = linux_host()
 
-    same_tag_upstream_choice = AssetChoice(
+    same_tag_upstream_choice = asset_choice(
+        name = "llama-b9002-bin-ubuntu-x64.tar.gz",
         repo = "ggml-org/llama.cpp",
         tag = "b9002",
-        name = "llama-b9002-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9002-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
     )
-    older_release_choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "b" * 64,
-    )
-    latest_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
+    older_release_choice = asset_choice(expected_sha256 = "b" * 64)
+    latest_plan = release_plan(
+        [same_tag_upstream_choice],
+        release_checksums(release_tag = "release-2", upstream_tag = "b9002", source_commit = None),
         llama_tag = "b9002",
         release_tag = "release-2",
-        attempts = [same_tag_upstream_choice],
-        approved_checksums = ApprovedReleaseChecksums(
-            repo = "unslothai/llama.cpp",
-            release_tag = "release-2",
-            upstream_tag = "b9002",
-            source_commit = None,
-            artifacts = {},
-        ),
     )
-    older_plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [older_release_choice],
-        approved_checksums = ApprovedReleaseChecksums(
-            repo = "unslothai/llama.cpp",
-            release_tag = "release-1",
-            upstream_tag = "b9001",
-            source_commit = None,
-            artifacts = {},
-        ),
-    )
+    older_plan = release_plan([older_release_choice], release_checksums(source_commit = None))
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda: host)
     monkeypatch.setattr(
@@ -4140,6 +3604,7 @@ def test_install_prebuilt_same_tag_upstream_failure_uses_older_unsloth_release_p
         llama_backend = None,
         backend_request = None,
         rocm_gfx = None,
+        walk_back = None,
     ):
         attempted.append((llama_tag, release_tag, attempts[0].source_label))
         if llama_tag == "b9002":
@@ -4161,7 +3626,7 @@ def test_install_prebuilt_same_tag_upstream_failure_uses_older_unsloth_release_p
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "ensure_converter_scripts",
-        lambda install_dir, llama_tag: None,
+        lambda install_dir, llama_tag, **kwargs: None,
     )
 
     install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
@@ -4200,61 +3665,11 @@ def test_existing_install_matches_choice_fails_when_install_tree_incomplete(tmp_
     install_dir.mkdir()
     write_linux_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    host = linux_host()
+    choice = asset_choice()
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    write_metadata(install_dir, choice, checksums)
 
-    # Full install should match
     assert (
         existing_install_matches_choice(
             install_dir,
@@ -4267,7 +3682,6 @@ def test_existing_install_matches_choice_fails_when_install_tree_incomplete(tmp_
         is True
     )
 
-    # Remove convert_hf_to_gguf.py (confirm_install_tree checks it; runtime health does not).
     (install_dir / "convert_hf_to_gguf.py").unlink()
     assert (
         existing_install_matches_choice(
@@ -4288,61 +3702,11 @@ def test_existing_install_matches_choice_fails_when_install_tree_incomplete_maco
     install_dir.mkdir()
     write_macos_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Darwin",
-        machine = "arm64",
-        is_windows = False,
-        is_linux = False,
-        is_macos = True,
-        is_x86_64 = False,
-        is_arm64 = True,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-macos-arm64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-macos-arm64.tar.gz",
-        source_label = "upstream",
-        install_kind = "macos-arm64",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    host = macos_host()
+    choice = asset_choice(name = "llama-b9001-bin-macos-arm64.tar.gz", install_kind = "macos-arm64")
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    write_metadata(install_dir, choice, checksums)
 
-    # Full install should match
     assert (
         existing_install_matches_choice(
             install_dir,
@@ -4355,7 +3719,6 @@ def test_existing_install_matches_choice_fails_when_install_tree_incomplete_maco
         is True
     )
 
-    # Remove a macOS-specific runtime artifact and verify the guard catches it
     (install_dir / "build" / "bin" / "libmtmd.0.dylib").unlink()
     assert (
         existing_install_matches_choice(
@@ -4371,73 +3734,15 @@ def test_existing_install_matches_choice_fails_when_install_tree_incomplete_maco
 
 
 def test_existing_macos_install_that_cannot_load_is_not_reused(tmp_path: Path, monkeypatch):
-    """A bundle that dyld refuses must not be accepted just because its
-    fingerprint matches.
-
-    This is the path that reaches the users who matter: a bundle that cannot
-    load is usually ALREADY installed by the time the installer learns to reject
-    it, and the reuse check ran the Linux preflight only. Re-running the
-    installer then saw a matching fingerprint, kept the broken tree and failed at
-    first launch again.
-    """
+    """A macOS install that dyld refuses must not be reused just because its fingerprint matches."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     write_macos_install_shape(install_dir)
 
-    host = HostInfo(
-        system = "Darwin",
-        machine = "arm64",
-        is_windows = False,
-        is_linux = False,
-        is_macos = True,
-        is_x86_64 = False,
-        is_arm64 = True,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-        macos_version = (15, 5),
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-macos-arm64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-macos-arm64.tar.gz",
-        source_label = "upstream",
-        install_kind = "macos-arm64",
-        expected_sha256 = "a" * 64,
-    )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-            choice.name: ApprovedArtifactHash(
-                asset_name = choice.name,
-                sha256 = choice.expected_sha256,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-prebuilt",
-            ),
-        },
-    )
-    write_prebuilt_metadata(
-        install_dir,
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        choice = choice,
-        approved_checksums = checksums,
-        prebuilt_fallback_used = False,
-    )
+    host = macos_host(macos_version = (15, 5))
+    choice = asset_choice(name = "llama-b9001-bin-macos-arm64.tar.gz", install_kind = "macos-arm64")
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    write_metadata(install_dir, choice, checksums)
 
     def matches() -> bool:
         return existing_install_matches_choice(
@@ -4449,11 +3754,9 @@ def test_existing_macos_install_that_cannot_load_is_not_reused(tmp_path: Path, m
             approved_checksums = checksums,
         )
 
-    # Loads cleanly -> reuse is correct.
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "macos_dyld_load_issues", lambda *a, **k: [])
     assert matches() is True
 
-    # dyld refuses it -> the cached tree must be rejected so it gets reinstalled.
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "macos_dyld_load_issues",
@@ -4465,15 +3768,14 @@ def test_existing_macos_install_that_cannot_load_is_not_reused(tmp_path: Path, m
 def test_paired_runtime_dll_patterns_excludes_executables() -> None:
     """The paired runtime archive must contribute only CUDA DLLs (no *.exe/*.dll) so it can't overwrite binaries."""
     paired_runtime_dll_patterns = INSTALL_LLAMA_PREBUILT.paired_runtime_dll_patterns
-    paired_choice = AssetChoice(
-        repo = "x",
-        tag = "t",
+    paired_choice = asset_choice(
         name = "llama-b9001-bin-win-cuda-12.4-x64.zip",
         url = "u",
+        repo = "x",
+        tag = "t",
         source_label = "published",
         install_kind = "windows-cuda",
         runtime_line = "cuda12",
-        expected_sha256 = "a" * 64,
         runtime_name = "cudart-llama-bin-win-cuda-12.4-x64.zip",
         runtime_url = "https://example.com/cudart.zip",
         runtime_sha256 = "c" * 64,
@@ -4494,14 +3796,13 @@ def test_paired_runtime_dll_patterns_excludes_executables() -> None:
         "windows-cpu",
         "windows-hip",
     ):
-        non_windows = AssetChoice(
-            repo = "x",
-            tag = "t",
+        non_windows = asset_choice(
             name = "x",
             url = "u",
+            repo = "x",
+            tag = "t",
             source_label = "published",
             install_kind = kind,
-            expected_sha256 = "a" * 64,
         )
         assert paired_runtime_dll_patterns(non_windows) == []
 
@@ -4534,9 +3835,7 @@ def test_runtime_overlay_cannot_overwrite_main_archive_payload(tmp_path: Path) -
         zf.writestr("llama-server.exe", b"RUNTIME-OVERWRITE")
     runtime_sha = hashlib.sha256(runtime_zip.read_bytes()).hexdigest()
 
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
+    choice = asset_choice(
         name = main_zip.name,
         url = f"https://example.com/{main_zip.name}",
         source_label = "published",
@@ -4547,21 +3846,7 @@ def test_runtime_overlay_cannot_overwrite_main_archive_payload(tmp_path: Path) -
         runtime_url = f"https://example.com/{runtime_zip.name}",
         runtime_sha256 = runtime_sha,
     )
-    host = HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (12, 4),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = True,
-    )
+    host = windows_host(driver_cuda_version = (12, 4), has_usable_nvidia = True)
 
     import shutil as _shutil
 
@@ -4596,6 +3881,65 @@ def test_runtime_overlay_cannot_overwrite_main_archive_payload(tmp_path: Path) -
     )
     for name in ("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"):
         assert (release_dir / name).exists(), f"missing {name}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "POSIX mode bits")
+@pytest.mark.parametrize("ships_bench", [True, False])
+def test_linux_overlay_keeps_llama_bench_executable_when_bundled(
+    tmp_path: Path, ships_bench: bool
+) -> None:
+    # Bundle members are not executable; llama-bench is launched directly.
+    import hashlib
+    import shutil as _shutil
+
+    work = tmp_path / "work"
+    install = tmp_path / "install"
+    work.mkdir()
+    install.mkdir()
+    bundle = tmp_path / "app-b11160-linux-x64-cuda13-newer.tar.gz"
+    names = ["llama-server", "llama-quantize", "libllama.so"] + (
+        ["llama-bench", "libllama-bench-impl.so"] if ships_bench else []
+    )
+    with tarfile.open(bundle, "w:gz") as archive:
+        for name in names:
+            payload = f"{name}\n".encode()
+            member = tarfile.TarInfo(name)
+            member.size = len(payload)
+            member.mode = 0o644
+            archive.addfile(member, io.BytesIO(payload))
+    choice = asset_choice(
+        name = bundle.name,
+        url = f"https://example.com/{bundle.name}",
+        tag = "b11160",
+        source_label = "published",
+        install_kind = "linux-cuda",
+        runtime_line = "cuda13",
+        expected_sha256 = hashlib.sha256(bundle.read_bytes()).hexdigest(),
+    )
+    host = linux_host(driver_cuda_version = (13, 0), has_physical_nvidia = True, has_usable_nvidia = True)
+
+    def fake_download(
+        url,
+        target_path,
+        *,
+        expected_sha256 = None,
+        label = None,
+        **kw,
+    ):
+        _shutil.copy2(bundle, target_path)
+
+    orig_download = INSTALL_LLAMA_PREBUILT.download_file_verified
+    INSTALL_LLAMA_PREBUILT.download_file_verified = fake_download
+    try:
+        INSTALL_LLAMA_PREBUILT.install_from_archives(choice, host, install, work)
+    finally:
+        INSTALL_LLAMA_PREBUILT.download_file_verified = orig_download
+
+    bench = install / "build" / "bin" / "llama-bench"
+    if ships_bench:
+        assert bench.is_file() and os.access(bench, os.X_OK)
+    else:
+        assert not bench.exists()
 
 
 def test_linux_runtime_overlay_copies_llama_tool_impl_libraries(tmp_path: Path) -> None:
@@ -4634,31 +3978,16 @@ def test_linux_runtime_overlay_copies_llama_tool_impl_libraries(tmp_path: Path) 
     import shutil as _shutil
 
     bundle_sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "b9334",
+    choice = asset_choice(
         name = bundle.name,
         url = f"https://example.com/{bundle.name}",
+        tag = "b9334",
         source_label = "published",
         install_kind = "linux-cuda",
         runtime_line = "cuda13",
         expected_sha256 = bundle_sha,
     )
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = (13, 0),
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = True,
-        has_usable_nvidia = True,
-    )
+    host = linux_host(driver_cuda_version = (13, 0), has_physical_nvidia = True, has_usable_nvidia = True)
 
     orig_download = INSTALL_LLAMA_PREBUILT.download_file_verified
 
@@ -4692,6 +4021,112 @@ def test_linux_runtime_overlay_copies_llama_tool_impl_libraries(tmp_path: Path) 
     assert not (runtime_dir / "llama-cli").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason = "Windows st_mode carries no POSIX mode bits")
+@pytest.mark.parametrize("bundles_fit_params", [True, False])
+def test_macos_install_makes_llama_fit_params_executable(
+    tmp_path: Path, bundles_fit_params: bool
+) -> None:
+    """#12901: the guarded extractor drops archive modes, so the optional Metal
+    probe must be chmod'ed like llama-server, and bundles without it still install."""
+    install_from_archives = INSTALL_LLAMA_PREBUILT.install_from_archives
+
+    work = tmp_path / "work"
+    install = tmp_path / "install"
+    archives = tmp_path / "archives"
+    work.mkdir()
+    install.mkdir()
+    archives.mkdir()
+
+    names = ["llama-server", "llama-quantize", "libllama.dylib", "libggml.dylib"]
+    if bundles_fit_params:
+        names.append("llama-fit-params")
+    bundle = archives / "llama-b9001-bin-macos-arm64.tar.gz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        for name in names:
+            add_bytes_to_tar(archive, name, f"{name}\n".encode(), mode = 0o755)
+
+    import hashlib
+
+    choice = asset_choice(
+        name = bundle.name,
+        source_label = "published",
+        install_kind = "macos-arm64",
+        expected_sha256 = hashlib.sha256(bundle.read_bytes()).hexdigest(),
+    )
+
+    orig_download = INSTALL_LLAMA_PREBUILT.download_file_verified
+
+    def fake_download(url, target_path, **kw):
+        shutil.copy2(bundle, target_path)
+
+    INSTALL_LLAMA_PREBUILT.download_file_verified = fake_download
+    try:
+        install_from_archives(choice, macos_host(), install, work)
+    finally:
+        INSTALL_LLAMA_PREBUILT.download_file_verified = orig_download
+
+    fit_params = install / "build" / "bin" / "llama-fit-params"
+    if bundles_fit_params:
+        assert stat.S_IMODE(fit_params.stat().st_mode) == 0o755
+    else:
+        assert not fit_params.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "Windows st_mode carries no POSIX mode bits")
+@pytest.mark.parametrize("skip_path", ["no_network_check", "plan_match"])
+def test_a_reused_install_repairs_a_non_executable_llama_fit_params(
+    tmp_path: Path, monkeypatch, skip_path: str
+) -> None:
+    """#12901: installs made before the fix keep a 0644 probe, and an update on the same
+    release returns before any extraction, so the skip paths must restore the bit."""
+    M = INSTALL_LLAMA_PREBUILT
+    install_dir = tmp_path / "llama.cpp"
+    helper = install_dir / "build" / "bin" / "llama-fit-params"
+    helper.parent.mkdir(parents = True)
+    helper.write_bytes(b"probe\n")
+    helper.chmod(0o644)
+
+    host = macos_host()
+    choice = asset_choice(name = "llama-b9001-bin-macos-arm64.tar.gz", install_kind = "macos-arm64")
+    release_plan = M.InstallReleasePlan(
+        requested_tag = "latest",
+        llama_tag = "b9001",
+        release_tag = "release-1",
+        attempts = [choice],
+        approved_checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM)),
+    )
+    route = types.SimpleNamespace(
+        host = host, backend = "auto", published_repo = "unslothai/llama.cpp", published_release_tag = ""
+    )
+    monkeypatch.setattr(M, "route_backend_request", lambda **_k: route)
+    monkeypatch.setattr(
+        M,
+        "existing_install_current_without_plan",
+        lambda *_a, **_k: skip_path == "no_network_check",
+    )
+    monkeypatch.setattr(
+        M,
+        "select_backend_install",
+        lambda **_k: M.BackendSelection(
+            backend = "auto",
+            host = host,
+            published_repo = "unslothai/llama.cpp",
+            published_release_tag = "",
+            requested_tag = "latest",
+            release_plans = [release_plan],
+            persist_llama_backend = None,
+            persist_rocm_gfx = None,
+        ),
+    )
+    monkeypatch.setattr(M, "existing_install_matches_plan", lambda *_a, **_k: True)
+    monkeypatch.setattr(M, "diffusion_visual_server_backfill_needed", lambda *_a, **_k: False)
+    monkeypatch.setattr(M, "sync_marker_selection", lambda *_a, **_k: None)
+
+    M.install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
+
+    assert stat.S_IMODE(helper.stat().st_mode) == 0o755
+
+
 def test_python_runtime_dirs_covers_cu13_and_library_bin(monkeypatch, tmp_path: Path) -> None:
     """Installer DLL discovery must scan the same path set as the backend (cu12/cu13/conda layouts + torch/lib)."""
     import site as _site
@@ -4699,16 +4134,12 @@ def test_python_runtime_dirs_covers_cu13_and_library_bin(monkeypatch, tmp_path: 
     python_runtime_dirs = INSTALL_LLAMA_PREBUILT.python_runtime_dirs
 
     site_dir = tmp_path / "Lib" / "site-packages"
-    # cu12-style modular wheel
     cu12_bin = site_dir / "nvidia" / "cuda_runtime" / "bin"
     cu12_bin.mkdir(parents = True)
-    # cu13-style unsuffixed wheel
     cu13_arch = site_dir / "nvidia" / "cu13" / "bin" / "x86_64"
     cu13_arch.mkdir(parents = True)
-    # conda-style repack
     library_bin = site_dir / "nvidia" / "cublas" / "Library" / "bin"
     library_bin.mkdir(parents = True)
-    # PyTorch bundled-CUDA wheel
     torch_lib = site_dir / "torch" / "lib"
     torch_lib.mkdir(parents = True)
 
@@ -4724,21 +4155,7 @@ def test_python_runtime_dirs_covers_cu13_and_library_bin(monkeypatch, tmp_path: 
 
 
 def _nvidia_linux_host():
-    return HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = ["10.0"],
-        visible_cuda_devices = None,
-        has_physical_nvidia = True,
-        has_usable_nvidia = True,
-    )
+    return linux_host(compute_caps = ["10.0"], has_physical_nvidia = True, has_usable_nvidia = True)
 
 
 def _run_validate_prebuilt_choice(
@@ -4778,11 +4195,11 @@ def _run_validate_prebuilt_choice(
     source_archive.write_bytes(b"source")
     bundle_archive.write_bytes(b"bundle")
 
-    choice = AssetChoice(
-        repo = "local",
-        tag = "b9998",
+    choice = asset_choice(
         name = bundle_name,
         url = "file://bundle",
+        repo = "local",
+        tag = "b9998",
         source_label = "local",
         is_ready_bundle = True,
         install_kind = "linux-cuda",
@@ -4811,29 +4228,155 @@ def _run_validate_prebuilt_choice(
     return calls
 
 
+def _run_vulkan_device_gate(
+    monkeypatch,
+    tmp_path,
+    *,
+    required,
+    listed,
+    install_kind = "linux-vulkan",
+):
+    """validate_prebuilt_choice on a stubbed install; `listed` is what the bundle's --list-devices finds."""
+    src = INSTALL_LLAMA_PREBUILT
+    server_path = tmp_path / "install" / "build" / "bin" / "llama-server"
+    listings = []
+
+    def fake_listing(*_a, **_k):
+        listings.append(True)
+        return listed
+
+    monkeypatch.setattr(
+        src, "preferred_source_archive", lambda *a, **k: ("repo", "ref", None, False)
+    )
+    monkeypatch.setattr(src, "hydrate_source_tree", lambda *a, **k: None)
+    monkeypatch.setattr(src, "install_from_archives", lambda *a, **k: (server_path, server_path))
+    monkeypatch.setattr(src, "runtime_payload_is_healthy", lambda *a, **k: True)
+    monkeypatch.setattr(src, "preflight_linux_installed_binaries", lambda *a, **k: None)
+    monkeypatch.setattr(src, "preflight_macos_installed_binaries", lambda *a, **k: None)
+    monkeypatch.setattr(src, "ensure_repo_shape", lambda *a, **k: None)
+    monkeypatch.setattr(src, "write_prebuilt_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(src, "bundle_lists_vulkan_device", fake_listing)
+    monkeypatch.setattr(src, "_RUN_STAGED_PREBUILT_VALIDATION", False)
+    bundle_name = f"app-b9998-{install_kind}.tar.gz"
+    source_archive = tmp_path / "source.tar.gz"
+    bundle_archive = tmp_path / "bundle.tar.gz"
+    source_archive.write_bytes(b"source")
+    bundle_archive.write_bytes(b"bundle")
+    choice = asset_choice(
+        name = bundle_name,
+        url = "file://bundle",
+        repo = "local",
+        tag = "b9998",
+        source_label = "local",
+        is_ready_bundle = True,
+        install_kind = install_kind,
+        expected_sha256 = "ab" * 32,
+    )
+    src.validate_prebuilt_choice(
+        choice,
+        linux_host(has_intel_gpu = True, vulkan_routed = True, vulkan_device_required = required),
+        tmp_path / "install",
+        tmp_path / "work",
+        tmp_path / "stories260K.gguf",
+        requested_tag = "b9998",
+        llama_tag = "b9998",
+        release_tag = "b9998",
+        approved_checksums = approved_checksums_for(
+            "b9998",
+            source_archive = source_archive,
+            bundle_archive = bundle_archive,
+            bundle_name = bundle_name,
+        ),
+        prebuilt_fallback_used = False,
+        quantized_path = tmp_path / "stories260K-q4.gguf",
+    )
+    return listings
+
+
+def test_probe_routed_vulkan_bundle_that_lists_no_gpu_falls_back(tmp_path, monkeypatch):
+    with pytest.raises(PrebuiltFallback, match = "lists no Vulkan GPU"):
+        _run_vulkan_device_gate(monkeypatch, tmp_path, required = True, listed = False)
+
+
+def test_probe_routed_vulkan_bundle_that_lists_a_gpu_is_kept(tmp_path, monkeypatch):
+    assert _run_vulkan_device_gate(monkeypatch, tmp_path, required = True, listed = True) == [True]
+
+
+def test_sycl_bundle_that_lists_no_sycl_gpu_falls_back(tmp_path, monkeypatch):
+    with pytest.raises(PrebuiltFallback, match = "lists no SYCL GPU"):
+        _run_vulkan_device_gate(
+            monkeypatch, tmp_path, required = False, listed = False, install_kind = "linux-sycl"
+        )
+
+
+def test_sycl_bundle_that_lists_a_sycl_gpu_is_kept(tmp_path, monkeypatch):
+    listings = _run_vulkan_device_gate(
+        monkeypatch, tmp_path, required = False, listed = True, install_kind = "linux-sycl"
+    )
+    assert listings == [True]
+
+
+@pytest.mark.parametrize(
+    "required, install_kind",
+    [(False, "linux-vulkan"), (True, "linux-arm64")],
+    ids = ["intel-or-forced-route", "cpu-bundle"],
+)
+def test_vulkan_device_gate_only_checks_probe_routed_vulkan_bundles(
+    tmp_path, monkeypatch, required, install_kind
+):
+    assert (
+        _run_vulkan_device_gate(
+            monkeypatch, tmp_path, required = required, listed = False, install_kind = install_kind
+        )
+        == []
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "fake server is a POSIX shell script")
+@pytest.mark.parametrize(
+    "output, code, expected",
+    [
+        ("Available devices:\n  Vulkan0: Adreno X1-85 (16000 MiB, 15000 MiB free)\n", 0, True),
+        ("Available devices:\n  (none)\n", 0, False),
+        ("Available devices:\n  RPC0: host:50052 (0 MiB, 0 MiB free)\n", 0, False),
+        ("Available devices:\n  Vulkan0: Adreno\n", 1, False),
+    ],
+    ids = ["vulkan-device", "none", "other-device", "nonzero-exit"],
+)
+def test_bundle_lists_vulkan_device_reads_list_devices(tmp_path, output, code, expected):
+    server = tmp_path / "llama-server"
+    server.write_text(f"#!/bin/sh\nprintf '{output}'\nexit {code}\n", encoding = "utf-8")
+    server.chmod(0o755)
+    assert (
+        INSTALL_LLAMA_PREBUILT.bundle_lists_vulkan_device(server, tmp_path, linux_host())
+        is expected
+    )
+
+
+def test_bundle_lists_vulkan_device_missing_binary_is_no_gpu(tmp_path):
+    missing = tmp_path / "llama-server"
+    assert (
+        INSTALL_LLAMA_PREBUILT.bundle_lists_vulkan_device(missing, tmp_path, linux_host()) is False
+    )
+
+
 def test_validate_prebuilt_choice_approved_validation_skipped_when_flag_off(tmp_path, monkeypatch):
-    # An approved (sha256-verified) bundle skips the smoke test while the flag is off.
     calls = _run_validate_prebuilt_choice(monkeypatch, tmp_path, expected_sha256 = "ab" * 32)
     assert calls == {"quantize": 0, "server": 0}
 
 
 def test_validate_prebuilt_choice_hashless_build_always_validated(tmp_path, monkeypatch):
-    # A hashless build has no sha256 gate, so the smoke test must run even with the flag off.
     calls = _run_validate_prebuilt_choice(monkeypatch, tmp_path, expected_sha256 = None)
     assert calls == {"quantize": 1, "server": 1}
 
 
 def test_validate_prebuilt_choice_approved_validation_runs_when_flag_enabled(tmp_path, monkeypatch):
-    # _RUN_STAGED_PREBUILT_VALIDATION back on restores the smoke test for approved bundles too.
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_RUN_STAGED_PREBUILT_VALIDATION", True)
     calls = _run_validate_prebuilt_choice(monkeypatch, tmp_path, expected_sha256 = "ab" * 32)
     assert calls == {"quantize": 1, "server": 1}
 
 
 def test_validate_prebuilt_choice_never_fetches_probe_for_approved_bundle(tmp_path, monkeypatch):
-    # The probe is only read by the smoke test, so an approved bundle with the flag off
-    # must not fetch it at all: a huggingface.co outage or 429 used to raise
-    # PrebuiltFallback here and force a source build over a file nothing opens.
     def refuse() -> Path:
         raise AssertionError("probe model must not be fetched when the smoke test is skipped")
 
@@ -4844,7 +4387,6 @@ def test_validate_prebuilt_choice_never_fetches_probe_for_approved_bundle(tmp_pa
 
 
 def test_validate_prebuilt_choice_fetches_probe_once_when_validating(tmp_path, monkeypatch):
-    # A hashless build validates, so the probe is fetched -- once for both smoke steps.
     fetches = []
     probe_path = tmp_path / "stories260K.gguf"
 
@@ -4867,43 +4409,18 @@ def test_lazy_validation_model_downloads_once_on_first_use(tmp_path, monkeypatch
     probe_path = tmp_path / "stories260K.gguf"
     ensure = INSTALL_LLAMA_PREBUILT.lazy_validation_model(probe_path, tmp_path / "cache.gguf")
 
-    assert downloads == []  # constructing the thunk touches the network never
+    assert downloads == []
     assert ensure() == probe_path
     assert ensure() == probe_path
-    assert len(downloads) == 1  # and repeat use is served from the first fetch
+    assert len(downloads) == 1
 
 
 def test_probe_rate_limit_no_longer_forces_a_source_build(tmp_path, monkeypatch):
-    # End to end over install_prebuilt: the probe download used to run before the
-    # release loop, so a huggingface.co 429 raised PrebuiltFallback and cost a
-    # multi-minute source build over a file an approved bundle never opens.
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
 
-    host = HostInfo(
-        system = "Linux",
-        machine = "x86_64",
-        is_windows = False,
-        is_linux = True,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
-    choice = AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "release-1",
-        name = "llama-b9001-bin-ubuntu-x64.tar.gz",
-        url = "https://example.com/llama-b9001-bin-ubuntu-x64.tar.gz",
-        source_label = "upstream",
-        install_kind = "linux-cpu",
-        expected_sha256 = "a" * 64,
-    )
+    host = linux_host()
+    choice = asset_choice()
     checksums = ApprovedReleaseChecksums(
         repo = "unslothai/llama.cpp",
         release_tag = "release-1",
@@ -4918,13 +4435,7 @@ def test_probe_rate_limit_no_longer_forces_a_source_build(tmp_path, monkeypatch)
             ),
         },
     )
-    plan = INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-        requested_tag = "latest",
-        llama_tag = "b9001",
-        release_tag = "release-1",
-        attempts = [choice],
-        approved_checksums = checksums,
-    )
+    plan = release_plan([choice], checksums)
 
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda: host)
     monkeypatch.setattr(
@@ -4947,18 +4458,12 @@ def test_probe_rate_limit_no_longer_forces_a_source_build(tmp_path, monkeypatch)
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("reached the install flow")),
     )
 
-    # Reaching validate_prebuilt_attempts is the point: the rate limit no longer
-    # short-circuits into SystemExit(EXIT_FALLBACK) before the release loop runs.
     with pytest.raises(AssertionError, match = "reached the install flow"):
         install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
 
 def test_probe_failure_does_not_demote_to_a_lower_priority_candidate(tmp_path, monkeypatch):
-    # validate_prebuilt_attempts catches Exception per candidate, so a probe download
-    # failing inside that try would read as a bad bundle and quietly install the CPU
-    # asset over the healthy GPU one -- re-downloading each time, since the thunk
-    # memoises success but not failure. Hashless attempts always validate, so the
-    # probe has to be resolved before the loop.
+    # validate_prebuilt_attempts catches per candidate, so resolve the probe before the loop.
     fetches = []
 
     def refuse() -> Path:
@@ -4982,7 +4487,7 @@ def test_probe_failure_does_not_demote_to_a_lower_priority_candidate(tmp_path, m
             url = f"https://example.com/{name}",
             source_label = "direct-upstream",
             install_kind = install_kind,
-            expected_sha256 = None,  # hashless: the smoke test is its only integrity gate
+            expected_sha256 = None,
         )
 
     with pytest.raises(INSTALL_LLAMA_PREBUILT.PrebuiltFallback, match = "429"):
@@ -4998,23 +4503,15 @@ def test_probe_failure_does_not_demote_to_a_lower_priority_candidate(tmp_path, m
             requested_tag = "b9001",
             llama_tag = "b9001",
             release_tag = "release-1",
-            approved_checksums = ApprovedReleaseChecksums(
-                repo = "unslothai/llama.cpp",
-                release_tag = "release-1",
-                upstream_tag = "b9001",
-                source_commit = None,
-                artifacts = {},
-            ),
+            approved_checksums = release_checksums(source_commit = None),
         )
 
-    assert attempted == []  # the CPU asset was never reached
-    assert len(fetches) == 1  # and the probe was not retried per candidate
+    assert attempted == []
+    assert len(fetches) == 1
 
 
 def test_probe_failure_does_not_demote_to_an_older_release(tmp_path, monkeypatch):
-    # The per-release handler in install_prebuilt also swallows PrebuiltFallback and
-    # continues to an older plan, so a probe failure raised inside it would install an
-    # older llama.cpp over a transient 429. The probe does not depend on the release.
+    # install_prebuilt's per-release handler swallows PrebuiltFallback, so fetch the probe first.
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
 
@@ -5026,20 +4523,13 @@ def test_probe_failure_does_not_demote_to_an_older_release(tmp_path, monkeypatch
             url = f"https://example.com/{llama_tag}.tar.gz",
             source_label = "direct-upstream",
             install_kind = "linux-cpu",
-            expected_sha256 = None,  # hashless plans always smoke-test
+            expected_sha256 = None,
         )
-        return INSTALL_LLAMA_PREBUILT.InstallReleasePlan(
-            requested_tag = "latest",
+        return release_plan(
+            [choice],
+            release_checksums(release_tag = release_tag, upstream_tag = llama_tag, source_commit = None),
             llama_tag = llama_tag,
             release_tag = release_tag,
-            attempts = [choice],
-            approved_checksums = ApprovedReleaseChecksums(
-                repo = "unslothai/llama.cpp",
-                release_tag = release_tag,
-                upstream_tag = llama_tag,
-                source_commit = None,
-                artifacts = {},
-            ),
         )
 
     plans = [hashless_plan("release-2", "b9002"), hashless_plan("release-1", "b9001")]
@@ -5052,7 +4542,6 @@ def test_probe_failure_does_not_demote_to_an_older_release(tmp_path, monkeypatch
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "download_validation_model",
-        # The real one wraps transport errors in PrebuiltFallback; mirror that.
         lambda *args, **kwargs: (_ for _ in ()).throw(
             INSTALL_LLAMA_PREBUILT.PrebuiltFallback(
                 "validation model unavailable: HTTP Error 429: Too Many Requests"
@@ -5070,7 +4559,6 @@ def test_probe_failure_does_not_demote_to_an_older_release(tmp_path, monkeypatch
     with pytest.raises(SystemExit) as caught:
         install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
-    # One clean fallback to the source build, not a silent downgrade to release-1.
     assert caught.value.code == INSTALL_LLAMA_PREBUILT.EXIT_FALLBACK
     assert validated == []
 
@@ -5096,7 +4584,6 @@ def test_validate_prebuilt_choice_approved_validation_runs_when_env_enabled(tmp_
 
 
 def test_validate_existing_install_runs_server_smoke(tmp_path, monkeypatch):
-    # setup.sh --validate-install path: exercise smoke helpers without a real GPU.
     install_dir = tmp_path / "llama.cpp"
     bin_dir = install_dir / "build" / "bin"
     bin_dir.mkdir(parents = True)
@@ -5144,7 +4631,7 @@ def test_diffusion_visual_server_uses_approved_checksum_download(monkeypatch, tm
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "github_release_assets",
-        lambda repo, tag: {asset_name: asset_url},
+        lambda repo, tag: (_ for _ in ()).throw(AssertionError("listed the release over the API")),
     )
 
     def fake_download_file(url, destination):
@@ -5179,15 +4666,16 @@ def test_diffusion_visual_server_uses_approved_checksum_download(monkeypatch, tm
     assert target.stat().st_mode & 0o777 == 0o755
 
 
-def test_diffusion_visual_server_refuses_unapproved_release_asset(monkeypatch, tmp_path: Path):
-    asset_name = "llama-diffusion-gemma-visual-server-attacker-linux"
+def test_diffusion_visual_server_skips_when_the_manifest_names_no_visual_server(
+    monkeypatch, tmp_path: Path
+):
     verified_calls: list[str] = []
     raw_calls: list[str] = []
 
     monkeypatch.setattr(
         INSTALL_LLAMA_PREBUILT,
         "github_release_assets",
-        lambda repo, tag: {asset_name: "https://example.test/" + asset_name},
+        lambda repo, tag: (_ for _ in ()).throw(AssertionError("listed the release over the API")),
     )
 
     def fake_download_file(url, destination):
@@ -5272,8 +4760,6 @@ def test_windows_runtime_dirs_marks_path_candidates_as_optional(monkeypatch, tmp
 _SETUP_SH_ROUTING_START = 'if [ "$_PREBUILT_STATUS" -eq 0 ]; then'
 _SETUP_PS1_ROUTING_START = "if ($prebuiltExit -eq 0) {"
 
-# Stand-ins for the setup.sh helpers the routing block calls; each records what
-# it was asked to do so the assertions can read the decision back out.
 _SETUP_SH_HARNESS = """
 set -u
 C_OK=""; C_WARN=""; C_ERR=""
@@ -5282,6 +4768,7 @@ _LLAMA_CPP_NO_SPACE=false
 _LLAMA_CPP_DEGRADED=false
 _explicit_llama_backend=""
 _STUDIO_HOME_IS_CUSTOM=false
+_RUNTIME_ROOT_IS_CUSTOM=false
 _STUDIO_OWNED_MARKER=".unsloth-owned"
 step() { echo "step: $2"; }
 substep() { echo "substep: $1"; }
@@ -5353,12 +4840,10 @@ def _run_setup_sh_routing(
 @pytest.mark.parametrize(
     "status, explicit_backend, expect_source_build, expect_exit",
     [
-        (0, "", False, 0),  # installed and validated
+        (0, "", False, 0),
         (1, "", False, 1),  # helper error -> fail, never compile
         (2, "", True, 0),  # automatic selection may fall back to a source build
-        # Exit 2 means the installer had no concrete request to honour; a request
-        # it could not serve arrives as exit 5 instead, so this branch does not
-        # second-guess it from the environment.
+        # Exit 2 means no concrete request; an unserved request arrives as exit 5.
         (2, "cuda", True, 0),
         (3, "", False, 3),  # busy: a source build cannot replace locked binaries
         (4, "", False, 0),  # out of disk: compiling needs more, not less
@@ -5373,13 +4858,11 @@ def test_setup_sh_starts_source_build_only_for_expected_prebuilt_exit(
 ):
     """Behavioural cover for the exit-code routing: runs the real block under bash.
 
-    The previous version of this test compared ``str.index`` offsets, which is a
-    tautology -- ``index(needle, start)`` never returns less than ``start`` -- so
-    it asserted only that three literals existed in textual order.
-
-    The PowerShell side of the same routing is covered textually by
-    test_setup_scripts_unexpected_exit_branch_never_sets_source_build, which is
-    platform independent.
+    The previous version compared ``str.index`` offsets, a tautology --
+    ``index(needle, start)`` never returns less than ``start`` -- so it asserted only
+    that three literals appeared in order. The PowerShell side is covered textually by
+    test_setup_scripts_unexpected_exit_branch_never_sets_source_build, which is platform
+    independent.
     """
     if shutil.which("bash") is None:  # pragma: no cover - CI always has bash
         pytest.skip("bash is required to exercise the setup.sh routing block")
@@ -5407,6 +4890,9 @@ function Write-LlamaFailureLog { param($Output) }
 function Mark-StudioOwned { param($Path) }
 function Get-InstalledLlamaPrebuiltRelease { param($InstallDir) return $null }
 function Test-PathQuiet { param($p) return $false }
+# Nothing to keep, as in the bash mirror where the guard is absent: exit 2 falls back to a compile.
+function Get-GpuPrebuiltToKeepOverSourceBuild { param($InstallDir) return "" }
+function Get-LlamaUpdateFailReason { param($Output) return "network" }
 function Exit-SetupFailure {
     param($Message, $Code = 1)
     Write-Output "setup_fail: $Code"
@@ -5454,10 +4940,7 @@ def _run_setup_ps1_routing(
     )
     script_path = tmp_path / "routing.ps1"
     script_path.write_text(script, encoding = "utf-8")
-    # run_pwsh, not subprocess.run: this helper feeds every routing case below, and a pwsh
-    # killed at startup returns rc -6 with empty stdout, which the callers would compare
-    # against the bash mirror and report as setup.ps1 routing the exit code wrongly.
-    # See tests/_shared/unsloth_pwsh_runner.py.
+    # run_pwsh, not subprocess.run: a pwsh killed at startup returns rc -6 with empty stdout.
     completed = run_pwsh(
         [
             shutil.which("pwsh") or "pwsh",
@@ -5484,15 +4967,14 @@ def _run_setup_ps1_routing(
 def test_setup_ps1_routing_matches_setup_sh(status, explicit_backend, install_exists, tmp_path):
     """Windows must route an installer exit exactly as Linux does.
 
-    The two scripts are maintained side by side and the assertions above compare their
-    SOURCE TEXT, which cannot catch a branch that reads the same and behaves differently
-    (a PowerShell `$false` string, an `exit` that does not propagate, a guard whose
-    variable was never set). Running both and comparing the decision is what makes
-    "the mirrored setup.ps1 does the same" a measurement rather than a claim.
+    The assertions above compare SOURCE TEXT, which cannot catch a branch that reads the
+    same and behaves differently (a PowerShell `$false` string, an `exit` that does not
+    propagate, a guard whose variable was never set). Running both and comparing the
+    decision makes "the mirrored setup.ps1 does the same" a measurement, not a claim.
 
-    The decision is two values: the process exit code, and whether a source build was
-    queued. Exit 5 must fail closed everywhere -- that is the point of the exit code --
-    while exit 2 stays the one automatic path allowed to fall back to a compile.
+    The decision is two values: the exit code, and whether a source build was queued.
+    Exit 5 must fail closed everywhere, while exit 2 stays the one automatic path
+    allowed to fall back to a compile.
     """
     if shutil.which("bash") is None:  # pragma: no cover - CI always has bash
         pytest.skip("bash is required to compare against the setup.sh routing block")
@@ -5518,8 +5000,6 @@ def test_setup_ps1_routing_matches_setup_sh(status, explicit_backend, install_ex
         "bash": sh,
         "pwsh": ps,
     }
-    # Pin the two branches the backend selector depends on, so a future edit that keeps
-    # the halves in step but changes the contract still fails.
     if status == 5:
         assert ps["returncode"] == 1
         assert "source_build=true" not in ps["stdout"]
@@ -5537,8 +5017,6 @@ def test_setup_scripts_unexpected_exit_branch_never_sets_source_build():
     assert "_NEED_LLAMA_SOURCE_BUILD=true" not in sh_else
     assert "setup_fail 1" in sh_else
     assert "prebuilt helper failed unexpectedly (exit code $_PREBUILT_STATUS)" in sh_else
-    # Only exit 2 under automatic selection may queue a source build. Exit 5 is
-    # a concrete unavailable or failed request and fails closed.
     assert sh_block.count("_NEED_LLAMA_SOURCE_BUILD=true") == 1
     assert 'elif [ "$_PREBUILT_STATUS" -eq 5 ]; then' in sh_block
     assert 'elif [ "$_PREBUILT_STATUS" -eq 2 ]; then' in sh_block
@@ -5552,21 +5030,16 @@ def test_setup_scripts_unexpected_exit_branch_never_sets_source_build():
     assert "} elseif ($prebuiltExit -eq 5) {" in ps_block
     assert "} elseif ($prebuiltExit -eq 2) {" in ps_block
 
-    # Statuses 3 and 4 keep their dedicated branches ahead of the catch-all.
     for needle in ('elif [ "$_PREBUILT_STATUS" -eq 3 ]', 'elif [ "$_PREBUILT_STATUS" -eq 4 ]'):
         assert needle in setup_sh
     for needle in ("elseif ($prebuiltExit -eq 3)", "elseif ($prebuiltExit -eq 4)"):
         assert needle in setup_ps1
 
 
-# ── release-listing failures must stay source-build recoverable (exit 2) ──
-
-
 @pytest.mark.parametrize(
     "error",
     [
-        # Rate limiting: fetch_json raises a bare RuntimeError, so no
-        # urllib/OSError handler catches it.
+        # fetch_json raises a bare RuntimeError on rate limiting.
         RuntimeError(
             "GitHub API returned 403 for "
             "https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=100&page=1"
@@ -5579,13 +5052,7 @@ def test_setup_scripts_unexpected_exit_branch_never_sets_source_build():
     ids = ["rate-limit", "bad-payload", "urlerror", "timeout"],
 )
 def test_release_listing_failure_exits_fallback_not_error(tmp_path, monkeypatch, error):
-    """A network problem while listing releases must ask for a source build.
-
-    The setup scripts only source build on EXIT_FALLBACK, so anything that
-    escapes as EXIT_ERROR here hard-fails the whole install for what is a
-    transient condition -- a source build clones over git, not api.github.com,
-    and succeeds while the API is rate limited.
-    """
+    """A network failure listing releases must exit EXIT_FALLBACK: source builds use git, not the API."""
 
     def boom(*args, **kwargs):
         raise error
@@ -5603,7 +5070,65 @@ def test_release_listing_failure_exits_fallback_not_error(tmp_path, monkeypatch,
     assert caught.value.code == INSTALL_LLAMA_PREBUILT.EXIT_FALLBACK
 
 
-# Shared platform payload plus any files required by a named backend.
+def test_multiline_fallback_reason_logs_one_prefixed_line_each(tmp_path, monkeypatch, capsys):
+    """Each reason line keeps the component prefix so the updater can tell it from the system report."""
+
+    def boom(*args, **kwargs):
+        raise INSTALL_LLAMA_PREBUILT.PrebuiltFallback(
+            "linux extracted binary preflight failed:\n"
+            "llama-server: missing=libcuda.so.1 ld_library_path=none\n"
+            "llama-quantize: missing=libgomp.so.1 ld_library_path=none"
+        )
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_LOG_TO_STDOUT", True)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_fork_manifest_release_plans", boom)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", linux_host)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "collect_system_report", lambda *a, **k: "report")
+
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    with pytest.raises(SystemExit):
+        install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
+
+    reason = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if "preflight failed" in line or "missing=" in line
+    ]
+    assert len(reason) == 3
+    assert all(line.startswith("[llama-prebuilt] ") for line in reason)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_github_api_rate_limit_status_carries_the_token_hint(monkeypatch, status):
+    """GitHub answers an exceeded rate limit with 403 or 429, and the raw
+    "HTTP Error 429: Too Many Requests" says nothing a user can act on."""
+    url = "https://api.github.com/repos/unslothai/llama.cpp/releases/tags/b10679-mix-67dfc8b"
+
+    def raise_status(_url, **_kw):
+        raise urllib.error.HTTPError(_url, status, "rate limited", {}, io.BytesIO(b""))
+
+    monkeypatch.delenv("GH_TOKEN", raising = False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising = False)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "download_bytes", raise_status)
+    with pytest.raises(RuntimeError) as caught:
+        INSTALL_LLAMA_PREBUILT.fetch_json(url)
+    assert f"GitHub API returned {status}" in str(caught.value)
+    assert "GH_TOKEN" in str(caught.value)
+
+
+def test_non_github_rate_limit_status_is_not_rewritten(monkeypatch):
+    """huggingface.co has its own 429; it must not collect GitHub token advice."""
+    url = "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"
+
+    def raise_429(_url, **_kw):
+        raise urllib.error.HTTPError(_url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "download_bytes", raise_429)
+    with pytest.raises(urllib.error.HTTPError):
+        INSTALL_LLAMA_PREBUILT.fetch_json(url)
+
+
 _SHARED_PAYLOAD = {
     "linux": [
         "libllama-common.so",
@@ -5612,6 +5137,8 @@ _SHARED_PAYLOAD = {
         "libggml-base.so",
         "libggml-cpu.so",
         "libmtmd.so",
+        "libllama-server-impl.so",
+        "libllama-quantize-impl.so",
     ],
     "windows": ["llama.dll"],
 }
@@ -5619,8 +5146,6 @@ _BACKEND_PAYLOAD = {
     ("windows", "cuda"): ["ggml-cuda.dll"],
     ("linux", "vulkan"): ["libggml-vulkan.so"],
 }
-# Only a published bundle owes this one, which is why the marker's source label has to
-# reach runtime_payload_health_groups.
 _PUBLISHED_PAYLOAD = {"linux": ["llama-diffusion-gemma-visual-server"]}
 
 
@@ -5671,34 +5196,29 @@ def _complete_existing_llama_install(
         elif path.name == "UNSLOTH_PREBUILT_INFO.json":
             path.write_text(json.dumps(marker) + "\n", encoding = "utf-8")
         elif path.name.startswith("llama-"):
-            # The root copy is what _find_llama_server_binary reaches first, and it can
-            # rot alone when symlinking was unavailable.
             ok = (
                 runnable
                 if path.parent != install_dir
                 else (runnable if runnable_root is None else runnable_root)
             )
-            # A runnable stub, not an empty file: the kept-install check execs these, and
-            # a zero-byte file that kept its mode bits is the ENOEXEC case below.
+            # These get exec'd; a zero-byte file that kept its mode bits is ENOEXEC.
             path.write_text("#!/bin/sh\nexit 0\n" if ok else "", encoding = "utf-8")
-            # Match setup.sh's executable reuse gate.
             os.chmod(path, 0o755 if executable else 0o644)
         else:
-            path.write_text("", encoding = "utf-8")
+            path.write_text("x", encoding = "utf-8")
             os.chmod(path, 0o755 if executable else 0o644)
     platform = "windows" if windows else "linux"
     if payload:
-        # Complete installs always carry the shared platform payload.
         for name in _SHARED_PAYLOAD[platform]:
-            (runtime_dir / name).write_text("", encoding = "utf-8")
+            (runtime_dir / name).write_text("x", encoding = "utf-8")
         for name in _BACKEND_PAYLOAD.get((platform, backend), ()):
-            (runtime_dir / name).write_text("", encoding = "utf-8")
+            (runtime_dir / name).write_text("x", encoding = "utf-8")
         if source == "published" and visual_server:
             for name in _PUBLISHED_PAYLOAD[platform]:
-                (runtime_dir / name).write_text("", encoding = "utf-8")
+                (runtime_dir / name).write_text("x", encoding = "utf-8")
         if runtime_asset is not None and paired_runtime:
             for name in ("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"):
-                (runtime_dir / name).write_text("", encoding = "utf-8")
+                (runtime_dir / name).write_text("x", encoding = "utf-8")
     return install_dir
 
 
@@ -5716,6 +5236,26 @@ def test_release_listing_failure_keeps_a_complete_existing_install(tmp_path, mon
     install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
     assert (install_dir / "llama-server").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "Windows st_mode carries no POSIX mode bits")
+def test_an_offline_keep_repairs_a_non_executable_llama_fit_params(tmp_path, monkeypatch):
+    """#12901: an update that cannot reach the release keeps the tree, so it must repair the probe too."""
+
+    def boom(*args, **kwargs):
+        raise urllib.error.URLError("connection reset")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_fork_manifest_release_plans", boom)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", linux_host)
+
+    install_dir = _complete_existing_llama_install(tmp_path)
+    helper = install_dir / "build" / "bin" / "llama-fit-params"
+    helper.write_bytes(b"probe\n")
+    helper.chmod(0o644)
+
+    install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
+
+    assert stat.S_IMODE(helper.stat().st_mode) == 0o755
 
 
 def test_release_listing_failure_does_not_keep_a_non_executable_install(tmp_path, monkeypatch):
@@ -5738,21 +5278,7 @@ def test_release_listing_failure_does_not_keep_a_non_executable_install(tmp_path
 
 
 def _windows_host() -> HostInfo:
-    return HostInfo(
-        system = "Windows",
-        machine = "AMD64",
-        is_windows = True,
-        is_linux = False,
-        is_macos = False,
-        is_x86_64 = True,
-        is_arm64 = False,
-        nvidia_smi = None,
-        driver_cuda_version = None,
-        compute_caps = [],
-        visible_cuda_devices = None,
-        has_physical_nvidia = False,
-        has_usable_nvidia = False,
-    )
+    return windows_host()
 
 
 @pytest.mark.parametrize(
@@ -5994,8 +5520,6 @@ def test_the_probe_gets_the_runtime_line_the_marker_recorded(tmp_path, monkeypat
 
     install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
-    # preflight_linux_installed_binaries also builds an env and correctly passes none,
-    # since it only matters on Windows; what is asserted is that the probe kept it.
     assert (
         "cuda-12.4" in seen
     ), f"the kept-install probe built its env without the marker's runtime_line: {seen}"
@@ -6075,8 +5599,6 @@ def test_release_listing_failure_does_not_ignore_an_explicit_version(
         TypeError("bug"),
         AttributeError("bug"),
         NameError("bug"),
-        # Host-resource failures, not transport: a source build needs more file
-        # descriptors and memory, so it cannot repair either.
         OSError(errno.EMFILE, "Too many open files"),
         OSError(errno.ENOMEM, "Cannot allocate memory"),
         PermissionError(errno.EACCES, "Permission denied"),
@@ -6084,12 +5606,7 @@ def test_release_listing_failure_does_not_ignore_an_explicit_version(
     ids = ["typeerror", "attributeerror", "nameerror", "emfile", "enomem", "eacces"],
 )
 def test_release_listing_code_defect_stays_exit_error(tmp_path, monkeypatch, error):
-    """A defect in the resolver is an installer bug, not a transient condition.
-
-    It must not buy a multi-minute source build under a message that blames the
-    network. Only OSError/RuntimeError/ValueError -- the shapes a transport or
-    payload failure actually takes -- are reclassified as a fallback.
-    """
+    """A code defect in the listing stays EXIT_ERROR; only transport-style errors become a fallback."""
 
     def boom(*args, **kwargs):
         raise error
@@ -6100,18 +5617,12 @@ def test_release_listing_code_defect_stays_exit_error(tmp_path, monkeypatch, err
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
 
-    # Escapes install_prebuilt, so __main__ maps it to EXIT_ERROR.
     with pytest.raises(type(error)):
         install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
 
 def test_release_listing_enospc_still_exits_no_space(tmp_path, monkeypatch):
-    """A full disk must reach EXIT_NO_SPACE, never a source build.
-
-    ENOSPC is a plain OSError, which the transport catch deliberately does not
-    claim, so it escapes install_prebuilt and __main__ classifies it. Assert the
-    same way __main__ does, so this stays a real end-to-end guarantee.
-    """
+    """A full disk must exit EXIT_NO_SPACE, never fall back to a source build."""
 
     def boom(*args, **kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -6126,7 +5637,6 @@ def test_release_listing_enospc_still_exits_no_space(tmp_path, monkeypatch):
         install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
 
     assert caught.value.errno == errno.ENOSPC
-    # __main__ turns exactly this into EXIT_NO_SPACE via _fail_no_space.
     assert INSTALL_LLAMA_PREBUILT._environment_fatal_reason(caught.value)
 
 
@@ -6154,11 +5664,7 @@ def test_fallback_survives_a_failing_system_report(tmp_path, monkeypatch):
 
 
 def test_marker_sync_strands_no_temp_file_when_the_first_write_fails(tmp_path, monkeypatch):
-    """ENOSPC during write/flush/fsync must not leave a partial .tmp- behind.
-
-    A full volume would otherwise accumulate one stranded temp file per setup
-    attempt, right next to the marker they are named after.
-    """
+    """ENOSPC during a marker write must not strand a .tmp- file beside the marker."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     marker = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -6206,21 +5712,16 @@ def _checksums(tree, repo = "unslothai/llama.cpp"):
 
 
 def test_recorded_ggml_tree_only_for_binaries_from_that_release():
-    """The fork's tree describes the fork's own bundles, not a ggml-org archive.
-
-    A fork plan can install an approved upstream archive instead; recording the
-    fork tree there would pair a slim whisper bundle against upstream ggml.
-    """
+    """Only the fork's own bundles carry the fork's ggml tree; an upstream archive must not record it."""
 
     def choice(repo):
-        return AssetChoice(
-            repo = repo,
-            tag = "b10173",
+        return asset_choice(
             name = "bundle.tar.gz",
             url = "https://x/bundle",
+            repo = repo,
+            tag = "b10173",
             source_label = "fork" if repo == "unslothai/llama.cpp" else "upstream",
             is_ready_bundle = True,
-            install_kind = "linux-cpu",
             bundle_profile = "cpu",
             runtime_line = "cpu",
             expected_sha256 = "0" * 64,
@@ -6234,12 +5735,7 @@ def test_recorded_ggml_tree_only_for_binaries_from_that_release():
 
 
 def test_reused_install_backfills_the_ggml_tree(tmp_path):
-    """An install made before ggml_tree existed must gain it on reuse.
-
-    write_prebuilt_metadata only runs on a real install, so without this the
-    marker stays tree-less forever and slim whisper pairing silently falls back
-    to the "-mix-" suffix.
-    """
+    """Reuse must backfill ggml_tree, or slim whisper pairing falls back to the -mix- suffix forever."""
     install_dir = tmp_path / "llama.cpp"
     (install_dir / "build" / "bin").mkdir(parents = True)
     marker = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -6249,7 +5745,7 @@ def test_reused_install_backfills_the_ggml_tree(tmp_path):
 
     payload = json.loads(marker.read_text(encoding = "utf-8"))
     assert payload["ggml_tree"] == TREE_A
-    assert payload["release_tag"] == "b10173-mix-2c8b9c1"  # nothing else lost
+    assert payload["release_tag"] == "b10173-mix-2c8b9c1"
     assert INSTALL_LLAMA_PREBUILT.installed_llama_ggml_tree(install_dir) == TREE_A
 
 
@@ -6274,10 +5770,9 @@ def test_reused_install_keeps_the_ggml_tree_when_the_release_declares_none(tmp_p
 def test_marker_sync_preserves_the_marker_mode(tmp_path, mode):
     """A shared install's marker must stay readable by everyone who could read it.
 
-    os.replace keeps the SOURCE file's mode and NamedTemporaryFile is 0600, so a
-    naive atomic refresh would leave UNSLOTH_PREBUILT_INFO.json readable only by
-    whoever ran setup -- and other users could no longer recognise or update the
-    shared installation.
+    os.replace keeps the SOURCE file's mode and NamedTemporaryFile is 0600, so a naive
+    atomic refresh would leave UNSLOTH_PREBUILT_INFO.json readable only by whoever ran
+    setup, and other users could no longer recognise or update the shared install.
     """
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
@@ -6289,17 +5784,11 @@ def test_marker_sync_preserves_the_marker_mode(tmp_path, mode):
 
     assert stat.S_IMODE(marker.stat().st_mode) == mode
     assert json.loads(marker.read_text(encoding = "utf-8"))["force_cpu"] is True
-    # and no temp file is stranded next to it
     assert [p.name for p in install_dir.iterdir() if ".tmp-" in p.name] == []
 
 
 def test_marker_sync_leaves_a_valid_marker_intact_when_the_write_fails(tmp_path, monkeypatch):
-    """A failed refresh must never truncate the marker.
-
-    An in-place retry opens the valid marker with truncation, so an ENOSPC or
-    I/O error mid-write would strand a partial UNSLOTH_PREBUILT_INFO.json and
-    later updates would stop recognising the install.
-    """
+    """A failed marker refresh must leave the valid marker intact, never a truncated partial file."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     marker = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -6318,12 +5807,7 @@ def test_marker_sync_leaves_a_valid_marker_intact_when_the_write_fails(tmp_path,
 
 
 def test_python_runtime_dirs_skips_an_inaccessible_glob_result(monkeypatch, tmp_path):
-    """A readable site-packages root with a denied child must not abort discovery.
-
-    That is the shape of the bug this PR is about: the parent lists fine and the
-    entry underneath is denied. Guarding only the root would leave the strict
-    dedupe on the return to raise anyway.
-    """
+    """A denied entry under a readable site-packages root is skipped rather than aborting discovery."""
     root = tmp_path / "site-packages"
     good = root / "torch" / "lib"
     good.mkdir(parents = True)
@@ -6343,9 +5827,6 @@ def test_python_runtime_dirs_skips_an_inaccessible_glob_result(monkeypatch, tmp_
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.site, "getusersitepackages", lambda: "")
 
     assert INSTALL_LLAMA_PREBUILT.python_runtime_dirs() == [str(good.resolve())]
-
-
-# ── inaccessible discovery roots outside dedupe_existing_dirs ──
 
 
 def test_python_runtime_dirs_skips_inaccessible_sys_path_entry(monkeypatch, tmp_path):
@@ -6428,16 +5909,12 @@ def test_binary_env_linux_skips_inaccessible_inherited_ld_library_path(monkeypat
     ]
 
 
-# ── marker sync is advisory, never fatal ──
-
-
 def _reused_choice(install_kind = "linux-cpu"):
     """The bundle a reuse path re-records the run's selection against."""
-    return AssetChoice(
-        repo = "unslothai/llama.cpp",
-        tag = "b10173",
+    return asset_choice(
         name = "bundle.tar.gz",
         url = "file://bundle",
+        tag = "b10173",
         source_label = "published",
         install_kind = install_kind,
     )
@@ -6477,14 +5954,7 @@ def _sync_ggml_tree(install_dir, tree):
     ],
 )
 def test_marker_sync_survives_a_read_only_marker(tmp_path, kwargs, install_kind, field, expected):
-    """A shared or admin-owned install must not fail setup on a marker rewrite.
-
-    Re-recording the run's selection (force_cpu, the legacy backend field, the
-    recorded choice) happens on the existing-install reuse path. The read is
-    guarded but the write was not, so a read-only marker raised PermissionError
-    out of the helper as EXIT_ERROR -- which no longer falls back to a source
-    build, so it would abort the whole install.
-    """
+    """A read-only marker must not fail setup: the rewrite needs the same guard as the read."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     marker = install_dir / "UNSLOTH_PREBUILT_INFO.json"
@@ -6499,7 +5969,6 @@ def test_marker_sync_survives_a_read_only_marker(tmp_path, kwargs, install_kind,
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "log", logged.append)
     try:
-        # Must not raise: that would surface as EXIT_ERROR and abort setup.
         INSTALL_LLAMA_PREBUILT.sync_marker_selection(
             install_dir, choice = _reused_choice(install_kind), **kwargs
         )
@@ -6508,10 +5977,7 @@ def test_marker_sync_survives_a_read_only_marker(tmp_path, kwargs, install_kind,
         if marker.exists():
             os.chmod(marker, 0o644)
 
-    # Either the atomic swap landed the value (POSIX, writable dir) or we warned.
-    # Silently losing force_cpu would let a later update re-route a deliberate CPU
-    # user onto a GPU bundle (#7213). Windows refuses os.replace onto a read-only
-    # destination, hence the two-way assert.
+    # Windows refuses os.replace onto a read-only file, so either it persisted or we warned.
     persisted = json.loads(marker.read_text(encoding = "utf-8")).get(field) == expected
     assert persisted or any("WARNING" in line and field in line for line in logged), logged
 
@@ -6536,10 +6002,7 @@ def test_marker_sync_never_fails_setup_when_the_write_cannot_land(tmp_path, monk
     assert any("WARNING" in line and "force_cpu" in line for line in logged), logged
 
 
-# The stubs above stand in for these two, so a keyword added to either reaches
-# them as a TypeError raised inside whatever assertion happened to be running.
-# `rocm_gfx` did exactly that to four tests at once. Named here so the next one
-# fails once, in this test, saying which parameter moved.
+# Stubs mirror these signatures; fail here, once, when a keyword is added.
 _VALIDATOR_KEYWORD_ONLY = {
     "validate_prebuilt_attempts": (
         "requested_tag",
@@ -6552,6 +6015,7 @@ _VALIDATOR_KEYWORD_ONLY = {
         "llama_backend",
         "backend_request",
         "rocm_gfx",
+        "walk_back",
     ),
     "validate_prebuilt_choice": (
         "requested_tag",
@@ -6564,6 +6028,7 @@ _VALIDATOR_KEYWORD_ONLY = {
         "llama_backend",
         "backend_request",
         "rocm_gfx",
+        "walk_back",
     ),
 }
 
@@ -6601,20 +6066,7 @@ def test_supported_sms_stays_out_of_the_install_fingerprint():
         coverage_class = "older",
         expected_sha256 = "a" * 64,
     )
-    checksums = ApprovedReleaseChecksums(
-        repo = "unslothai/llama.cpp",
-        release_tag = "release-1",
-        upstream_tag = "b9001",
-        source_commit = "deadbeef",
-        artifacts = {
-            source_archive_logical_name("b9001"): ApprovedArtifactHash(
-                asset_name = source_archive_logical_name("b9001"),
-                sha256 = "b" * 64,
-                repo = "ggml-org/llama.cpp",
-                kind = "upstream-source",
-            ),
-        },
-    )
+    checksums = release_checksums()
     kwargs = dict(llama_tag = "b9001", release_tag = "release-1", approved_checksums = checksums)
     without = INSTALL_LLAMA_PREBUILT.expected_install_fingerprint(
         choice = AssetChoice(**base), **kwargs
@@ -6633,20 +6085,1432 @@ def test_supported_sms_stays_out_of_the_install_fingerprint():
     [("linux-vulkan", "vulkan"), ("linux-cpu", "cpu"), ("linux-rocm", "rocm")],
 )
 def test_a_non_cuda_bundle_declares_no_supported_sms(tmp_path: Path, install_kind, runtime_line):
-    """The runtime gate has no is_vulkan_backend guard; it stays inert there
-    only because a non-CUDA bundle records an empty list, which reads as unknown
-    coverage. Pin that at the writing end."""
+    """The runtime gate has no is_vulkan_backend guard and stays inert only because a non-CUDA
+    bundle records an empty supported_sms list, which reads as unknown coverage."""
     install_dir = tmp_path / "llama.cpp"
     install_dir.mkdir()
     choice = _cuda_choice(install_kind = install_kind, runtime_line = runtime_line, supported_sms = None)
-    write_prebuilt_metadata(
+    write_metadata(
         install_dir,
-        requested_tag = "latest",
+        choice,
+        approved_release_checksums_for_asset(choice.name, "a" * 64),
         llama_tag = "b10360",
         release_tag = "b10360",
-        choice = choice,
-        approved_checksums = approved_release_checksums_for_asset(choice.name, "a" * 64),
-        prebuilt_fallback_used = False,
     )
     marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text())
     assert marker["supported_sms"] == []
+
+
+# Localized nvidia-smi output; the GBK lead bytes also defeat cp1252 decoding.
+_LOCALIZED_NVIDIA_SMI = (
+    "import sys\n"
+    "a = sys.argv[1:]\n"
+    "if a == ['-L']:\n"
+    "    sys.stdout.buffer.write(b'GPU 0: NVIDIA GeForce RTX 3090 (UUID: GPU-a)\\n')\n"
+    "elif a and a[0].startswith('--query-gpu'):\n"
+    "    sys.stdout.buffer.write(b'0, GPU-a, 8.6\\n')\n"
+    "else:\n"
+    "    sys.stdout.buffer.write(b'| NVIDIA-SMI 591.86    CUDA Version: 13.1 |\\n')\n"
+    "    sys.stdout.buffer.write('\\u4e02\\u4fdd\\u7559\\u6240\\u6709\\u6743\\u5229\\u3002\\n'.encode('gbk'))\n"
+)
+
+
+def test_run_capture_keeps_ascii_lines_when_a_child_writes_another_code_page():
+    result = INSTALL_LLAMA_PREBUILT.run_capture(
+        [sys.executable, "-c", _LOCALIZED_NVIDIA_SMI], timeout = 30
+    )
+    assert "CUDA Version: 13.1" in result.stdout
+    assert "\ufffd" in result.stdout
+
+
+def test_detect_host_reads_the_driver_cuda_version_from_a_localized_nvidia_smi(
+    monkeypatch, tmp_path
+):
+    fake = tmp_path / "nvidia-smi.py"
+    fake.write_text(_LOCALIZED_NVIDIA_SMI, encoding = "utf-8")
+    real_run = subprocess.run
+
+    def run_fake_nvidia_smi(command, *args, **kwargs):
+        if command and command[0] == "nvidia-smi":
+            command = [sys.executable, str(fake), *command[1:]]
+        kwargs.setdefault("encoding", "utf-8")  # what the launcher's -X utf8 does
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising = False)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT.subprocess, "run", run_fake_nvidia_smi)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT.shutil,
+        "which",
+        lambda name, *a, **k: "nvidia-smi" if name == "nvidia-smi" else None,
+    )
+    host = INSTALL_LLAMA_PREBUILT.detect_host()
+    assert host.compute_caps == ["86"]
+    assert host.driver_cuda_version == (13, 1)
+
+
+def _flat(groups: list[list[str]]) -> set[str]:
+    return {pattern for group in groups for pattern in group}
+
+
+@pytest.mark.parametrize(
+    "install_kind",
+    [
+        "windows-cpu",
+        "windows-arm64",
+        "windows-cuda",
+        "windows-hip",
+        "windows-rocm",
+        "windows-vulkan",
+    ],
+)
+def test_windows_prebuilt_health_requires_the_shared_runtime(install_kind: str):
+    """Requiring only llama.dll let a tree missing llama-common.dll validate and
+    then fail at exec."""
+    patterns = _flat(runtime_payload_health_groups(install_kind, source_label = "published"))
+    for required in (
+        "llama.dll",
+        "llama-common.dll",
+        "llama-server.exe",
+        "llama-server-impl.dll",
+        "llama-quantize-impl.dll",
+        "ggml.dll",
+        "ggml-base.dll",
+        "ggml-cpu*.dll",
+        "mtmd.dll",
+    ):
+        assert required in patterns, f"{install_kind} does not require {required}"
+
+
+def test_windows_source_build_does_not_require_the_shared_runtime():
+    """setup.ps1 builds with -DBUILD_SHARED_LIBS=OFF, so requiring these would
+    fail a healthy tree."""
+    patterns = _flat(runtime_payload_health_groups("windows-cpu", source_label = None))
+    assert "llama.dll" in patterns
+    for absent in (
+        "llama-common.dll",
+        "llama-server-impl.dll",
+        "llama-quantize-impl.dll",
+        "mtmd.dll",
+    ):
+        assert absent not in patterns
+
+
+def test_windows_upstream_bundles_require_the_shared_runtime_too():
+    """Upstream ggml-org Windows zips are also built with shared libs on."""
+    patterns = _flat(runtime_payload_health_groups("windows-cpu", source_label = "upstream"))
+    assert "llama-common.dll" in patterns
+
+
+# Real win-cpu-x64 zip payloads either side of the impl split (llama.cpp#23462).
+_PRE_SPLIT_WINDOWS_PAYLOAD = (
+    "llama.dll",
+    "llama-common.dll",
+    "llama-server.exe",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu-haswell.dll",
+    "mtmd.dll",
+)
+_POST_SPLIT_WINDOWS_PAYLOAD = _PRE_SPLIT_WINDOWS_PAYLOAD + (
+    "llama-server-impl.dll",
+    "llama-quantize-impl.dll",
+)
+
+
+@pytest.mark.parametrize(
+    ("tag", "payload", "healthy"),
+    [
+        ("b9279", _PRE_SPLIT_WINDOWS_PAYLOAD, True),
+        ("b9283", _POST_SPLIT_WINDOWS_PAYLOAD, True),
+        ("b9283", _PRE_SPLIT_WINDOWS_PAYLOAD, False),
+    ],
+    ids = ["pre-split-monolithic", "post-split-complete", "post-split-truncated"],
+)
+def test_pre_split_upstream_windows_pin_is_not_forced_to_a_source_build(
+    tmp_path: Path, tag: str, payload: tuple[str, ...], healthy: bool
+):
+    """A pinned upstream tag older than b9283 ships no llama-server-impl.dll; requiring
+    it made validate_prebuilt_choice reject a valid downloaded prebuilt and fall back to
+    a costly Windows source build."""
+    install_dir = tmp_path / "llama.cpp"
+    runtime_dir = install_dir / "build" / "bin" / "Release"
+    runtime_dir.mkdir(parents = True)
+    for name in payload:
+        (runtime_dir / name).write_bytes(b"DLL")
+
+    choice = AssetChoice(
+        repo = "ggml-org/llama.cpp",
+        tag = tag,
+        name = f"llama-{tag}-bin-win-cpu-x64.zip",
+        url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/x.zip",
+        source_label = "upstream",
+        install_kind = "windows-cpu",
+    )
+    assert (
+        INSTALL_LLAMA_PREBUILT.runtime_payload_is_healthy(install_dir, _windows_host(), choice)
+        is healthy
+    )
+
+
+def test_existing_install_matches_plan_windows_rejects_missing_llama_common(tmp_path: Path):
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_windows_install_shape(install_dir, include_llama_dll = True)
+    runtime_dir = install_dir / "build" / "bin" / "Release"
+    (runtime_dir / "llama-common.dll").unlink()
+
+    groups = runtime_payload_health_groups("windows-cpu", source_label = "published")
+    host = HostInfo(
+        system = "Windows",
+        machine = "AMD64",
+        is_windows = True,
+        is_linux = False,
+        is_macos = False,
+        is_x86_64 = True,
+        is_arm64 = False,
+        nvidia_smi = None,
+        driver_cuda_version = None,
+        compute_caps = [],
+        visible_cuda_devices = None,
+        has_physical_nvidia = False,
+        has_usable_nvidia = False,
+    )
+    assert INSTALL_LLAMA_PREBUILT._runtime_payload_has(install_dir, host, groups) is False
+
+    (runtime_dir / "llama-common.dll").write_bytes(b"DLL")
+    assert INSTALL_LLAMA_PREBUILT._runtime_payload_has(install_dir, host, groups) is True
+
+
+def test_a_fresh_windows_install_is_payload_checked_not_just_vulkan():
+    """A source guard: reaching that call needs a real download, but the check
+    has to run where the bundle is unpacked, not only on the reuse path."""
+    source = MODULE_PATH.read_text(encoding = "utf-8")
+    gate = source[source.index("overlaying prebuilt bundle") :]
+    gate = gate[: gate.index("preflight_linux_installed_binaries")]
+    assert "runtime_payload_is_healthy" in gate, "fresh installs are not payload checked at all"
+    assert (
+        'choice.install_kind.startswith("windows-")' in gate
+    ), "fresh Windows installs are not payload checked"
+    assert "VULKAN_INSTALL_KINDS" in gate, "the Vulkan check must not be dropped"
+
+
+existing_install_current_without_plan = INSTALL_LLAMA_PREBUILT.existing_install_current_without_plan
+runtime_file_records = INSTALL_LLAMA_PREBUILT.runtime_file_records
+host_profile = INSTALL_LLAMA_PREBUILT.host_profile
+sync_marker_selection = INSTALL_LLAMA_PREBUILT.sync_marker_selection
+
+_CUDA_HOST_FIELDS = dict(
+    nvidia_smi = "nvidia-smi",
+    has_physical_nvidia = True,
+    has_usable_nvidia = True,
+    driver_cuda_version = (12, 8),
+    compute_caps = ["8.9"],
+)
+
+
+def _detects(monkeypatch, host: HostInfo) -> None:
+    """What the hardware probes say on THIS run, whatever the install recorded."""
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda **_k: host)
+
+
+def _current_install(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    install_host: HostInfo | None = None,
+    published_repo: str = "unslothai/llama.cpp",
+    **marker_overrides,
+) -> Path:
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir(parents = True)
+    write_linux_install_shape(install_dir)
+    for name in ("llama-server", "llama-quantize"):
+        for parent in (install_dir, install_dir / "build" / "bin"):
+            (parent / name).chmod(0o755)
+    choice = asset_choice(repo = published_repo)
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    if published_repo != checksums.repo:
+        checksums = dataclasses.replace(checksums, repo = published_repo)
+    host = install_host if install_host is not None else linux_host()
+    write_prebuilt_metadata(
+        install_dir,
+        host = host,
+        requested_tag = "latest",
+        llama_tag = "b9001",
+        release_tag = "release-1",
+        choice = choice,
+        approved_checksums = checksums,
+        prebuilt_fallback_used = False,
+        backend_request = "auto",
+    )
+    if marker_overrides:
+        marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
+        payload = json.loads(marker_path.read_text(encoding = "utf-8"))
+        for key, value in marker_overrides.items():
+            if value is None:
+                payload.pop(key, None)
+            else:
+                payload[key] = value
+        marker_path.write_text(json.dumps(payload, indent = 2), encoding = "utf-8")
+    _detects(monkeypatch, host)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", lambda _repo: "release-1"
+    )
+    monkeypatch.delenv("UNSLOTH_PREBUILT_FULL_CHECK", raising = False)
+    monkeypatch.delenv("UNSLOTH_LLAMA_DISABLE_DOWNLOAD_HOST_RESOLVE", raising = False)
+    monkeypatch.delenv("UNSLOTH_ROCM_GFX_ARCH", raising = False)
+    monkeypatch.delenv("UNSLOTH_ROCM_GFX_REMEMBERED", raising = False)
+    return install_dir
+
+
+def _check(install_dir: Path, **overrides) -> bool:
+    kwargs = dict(
+        llama_tag = "latest",
+        published_repo = "unslothai/llama.cpp",
+        published_release_tag = "",
+        backend_request = "auto",
+        force_cpu = False,
+    )
+    kwargs.update(overrides)
+    return existing_install_current_without_plan(install_dir, **kwargs)
+
+
+def test_a_current_install_is_recognised_without_listing_the_release(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+
+    def boom(*_a, **_k):
+        raise AssertionError("the no-network check must not reach the GitHub API")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "fetch_release_bundle", boom, raising = False)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "resolve_release_tag", boom, raising = False)
+    assert _check(install_dir) is True
+
+
+def test_the_latest_lookup_is_one_head_on_the_download_host(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "_download_host_latest_release_tag",
+        lambda repo: (calls.append(repo), "release-1")[1],
+    )
+    assert _check(install_dir) is True
+    assert calls == ["unslothai/llama.cpp"]
+
+
+def test_a_newer_release_upstream_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", lambda _repo: "release-2"
+    )
+    assert _check(install_dir) is False
+
+
+def test_a_lookup_that_cannot_answer_takes_the_full_path(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    for answer in (None, ""):
+        monkeypatch.setattr(
+            INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", lambda _repo: answer
+        )
+        assert _check(install_dir) is False
+
+    def raises(_repo):
+        raise OSError("github.com unreachable")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", raises)
+    assert _check(install_dir) is False
+
+
+def _release(
+    tag: str,
+    published_at: str,
+    release_id: int = 1,
+    **extra,
+) -> dict:
+    payload = {
+        "tag_name": tag,
+        "published_at": published_at,
+        "created_at": published_at,
+        "id": release_id,
+        "draft": False,
+        "prerelease": False,
+    }
+    payload.update(extra)
+    return payload
+
+
+def test_the_api_only_escape_hatch_uses_the_api_notion_of_latest(tmp_path, monkeypatch):
+    """The API-only escape hatch answers latest from the API, ordered by published_at."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    monkeypatch.setenv("UNSLOTH_LLAMA_DISABLE_DOWNLOAD_HOST_RESOLVE", "1")
+
+    def boom(_repo):
+        raise AssertionError("the download-host HEAD is exactly what was turned off")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", boom)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda _repo, **_k: [
+            _release("release-0", "2026-01-01T00:00:00Z", 1),
+            _release("release-1", "2026-02-01T00:00:00Z", 2),
+        ],
+    )
+    assert _check(install_dir) is True
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda _repo, **_k: [
+            _release("release-2", "2026-03-01T00:00:00Z", 3),
+            _release("release-1", "2026-02-01T00:00:00Z", 2),
+        ],
+    )
+    assert _check(install_dir) is False
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda _repo, **_k: [_release("release-9", "2026-04-01T00:00:00Z", 4, draft = True)],
+    )
+    assert _check(install_dir) is False
+
+    def raises(_repo, **_k):
+        raise OSError("api.github.com unreachable")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "github_releases", raises)
+    assert _check(install_dir) is False
+
+
+def test_a_custom_repo_is_answered_the_way_the_selector_orders_it(tmp_path, monkeypatch):
+    """A custom repo must be ordered by published_at through the API, not by /releases/latest."""
+    install_dir = _current_install(tmp_path, monkeypatch, published_repo = "someone/llama.cpp")
+
+    def boom(_repo):
+        raise AssertionError("a custom repo never resolves through the download host")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", boom)
+    listed = {"tags": ["release-1"]}
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda _repo, **_k: [
+            _release(tag, f"2026-0{i + 1}-01T00:00:00Z", i + 1)
+            for i, tag in enumerate(listed["tags"])
+        ],
+    )
+    assert _check(install_dir, published_repo = "someone/llama.cpp") is True
+    listed["tags"] = ["release-1", "release-2"]
+    assert _check(install_dir, published_repo = "someone/llama.cpp") is False
+
+
+def test_a_release_payload_this_run_already_has_overrides_the_latest_pointer(tmp_path, monkeypatch):
+    """/releases/latest resolves by make_latest and created_at but macOS orders by published_at; a
+    payload in hand that disagrees with the pointer wins at no request cost."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", lambda _repo: "release-1"
+    )
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "_METADATA_MEMO",
+        {
+            (
+                "json",
+                "https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=100&page=1",
+            ): [
+                _release("release-1", "2026-02-01T00:00:00Z", 2),
+                _release("release-2", "2026-03-01T00:00:00Z", 3),
+            ]
+        },
+    )
+    assert _check(install_dir) is False
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "_METADATA_MEMO",
+        {
+            (
+                "json",
+                "https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=100&page=1",
+            ): [
+                _release("release-1", "2026-02-01T00:00:00Z", 2),
+            ]
+        },
+    )
+    assert _check(install_dir) is True
+
+
+def test_an_empty_metadata_memo_never_reaches_the_api(tmp_path, monkeypatch):
+    """The install path leaves _METADATA_MEMO at None; only --resolve-backends fills it,
+    so the cross-check must never turn into a request of its own."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+
+    def boom(_repo, **_k):
+        raise AssertionError("the memo cross-check must not fetch anything")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "github_releases", boom)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_METADATA_MEMO", None)
+    assert _check(install_dir) is True
+
+
+def test_a_pinned_release_tag_needs_no_lookup_at_all(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+
+    def boom(_repo):
+        raise AssertionError("a pinned release tag names the answer outright")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", boom)
+    assert _check(install_dir, published_release_tag = "release-1") is True
+    assert _check(install_dir, published_release_tag = "release-9") is False
+
+
+def test_an_upstream_pin_is_answered_by_the_recorded_upstream_tag(tmp_path, monkeypatch):
+    """The marker records the pinned upstream build, and the release installed is the fork's newest
+    packaging of it since the fork can republish; /releases/latest says nothing of pins."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+
+    def boom(_repo):
+        raise AssertionError("an upstream pin never asks /releases/latest")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", boom)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda repo, **kw: [
+            {"tag_name": marker["release_tag"], "published_at": "2026-01-01T00:00:00Z", "id": 1}
+        ],
+    )
+    assert _check(install_dir, llama_tag = "b9001") is True
+    assert _check(install_dir, llama_tag = "b9999") is False
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "github_releases",
+        lambda repo, **kw: [
+            {"tag_name": marker["release_tag"], "published_at": "2026-01-01T00:00:00Z", "id": 1},
+            {"tag_name": "b9001-mix-newer", "published_at": "2026-02-01T00:00:00Z", "id": 2},
+        ],
+    )
+    assert _check(install_dir, llama_tag = "b9001") is False
+
+
+def test_a_full_check_request_always_does_the_work(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    for value in ("1", "true", "YES", "on"):
+        monkeypatch.setenv("UNSLOTH_PREBUILT_FULL_CHECK", value)
+        assert _check(install_dir) is False
+    for value in ("0", "false", "", "maybe"):
+        monkeypatch.setenv("UNSLOTH_PREBUILT_FULL_CHECK", value)
+        assert _check(install_dir) is True
+
+
+def test_a_different_repo_or_backend_request_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    assert _check(install_dir, published_repo = "someone/else") is False
+    assert _check(install_dir, backend_request = "vulkan") is False
+    assert _check(install_dir, force_cpu = True) is False
+
+
+def test_a_marker_written_before_this_existed_takes_the_full_path_once(tmp_path, monkeypatch):
+    """runtime_sha256, runtime_files and host_profile are new keys; without them the
+    marker cannot be verified against itself, against the disk, or against the box it
+    is running on, and guessing yes would keep an install nobody has checked."""
+    for missing in ("runtime_sha256", "runtime_files", "install_fingerprint", "host_profile"):
+        install_dir = _current_install(tmp_path / missing, monkeypatch, **{missing: None})
+        assert _check(install_dir) is False, missing
+
+
+def test_a_gpu_added_since_the_install_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    assert _check(install_dir) is True
+    _detects(monkeypatch, linux_host(**_CUDA_HOST_FIELDS))
+    assert _check(install_dir) is False
+
+
+def test_a_gpu_removed_since_the_install_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(
+        tmp_path, monkeypatch, install_host = linux_host(**_CUDA_HOST_FIELDS)
+    )
+    assert _check(install_dir) is True
+    _detects(monkeypatch, linux_host())
+    assert _check(install_dir) is False
+    _detects(monkeypatch, linux_host(**{**_CUDA_HOST_FIELDS, "driver_cuda_version": (12, 4)}))
+    assert _check(install_dir) is False
+
+
+def test_a_new_gpu_outside_the_recorded_coverage_is_not_current(tmp_path, monkeypatch):
+    """A bundle carries kernels only for its supported_sms; a card outside that set leaves an
+    install that starts but cannot run a model, which is worse than a reinstall."""
+    install_dir = _current_install(
+        tmp_path, monkeypatch, install_host = linux_host(**_CUDA_HOST_FIELDS)
+    )
+    _detects(monkeypatch, linux_host(**{**_CUDA_HOST_FIELDS, "compute_caps": ["12.0"]}))
+    assert _check(install_dir) is False
+    _detects(
+        monkeypatch, linux_host(**{**_CUDA_HOST_FIELDS, "compute_caps": ["8.9", "8.9", " 8.9 "]})
+    )
+    assert _check(install_dir) is True
+
+
+def test_a_rocm_gfx_change_is_not_current(tmp_path, monkeypatch):
+    rocm = dict(has_rocm = True, rocm_gfx_target = "gfx1100", rocm_gfx_targets = ["gfx1100"])
+    install_dir = _current_install(tmp_path, monkeypatch, install_host = linux_host(**rocm))
+    assert _check(install_dir) is True
+    _detects(
+        monkeypatch,
+        linux_host(has_rocm = True, rocm_gfx_target = "gfx1030", rocm_gfx_targets = ["gfx1030"]),
+    )
+    assert _check(install_dir) is False
+    _detects(
+        monkeypatch,
+        linux_host(
+            has_rocm = True,
+            rocm_gfx_target = "gfx1100",
+            rocm_gfx_targets = ["gfx1100", "gfx1030"],
+        ),
+    )
+    assert _check(install_dir) is False
+
+
+def test_the_recorded_profile_is_the_routed_host_not_the_raw_one(tmp_path, monkeypatch):
+    """The check re-derives the host through route_backend_request, the same no-network
+    routing _select uses. Comparing a raw detect_host against a routed profile would
+    never match and would take the slow path forever."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    route = INSTALL_LLAMA_PREBUILT.route_backend_request(
+        backend = "auto",
+        published_repo = "unslothai/llama.cpp",
+        published_release_tag = "",
+    )
+    assert marker["host_profile"] == host_profile(route.host)
+
+
+def test_a_marker_naming_a_backend_this_platform_cannot_hold_is_not_current(tmp_path, monkeypatch):
+    """A directory copied off another machine keeps its marker. backend "metal" has no
+    Linux install kind, so _kept_install_payload_is_healthy has no shared payload to
+    require and answers yes to a tree it has never seen."""
+    install_dir = _current_install(tmp_path, monkeypatch, backend = "metal")
+    assert _check(install_dir) is False
+
+
+def test_a_marker_whose_request_and_backend_disagree_is_not_current(tmp_path, monkeypatch):
+    """A concrete backend request must name the bundle's own backend unless the marker flags it
+    unsatisfied; a bare disagreement was not written by this installer."""
+    install_dir = _current_install(tmp_path, monkeypatch, backend_request = "vulkan")
+    assert _check(install_dir, backend_request = "vulkan") is False
+
+
+_UNSATISFIED = dict(backend_request = "vulkan", backend_request_unsatisfied = True)
+
+
+def test_an_unsatisfied_choice_read_off_the_marker_does_not_reinstall_every_update(
+    tmp_path, monkeypatch
+):
+    """Nothing moved, so the install on disk is still the one this run would produce. The
+    request stays recorded, owed a retry, not retried here."""
+    install_dir = _current_install(tmp_path, monkeypatch, **_UNSATISFIED)
+    assert _check(install_dir, backend_request = "vulkan") is True
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert marker["backend_request"] == "vulkan"
+
+
+def test_an_unsatisfied_choice_named_by_this_run_is_re_asserted(tmp_path, monkeypatch):
+    """An explicit --llama-backend vulkan (or Settings) takes the full path, re-asserting the
+    request and failing loudly rather than silently keeping an unrequested bundle."""
+    install_dir = _current_install(tmp_path, monkeypatch, **_UNSATISFIED)
+    assert _check(install_dir, backend_request = "vulkan", backend_request_mandatory = True) is False
+
+
+def test_an_unsatisfied_choice_is_retried_when_the_release_moves(tmp_path, monkeypatch):
+    """The "something changed" half: a new release republishes the bundles, so the choice
+    gets another go. Same for new hardware, which the host_profile check already covers."""
+    install_dir = _current_install(tmp_path, monkeypatch, **_UNSATISFIED)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT, "_download_host_latest_release_tag", lambda _repo: "release-2"
+    )
+    assert _check(install_dir, backend_request = "vulkan") is False
+
+
+def test_an_old_marker_is_read_as_a_satisfied_choice(tmp_path, monkeypatch):
+    """No flag means satisfied, so every install made before the field behaves exactly as
+    it did: a recorded choice that names the installed backend stays current."""
+    install_dir = _current_install(tmp_path, monkeypatch, backend_request = "cpu", backend = "cpu")
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert "backend_request_unsatisfied" not in marker
+    assert _check(install_dir, backend_request = "cpu") is True
+    assert _check(install_dir, backend_request = "cpu", backend_request_mandatory = True) is True
+
+
+def test_a_truncated_shared_library_is_not_current(tmp_path, monkeypatch):
+    """The payload scan only checks that files exist, so a half-written libggml shared library
+    passes; most CUDA bundle bytes live there and a full disk leaves exactly this shape."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    library = install_dir / "build" / "bin" / "libggml-cpu-x64.so.0"
+    assert library.is_file()
+    library.write_bytes(b"")
+    assert _check(install_dir) is False
+
+
+def test_the_payload_records_cover_the_bundles_own_allowlist(tmp_path, monkeypatch):
+    """Not just the three binaries: every file runtime_patterns_for_install_kind names."""
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_linux_install_shape(install_dir)
+    patterns = INSTALL_LLAMA_PREBUILT.runtime_patterns_for_install_kind("linux-cpu")
+    records = runtime_file_records(install_dir, linux_host(), patterns)
+    assert "build/bin/libggml-base.so.0" in records
+    assert records["build/bin/libggml-base.so.0"]["size"] == 3
+    assert "sha256" not in records["build/bin/libggml-base.so.0"]
+    assert len(records["build/bin/llama-server"]["sha256"]) == 64
+    real_sha256_file = INSTALL_LLAMA_PREBUILT.sha256_file
+
+    def denied(path):
+        if path.name == "llama-server":
+            raise PermissionError("held by a scanner")
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "sha256_file", denied)
+    assert runtime_file_records(install_dir, linux_host(), patterns) == {}
+
+
+def test_the_reuse_path_backfills_what_the_no_network_check_needs(tmp_path, monkeypatch):
+    """Installs from before the new evidence existed would take the slow path on every update, so
+    the reuse path, the only place that sees them, backfills the record once."""
+    install_dir = _current_install(
+        tmp_path,
+        monkeypatch,
+        runtime_sha256 = None,
+        runtime_files = None,
+        host_profile = None,
+    )
+    assert _check(install_dir) is False
+    sync_marker_selection(
+        install_dir,
+        choice = asset_choice(),
+        backend_request = "auto",
+        host = linux_host(),
+    )
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert "runtime_sha256" in marker
+    assert marker["host_profile"] == host_profile(linux_host())
+    assert "build/bin/libggml-base.so.0" in marker["runtime_files"]
+    assert _check(install_dir) is True
+
+
+def test_an_empty_runtime_record_is_backfilled_like_an_absent_one(tmp_path, monkeypatch):
+    """runtime_file_records answers {} for an unreadable binary; a persisted empty record would fail
+    the no-network check closed forever, so reuse must backfill it."""
+    install_dir = _current_install(tmp_path, monkeypatch, runtime_files = {})
+    assert _check(install_dir) is False
+    sync_marker_selection(
+        install_dir,
+        choice = asset_choice(),
+        backend_request = "auto",
+        host = linux_host(),
+    )
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert marker["runtime_files"]
+    assert _check(install_dir) is True
+
+
+def test_the_backfill_never_overwrites_evidence_a_run_already_recorded(tmp_path, monkeypatch):
+    """Added only, for the hashes: a key already present was written by a run that
+    hashed the bytes, and a reuse decision must not re-bless them."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    before = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    (install_dir / "build" / "bin" / "libggml-base.so.0").write_bytes(b"replaced after install")
+    sync_marker_selection(
+        install_dir,
+        choice = asset_choice(),
+        backend_request = "auto",
+        host = linux_host(),
+    )
+    after = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert after["runtime_files"] == before["runtime_files"]
+    assert after["runtime_sha256"] == before["runtime_sha256"]
+
+
+def test_the_reuse_path_refreshes_a_stale_host_profile(tmp_path, monkeypatch):
+    """Reuse must refresh a stale host profile, or every later update takes the full path."""
+    install_dir = _current_install(
+        tmp_path, monkeypatch, install_host = linux_host(**_CUDA_HOST_FIELDS)
+    )
+    _detects(monkeypatch, linux_host())
+    assert _check(install_dir) is False
+    sync_marker_selection(
+        install_dir,
+        choice = asset_choice(),
+        backend_request = "auto",
+        host = linux_host(),
+    )
+    marker = json.loads((install_dir / "UNSLOTH_PREBUILT_INFO.json").read_text(encoding = "utf-8"))
+    assert marker["host_profile"] == host_profile(linux_host())
+    assert _check(install_dir) is True
+
+
+def test_a_fallback_bundle_is_retried_rather_than_kept(tmp_path, monkeypatch):
+    """A bundle that landed because the preferred one could not be fetched is recorded
+    with prebuilt_fallback_used; the full path is what retries the preferred bundle."""
+    install_dir = _current_install(tmp_path, monkeypatch, prebuilt_fallback_used = True)
+    assert _check(install_dir) is False
+    install_dir = _current_install(tmp_path / "again", monkeypatch, prebuilt_fallback_used = False)
+    assert _check(install_dir) is True
+
+
+def test_a_release_pin_still_honours_an_upstream_pin(tmp_path, monkeypatch):
+    """The full path checks a pinned release against a concrete UNSLOTH_LLAMA_TAG too."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    assert _check(install_dir, published_release_tag = "release-1", llama_tag = "b9001") is True
+    assert _check(install_dir, published_release_tag = "release-1", llama_tag = "b9999") is False
+
+
+def test_a_different_cpu_architecture_is_not_current(tmp_path, monkeypatch):
+    """Every GPU field can be equal across an x86_64 and an arm64 box; the profile has
+    to carry the architecture the bundle was built for."""
+    assert host_profile(linux_host())["machine"] == "x86_64"
+    stale = dict(host_profile(linux_host()), machine = "aarch64")
+    install_dir = _current_install(tmp_path, monkeypatch, host_profile = stale)
+    assert _check(install_dir) is False
+
+
+def test_a_hand_edited_marker_is_not_trusted(tmp_path, monkeypatch):
+    """The fingerprint is recomputed from the marker's own fields, so a field changed
+    without the fingerprint no longer adds up."""
+    install_dir = _current_install(tmp_path, monkeypatch, asset = "some-other-bundle.tar.gz")
+    assert _check(install_dir) is False
+
+
+def test_a_truncated_binary_is_not_current(tmp_path, monkeypatch):
+    """The check this replaces started llama-server. Hashing the recorded binaries
+    answers the same question in ~100 ms."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    assert _check(install_dir) is True
+    (install_dir / "build" / "bin" / "llama-server").write_text("", encoding = "utf-8")
+    assert _check(install_dir) is False
+
+
+def test_a_swapped_binary_of_the_same_size_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    target = install_dir / "build" / "bin" / "llama-quantize"
+    original = target.read_text(encoding = "utf-8")
+    target.write_text("X" * len(original), encoding = "utf-8")
+    target.chmod(0o755)
+    assert _check(install_dir) is False
+
+
+def test_a_deleted_binary_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    (install_dir / "llama-server").unlink()
+    assert _check(install_dir) is False
+
+
+def test_a_gutted_runtime_payload_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    (install_dir / "build" / "bin" / "libggml-base.so.0").unlink()
+    assert _check(install_dir) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "os.chmod cannot clear an execute bit Windows lacks")
+def test_a_non_executable_binary_is_not_current(tmp_path, monkeypatch):
+    install_dir = _current_install(tmp_path, monkeypatch)
+    (install_dir / "build" / "bin" / "llama-server").chmod(0o644)
+    assert _check(install_dir) is False
+
+
+def test_no_marker_at_all_is_not_current(tmp_path, monkeypatch):
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_linux_install_shape(install_dir)
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "detect_host", lambda **_k: linux_host())
+    assert _check(install_dir) is False
+
+
+def test_the_records_cover_both_copies_of_each_binary(tmp_path):
+    """_find_llama_server_binary reaches the root copy first and, without a symlink,
+    the two can rot independently."""
+    install_dir = tmp_path / "llama.cpp"
+    install_dir.mkdir()
+    write_linux_install_shape(install_dir)
+    records = runtime_file_records(install_dir, linux_host())
+    assert set(records) == {
+        "llama-server",
+        "llama-quantize",
+        "build/bin/llama-server",
+        "build/bin/llama-quantize",
+    }
+    for record in records.values():
+        assert record["size"] > 0 and len(record["sha256"]) == 64
+
+
+def test_the_skip_log_carries_the_string_the_setup_scripts_grep_for(tmp_path, monkeypatch, capsys):
+    """setup.sh and setup.ps1 both match the loose substring "already matches" to
+    report "prebuilt up to date and validated" rather than "installed and validated"."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    assert _check(install_dir) is True
+    captured = capsys.readouterr()
+    assert "already matches" in captured.out + captured.err
+
+
+def test_a_route_the_caller_already_made_is_not_recomputed(tmp_path, monkeypatch):
+    """Routing runs nvidia-smi and the ROCm probes. install_prebuilt routes once and
+    hands the same answer to this check and to the selector, so an update that does find
+    a new release does not probe the host twice."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    route = INSTALL_LLAMA_PREBUILT.route_backend_request(
+        backend = "auto",
+        published_repo = "unslothai/llama.cpp",
+        published_release_tag = "",
+    )
+
+    def boom(**_kwargs):
+        raise AssertionError("the caller already routed this host")
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "route_backend_request", boom)
+    assert _check(install_dir, route = route) is True
+
+
+def test_the_profile_sees_an_nvidia_adapter_that_is_present_but_not_usable():
+    """Intel and ROCm-less AMD routes go to Vulkan only when no NVIDIA adapter is present at all, so
+    the profile must track has_physical_nvidia apart from has_usable_nvidia."""
+    host = linux_host(has_intel_gpu = True)
+    assert host_profile(host)["has_physical_nvidia"] is False
+    with_adapter = dataclasses.replace(host, has_physical_nvidia = True)
+    assert host_profile(with_adapter)["has_physical_nvidia"] is True
+    assert host_profile(with_adapter) != host_profile(host)
+
+
+def test_the_full_path_holds_a_marker_to_the_runtime_files_it_recorded(tmp_path, monkeypatch):
+    """The Linux and macOS preflights read the executable images; Windows has no such
+    probe, so a truncated llama-server.exe used to keep its fingerprint match on the
+    full path and be reused. The recorded sizes and digests answer on every platform."""
+    install_dir = _current_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT, "preflight_linux_installed_binaries", lambda *a, **k: None
+    )
+    choice = asset_choice()
+    checksums = release_checksums((choice.name, choice.expected_sha256, UPSTREAM))
+    kwargs = dict(
+        llama_tag = "b9001", release_tag = "release-1", choice = choice, approved_checksums = checksums
+    )
+    assert existing_install_matches_choice(install_dir, linux_host(), **kwargs) is True
+    server = install_dir / "build" / "bin" / "llama-server"
+    original = server.read_bytes()
+    server.write_bytes(original[: max(1, len(original) // 2)])
+    assert existing_install_matches_choice(install_dir, linux_host(), **kwargs) is False
+    server.write_bytes(original)
+    assert existing_install_matches_choice(install_dir, linux_host(), **kwargs) is True
+    marker_path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
+    marker = json.loads(marker_path.read_text(encoding = "utf-8"))
+    marker.pop("runtime_files", None)
+    marker_path.write_text(json.dumps(marker), encoding = "utf-8")
+    server.write_bytes(original[: max(1, len(original) // 2)])
+    assert existing_install_matches_choice(install_dir, linux_host(), **kwargs) is True
+
+
+def test_the_api_latest_lookup_scans_the_pages_the_selector_scans(monkeypatch):
+    """published_at ordering: a release drafted early and published late sits on a later
+    page of a big repository, and one page would report an older marker current."""
+    seen = {}
+
+    def fake_releases(repo, max_pages = 0):
+        seen["max_pages"] = max_pages
+        return [{"tag_name": "release-2", "published_at": "2026-01-02T00:00:00Z"}]
+
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "github_releases", fake_releases)
+    assert INSTALL_LLAMA_PREBUILT._api_newest_release_tag("someone/else") == "release-2"
+    assert seen["max_pages"] == INSTALL_LLAMA_PREBUILT.DEFAULT_GITHUB_RELEASE_SCAN_MAX_PAGES
+
+
+def test_latest_on_an_older_mac_expects_the_pinned_upstream_fallback(monkeypatch):
+    """On an older Mac, latest is the pinned fallback release, so a current install takes the fast path."""
+    host = macos_host(macos_version = (15, 5))
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "_api_newest_release_tag",
+        lambda repo: pytest.fail("listed releases"),
+    )
+    monkeypatch.setattr(
+        INSTALL_LLAMA_PREBUILT,
+        "_download_host_latest_release_tag",
+        lambda repo: pytest.fail("resolved latest"),
+    )
+    marker = {"release_tag": INSTALL_LLAMA_PREBUILT._PINNED_MACOS_FALLBACK_TAG}
+    assert (
+        INSTALL_LLAMA_PREBUILT._expected_release_tag_without_plan(
+            marker, "latest", INSTALL_LLAMA_PREBUILT.UPSTREAM_REPO, "", host = host
+        )
+        == INSTALL_LLAMA_PREBUILT._PINNED_MACOS_FALLBACK_TAG
+    )
+    newer = macos_host(macos_version = (26, 0))
+    monkeypatch.setattr(INSTALL_LLAMA_PREBUILT, "_api_newest_release_tag", lambda repo: "b9999")
+    assert (
+        INSTALL_LLAMA_PREBUILT._expected_release_tag_without_plan(
+            marker, "latest", INSTALL_LLAMA_PREBUILT.UPSTREAM_REPO, "", host = newer
+        )
+        == "b9999"
+    )
+
+
+def test_a_pinned_upstream_build_expects_the_newest_fork_packaging_of_it(monkeypatch):
+    """The fork can republish a build (b9596-mix-aaa, then b9596-mix-bbb) and the selector installs
+    the newest packaging, so the marker check must ask the same question."""
+    M = INSTALL_LLAMA_PREBUILT
+    releases = [
+        {"tag_name": "b9600-mix-ccc", "published_at": "2026-03-01T00:00:00Z", "id": 3},
+        {"tag_name": "b9596-mix-bbb", "published_at": "2026-02-01T00:00:00Z", "id": 2},
+        {"tag_name": "b9596-mix-aaa", "published_at": "2026-01-01T00:00:00Z", "id": 1},
+    ]
+    monkeypatch.setattr(M, "github_releases", lambda repo, **kw: releases)
+    marker = {"tag": "b9596", "release_tag": "b9596-mix-aaa"}
+    expected = M._expected_release_tag_without_plan(marker, "b9596", M.DEFAULT_PUBLISHED_REPO, "")
+    assert expected == "b9596-mix-bbb"
+    assert expected != marker["release_tag"]
+
+    assert (
+        M._expected_release_tag_without_plan(
+            {"tag": "b9500", "release_tag": "x"}, "b9596", M.DEFAULT_PUBLISHED_REPO, ""
+        )
+        is None
+    )
+    monkeypatch.setattr(M, "github_releases", lambda repo, **kw: pytest.fail("listed upstream"))
+    assert (
+        M._expected_release_tag_without_plan(
+            {"tag": "b9596", "release_tag": "b9596"}, "b9596", M.UPSTREAM_REPO, ""
+        )
+        == "b9596"
+    )
+    monkeypatch.setattr(M, "github_releases", lambda repo, **kw: pytest.fail("listed the repo"))
+    assert (
+        M._expected_release_tag_without_plan(
+            {"tag": "b9596", "release_tag": "b9596"}, "b9596", "someone/else", ""
+        )
+        == "b9596"
+    )
+    monkeypatch.setattr(
+        M,
+        "github_releases",
+        lambda repo, **kw: [
+            {"tag_name": "abc1234-mix-1", "published_at": "2026-01-01T00:00:00Z"},
+            {"tag_name": "abc1234-mix-2", "published_at": "2026-01-02T00:00:00Z"},
+        ],
+    )
+    assert (
+        M._expected_release_tag_without_plan(
+            {"tag": "abc1234", "release_tag": "abc1234-mix-1"}, "abc1234", "someone/else", ""
+        )
+        == "abc1234-mix-2"
+    )
+
+
+def test_a_moved_torch_cuda_preference_declines_the_marker_fast_path(monkeypatch):
+    """torch moving from a CUDA 12 to a CUDA 13 build leaves the GPU and driver, and so
+    the host profile, unchanged; the selector would still reorder the bundles around it."""
+    M = INSTALL_LLAMA_PREBUILT
+    from types import SimpleNamespace
+
+    host = SimpleNamespace(has_usable_nvidia = True, is_linux = True, is_windows = False)
+    monkeypatch.setattr(
+        M,
+        "detect_torch_cuda_runtime_preference",
+        lambda _host: SimpleNamespace(runtime_line = "cuda13", selection_log = []),
+    )
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda12", "cuda13"], {}))
+    monkeypatch.setattr(M, "compatible_linux_runtime_lines", lambda _h: ["cuda12", "cuda13"])
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, host) is True
+    assert M._runtime_preference_moved({"runtime_line": "cuda13"}, host) is False
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda12", "torch_runtime_preference": "cuda13"}, host
+        )
+        is False
+    )
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda13", "torch_runtime_preference": "cuda12"}, host
+        )
+        is True
+    )
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda12", "torch_runtime_preference": None}, host
+        )
+        is True
+    )
+    monkeypatch.setattr(
+        M,
+        "detect_torch_cuda_runtime_preference",
+        lambda _host: SimpleNamespace(runtime_line = None, selection_log = []),
+    )
+    monkeypatch.setattr(M, "_host_is_blackwell", lambda _h: False)
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda13", "cuda12"], {}))
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda12", "torch_runtime_preference": "cuda12"}, host
+        )
+        is True
+    )
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda13", "torch_runtime_preference": "cuda12"}, host
+        )
+        is False
+    )
+    monkeypatch.setattr(M, "_host_is_blackwell", lambda _h: True)
+    assert (
+        M._runtime_preference_moved(
+            {"runtime_line": "cuda12", "torch_runtime_preference": "cuda12"}, host
+        )
+        is False
+    )
+    monkeypatch.setattr(M, "_host_is_blackwell", lambda _h: False)
+    monkeypatch.setattr(
+        M,
+        "detect_torch_cuda_runtime_preference",
+        lambda _host: SimpleNamespace(runtime_line = "cuda13", selection_log = []),
+    )
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda12"], {}))
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, host) is False
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda12", "cuda13"], {}))
+    monkeypatch.setattr(M, "compatible_linux_runtime_lines", lambda _h: ["cuda12"])
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, host) is False
+    monkeypatch.setattr(M, "compatible_linux_runtime_lines", lambda _h: ["cuda12", "cuda13"])
+    windows = SimpleNamespace(has_usable_nvidia = True, is_linux = False, is_windows = True)
+    monkeypatch.setattr(M, "detected_windows_runtime_lines", lambda: ([], {}))
+    monkeypatch.setattr(M, "compatible_windows_runtime_lines", lambda _h: ["cuda12", "cuda13"])
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, windows) is True
+    monkeypatch.setattr(M, "compatible_windows_runtime_lines", lambda _h: ["cuda12"])
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, windows) is False
+    assert M._runtime_preference_moved({"runtime_line": "vulkan"}, host) is False
+    monkeypatch.setattr(
+        M,
+        "detect_torch_cuda_runtime_preference",
+        lambda _host: SimpleNamespace(runtime_line = None, selection_log = []),
+    )
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, host) is False
+    cpu_host = SimpleNamespace(has_usable_nvidia = False, is_linux = True, is_windows = False)
+    assert M._runtime_preference_moved({"runtime_line": "cuda12"}, cpu_host) is False
+
+
+def test_the_host_profile_carries_the_cuda_runtimes_on_disk(monkeypatch):
+    """CUDA selectors order bundles by the runtimes on disk too; a runtime that appeared since
+    install changes selection with GPU and driver unchanged, so the profile must carry it."""
+    M = INSTALL_LLAMA_PREBUILT
+    host = linux_host(compute_caps = ["8.9"], has_physical_nvidia = True, has_usable_nvidia = True)
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda12"], {}))
+    before = M.host_profile(host)
+    assert before["cuda_runtime_lines"] == ["cuda12"]
+    monkeypatch.setattr(M, "detected_linux_runtime_lines", lambda: (["cuda13", "cuda12"], {}))
+    after = M.host_profile(host)
+    assert after["cuda_runtime_lines"] == ["cuda12", "cuda13"]
+    assert before != after
+    cpu = linux_host(has_physical_nvidia = False, has_usable_nvidia = False)
+    assert M.host_profile(cpu)["cuda_runtime_lines"] is None
+
+
+def test_the_host_profile_records_the_rocm_runtime_the_upstream_selector_reads(monkeypatch):
+    """resolve_upstream_asset_choice picks among ROCm 6.4 and 7.2 assets by the runtime's
+    major.minor; a profile without it kept the old asset current across a ROCm move."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    M = INSTALL_LLAMA_PREBUILT
+    host = linux_host()
+    try:
+        rocm_host = dataclasses.replace(host, has_rocm = True)
+    except TypeError:
+        rocm_host = SimpleNamespace(
+            **{k: getattr(host, k) for k in dir(host) if not k.startswith("_")}
+        )
+        rocm_host.has_rocm = True
+    monkeypatch.setattr(M, "_detect_host_rocm_version", lambda: (6, 4))
+    assert M.host_profile(rocm_host)["rocm_runtime"] == [6, 4]
+    monkeypatch.setattr(M, "_detect_host_rocm_version", lambda: (7, 2))
+    assert M.host_profile(rocm_host)["rocm_runtime"] == [7, 2]
+    monkeypatch.setattr(M, "_detect_host_rocm_version", lambda: None)
+    assert M.host_profile(rocm_host)["rocm_runtime"] is None
+    monkeypatch.setattr(M, "_detect_host_rocm_version", lambda: pytest.fail("probed the runtime"))
+    assert M.host_profile(host)["rocm_runtime"] is None
+
+
+def test_the_marker_fast_path_accepts_a_recorded_macos_walk_back():
+    """A recorded macOS walk-back satisfies the check, but a release newer than the record does not."""
+    met = INSTALL_LLAMA_PREBUILT._release_expectation_met
+    marker = {"release_tag": "r1", "walked_back_from": "r2", "walked_back_on_macos": "14.7"}
+    mac = macos_host(macos_version = (14, 7))
+    assert met(marker, "r1", mac) is True
+    assert met(marker, "r2", mac) is True
+    assert met(marker, "r3", mac) is False
+    assert met(marker, None, mac) is False
+    assert met(marker, "r2", macos_host(macos_version = (15, 0))) is False
+    assert met(marker, "r2", macos_host(macos_version = None)) is False
+    assert met(marker, "r2", linux_host()) is False
+    assert met({"release_tag": "r1"}, "r2", mac) is False
+    assert met({"release_tag": "r1", "walked_back_from": "r2"}, "r2", mac) is False
+    assert (
+        met({"release_tag": "r1", "walked_back_from": "", "walked_back_on_macos": "14.7"}, "", mac)
+        is False
+    )
+
+
+def test_the_planner_records_the_newest_release_a_mac_walked_past(monkeypatch):
+    module = INSTALL_LLAMA_PREBUILT
+    bundles = [
+        module.PublishedReleaseBundle(
+            repo = "unslothai/llama.cpp", release_tag = "r2", upstream_tag = "b9002"
+        ),
+        module.PublishedReleaseBundle(
+            repo = "unslothai/llama.cpp", release_tag = "r1", upstream_tag = "b9001"
+        ),
+    ]
+    monkeypatch.setattr(
+        module,
+        "iter_resolved_published_releases",
+        lambda *args, **kwargs: [
+            module.ResolvedPublishedRelease(
+                bundle = bundle,
+                checksums = release_checksums(
+                    release_tag = bundle.release_tag, upstream_tag = bundle.upstream_tag
+                ),
+            )
+            for bundle in bundles
+        ],
+    )
+
+    def choose(host, resolved_tag, bundle, checksums):
+        if bundle.release_tag == "r2":
+            raise module.PrebuiltFallback("macOS 15.0 or newer required")
+        return [types.SimpleNamespace(selection_log = [])]
+
+    monkeypatch.setattr(module, "resolve_release_asset_choice", choose)
+    host = macos_host(macos_version = (14, 7))
+    _, plans = module._fork_manifest_release_plans("latest", host, "unslothai/llama.cpp", "")
+    assert [plan.release_tag for plan in plans] == ["r1"]
+    assert plans[0].walk_back == module._core.WalkBack(release_tag = "r2", macos_version = "14.7")
+
+    monkeypatch.setattr(
+        module,
+        "resolve_release_asset_choice",
+        lambda *args, **kwargs: [types.SimpleNamespace(selection_log = [])],
+    )
+    _, plans = module._fork_manifest_release_plans("latest", host, "unslothai/llama.cpp", "")
+    assert plans[0].release_tag == "r2"
+    assert plans[0].walk_back is None
+
+
+def test_a_late_rocm_listing_failure_keeps_the_vulkan_plan(monkeypatch):
+    module = INSTALL_LLAMA_PREBUILT
+    vulkan = release_plan([asset_choice(install_kind = "linux-vulkan")], release_checksums())
+
+    def rocm_plans():
+        yield vulkan
+        raise urllib.error.URLError("CDN down, API timed out")
+
+    monkeypatch.setattr(
+        module,
+        "resolve_simple_install_release_plans",
+        lambda *args: ("latest", module.LazyReleasePlans(rocm_plans())),
+    )
+    kept = module._with_rocm_behind_vulkan([vulkan], "latest", linux_host(), "", "")
+    assert [plan.release_tag for plan in kept] == [vulkan.release_tag]
+
+
+def test_a_reused_marker_takes_the_walk_back_this_run_made():
+    """sync_marker_selection: a kept install on a Mac gains the walk-back record a
+    marker written before it existed lacks (both keys), and a plan that no longer
+    walks back retires a stale one."""
+    choice = asset_choice(
+        name = "llama-b9001-bin-macos-arm64.tar.gz", tag = "r1", source_label = "published"
+    )
+    walk_back = INSTALL_LLAMA_PREBUILT._core.WalkBack(release_tag = "r2", macos_version = "14.7")
+
+    def patch(marker, walk_back):
+        return INSTALL_LLAMA_PREBUILT._marker_selection_patch(
+            marker,
+            choice = choice,
+            backend_request = None,
+            persist_force_cpu = False,
+            persist_llama_backend = None,
+            ggml_tree = None,
+            rocm_gfx = None,
+            walk_back = walk_back,
+        )
+
+    marker = {"release_tag": "r1", "runtime_sha256": None}
+    gained = patch(marker, walk_back)
+    assert gained["walked_back_from"] == "r2" and gained["walked_back_on_macos"] == "14.7"
+    recorded = {**marker, **walk_back.marker_fields()}
+    assert not set(patch(recorded, walk_back)) & {"walked_back_from", "walked_back_on_macos"}
+    keys = {"walked_back_from", "walked_back_on_macos"}
+
+    def walk_back_part(result):
+        return {key: value for key, value in result.items() if key in keys}
+
+    assert walk_back_part(patch({**marker, "walked_back_from": "r2"}, walk_back)) == {
+        "walked_back_on_macos": "14.7"
+    }
+    upgraded = INSTALL_LLAMA_PREBUILT._core.WalkBack(release_tag = "r2", macos_version = "15.0")
+    assert walk_back_part(patch(recorded, upgraded)) == {"walked_back_on_macos": "15.0"}
+    assert not set(patch(marker, None)) & {"walked_back_from", "walked_back_on_macos"}
+    retired = patch(recorded, None)
+    assert retired["walked_back_from"] is None and retired["walked_back_on_macos"] is None
+
+
+# A published bundle can ship without the DiffusionGemma visual-server (b12540's macOS
+# bundles do). Re-extracting that same bundle never backfills it, so without a record
+# every update re-downloaded and re-validated a complete install.
+_NO_VS_MAC = "llama-b12540-mix-c4017f9-bin-macos-arm64.tar.gz"
+
+
+def _bundle_only(choice: AssetChoice, *extra: tuple[str, str, tuple[str, str]]):
+    return release_checksums((choice.name, choice.expected_sha256, PREBUILT), *extra)
+
+
+def _published_mac_choice(name: str = _NO_VS_MAC) -> AssetChoice:
+    return asset_choice(name = name, install_kind = "macos-arm64", source_label = "published")
+
+
+def _write_published_marker(install_dir: Path, asset: str, **extra) -> Path:
+    M = INSTALL_LLAMA_PREBUILT
+    install_dir.mkdir(parents = True, exist_ok = True)
+    marker = {
+        "asset": asset,
+        "source": "published",
+        "backend": M.backend_for_install_kind("macos-arm64"),
+        **extra,
+    }
+    path = install_dir / "UNSLOTH_PREBUILT_INFO.json"
+    path.write_text(json.dumps(marker), encoding = "utf-8")
+    return path
+
+
+def test_a_bundle_without_the_visual_server_is_recorded_and_stops_the_backfill(
+    tmp_path: Path,
+) -> None:
+    M = INSTALL_LLAMA_PREBUILT
+    host = macos_host()
+    choice = _published_mac_choice()
+    install_dir = tmp_path / "llama.cpp"
+    marker_path = _write_published_marker(install_dir, choice.name)
+
+    # No record yet: an install that predates the copy allowlist still gets its one backfill.
+    assert M.diffusion_visual_server_backfill_needed(install_dir, host, choice) is True
+    marker = json.loads(marker_path.read_text(encoding = "utf-8"))
+    assert M._diffusion_visual_server_missing_for_marker(install_dir, host, marker) is True
+
+    M.record_visual_server_absence(install_dir, host, choice, _bundle_only(choice))
+    marker = json.loads(marker_path.read_text(encoding = "utf-8"))
+    assert marker[M.MARKER_VISUAL_SERVER_ABSENT] == choice.name
+    assert M.diffusion_visual_server_backfill_needed(install_dir, host, choice) is False
+    assert M._diffusion_visual_server_missing_for_marker(install_dir, host, marker) is False
+
+    # A later bundle is a different asset, so the record does not hide its backfill.
+    newer = _published_mac_choice("llama-b12600-mix-0000000-bin-macos-arm64.tar.gz")
+    assert M.diffusion_visual_server_backfill_needed(install_dir, host, newer) is True
+    marker["asset"] = newer.name
+    assert M._diffusion_visual_server_missing_for_marker(install_dir, host, marker) is True
+
+
+def test_a_complete_install_is_never_marked_as_missing_the_visual_server(tmp_path: Path) -> None:
+    M = INSTALL_LLAMA_PREBUILT
+    host = macos_host()
+    choice = _published_mac_choice()
+    install_dir = tmp_path / "llama.cpp"
+    marker_path = _write_published_marker(install_dir, choice.name)
+    binary = install_dir / "build" / "bin" / "llama-diffusion-gemma-visual-server"
+    binary.parent.mkdir(parents = True)
+    binary.write_bytes(b"bin\n")
+    before = marker_path.read_bytes()
+
+    M.record_visual_server_absence(install_dir, host, choice, _bundle_only(choice))
+    # A marker naming another asset is not this bundle's record either.
+    other = _published_mac_choice("other.tar.gz")
+    M.record_visual_server_absence(install_dir, host, other, _bundle_only(other))
+
+    assert marker_path.read_bytes() == before
+
+
+def test_a_release_with_a_standalone_visual_server_keeps_its_retry_path(tmp_path: Path) -> None:
+    """A failed fetch of an approved standalone visual-server is transient: recording the
+    absence would stop the next update's backfill, which is what retries that fetch."""
+    M = INSTALL_LLAMA_PREBUILT
+    host = macos_host()
+    choice = _published_mac_choice()
+    install_dir = tmp_path / "llama.cpp"
+    marker_path = _write_published_marker(install_dir, choice.name)
+    before = marker_path.read_bytes()
+    standalone = ("llama-diffusion-gemma-visual-server-macos-arm64", "c" * 64, PREBUILT)
+
+    M.record_visual_server_absence(install_dir, host, choice, _bundle_only(choice, standalone))
+
+    assert marker_path.read_bytes() == before
+    assert M.diffusion_visual_server_backfill_needed(install_dir, host, choice) is True
+    # The Windows twin of a standalone artifact does not count for this macOS host.
+    windows_only = (standalone[0] + ".exe", "c" * 64, PREBUILT)
+    M.record_visual_server_absence(install_dir, host, choice, _bundle_only(choice, windows_only))
+    assert (
+        json.loads(marker_path.read_text(encoding = "utf-8"))[M.MARKER_VISUAL_SERVER_ABSENT]
+        == choice.name
+    )
+
+
+def test_a_second_update_on_a_bundle_without_the_visual_server_downloads_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """First install records the absence, so the second update takes the already-matches skip."""
+    M = INSTALL_LLAMA_PREBUILT
+    host = macos_host()
+    choice = _published_mac_choice()
+    install_dir = tmp_path / "llama.cpp"
+    release_plan = M.InstallReleasePlan(
+        requested_tag = "latest",
+        llama_tag = "b12540",
+        release_tag = "b12540-mix-c4017f9",
+        attempts = [choice],
+        approved_checksums = release_checksums((choice.name, choice.expected_sha256, PREBUILT)),
+    )
+    route = types.SimpleNamespace(
+        host = host, backend = "auto", published_repo = "unslothai/llama.cpp", published_release_tag = ""
+    )
+    monkeypatch.setattr(M, "route_backend_request", lambda **_k: route)
+    monkeypatch.setattr(M, "existing_install_current_without_plan", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        M,
+        "select_backend_install",
+        lambda **_k: M.BackendSelection(
+            backend = "auto",
+            host = host,
+            published_repo = "unslothai/llama.cpp",
+            published_release_tag = "",
+            requested_tag = "latest",
+            release_plans = [release_plan],
+            persist_llama_backend = None,
+            persist_rocm_gfx = None,
+        ),
+    )
+    monkeypatch.setattr(M, "existing_install_matches_plan", lambda d, *_a, **_k: d.is_dir())
+    monkeypatch.setattr(M, "existing_install_matches_choice", lambda *_a, **_k: False)
+    monkeypatch.setattr(M, "sync_marker_selection", lambda *_a, **_k: None)
+    monkeypatch.setattr(M, "ensure_fit_params_executable", lambda *_a, **_k: None)
+    monkeypatch.setattr(M, "resolve_validation_model", lambda probe: probe)
+    monkeypatch.setattr(M, "ensure_converter_scripts", lambda *_a, **_k: None)
+    monkeypatch.setattr(M, "ensure_diffusion_visual_server", lambda *_a, **_k: None)
+    installs: list[str] = []
+
+    def fake_validate(attempts, _host, _install_dir, work_dir, *_a, **_k):
+        installs.append(attempts[0].name)
+        staging = work_dir / "staged"
+        _write_published_marker(staging, attempts[0].name)
+        return attempts[0], staging, False
+
+    monkeypatch.setattr(M, "validate_prebuilt_attempts", fake_validate)
+    monkeypatch.setattr(
+        M,
+        "activate_install_tree",
+        lambda staging, target, _h: shutil.move(str(staging), str(target)),
+    )
+
+    M.install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
+    assert installs == [choice.name]
+    M.install_prebuilt(install_dir, "latest", "unslothai/llama.cpp", "")
+    assert installs == [
+        choice.name
+    ], "the second update re-extracted a bundle that has no visual-server"

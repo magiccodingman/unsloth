@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-import { isTauri } from "@/lib/api-base";
+import { reportDownloadsActive } from "@/lib/downloads-activity";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { INVENTORY_HINT_KIND } from "../inventory/constants";
@@ -28,7 +28,10 @@ import {
   type DownloadManagerState,
   type JobListeners,
   type ManagedDownload,
+  downloadInventoryHintKind,
+  scopedDownloadInventoryKind,
 } from "./download-manager-types";
+import { presentationForExpectedBytesUpdate } from "./download-presentation";
 import {
   clearRuntimeTimer,
   pruneSuppressedCompletedInventoryHints as pruneRuntimeSuppressedHints,
@@ -37,8 +40,7 @@ import {
 } from "./runtime-registry";
 
 const PERSIST_KEY = "unsloth.studio.downloads";
-// 2 is the first version whose records can say whether their byte counters were measured.
-// Below it, an absent marker is not evidence of anything, so the migration decides.
+// Below version 2 an absent measuredTransfer is not evidence, so the migration decides.
 const PERSIST_VERSION = 2;
 const MEASURED_TRANSFER_VERSION = 2;
 const PERSIST_THROTTLE_MS = 1_000;
@@ -53,6 +55,58 @@ function finiteNumber(value: unknown, fallback: number): number {
 
 function nonNegativeNumber(value: unknown, fallback = 0): number {
   return Math.max(0, finiteNumber(value, fallback));
+}
+
+function presentationOfPersisted(value: Record<string, unknown>) {
+  if (!isRecord(value.presentation)) return {};
+  const { label, filename, expectedBytes, cachedPlanPrefixBytes } =
+    value.presentation;
+  if (
+    typeof label !== "string" ||
+    !label.trim() ||
+    typeof filename !== "string" ||
+    !filename.trim() ||
+    typeof expectedBytes !== "number" ||
+    !Number.isFinite(expectedBytes) ||
+    expectedBytes <= 0
+  ) {
+    return {};
+  }
+  return {
+    presentation: {
+      label: label.trim(),
+      filename: filename.trim(),
+      expectedBytes,
+      ...(typeof cachedPlanPrefixBytes === "number" &&
+      Number.isFinite(cachedPlanPrefixBytes) &&
+      cachedPlanPrefixBytes >= 0
+        ? { cachedPlanPrefixBytes }
+        : {}),
+    },
+  };
+}
+
+/** Legacy records lack the kind; `scopedFiles` classifies scoped GGUF downloads, as startJob does. */
+function inventoryKindOfPersisted(
+  value: Record<string, unknown>,
+  variant: string | null,
+): { inventoryKind?: Exclude<InventoryHint["kind"], "dataset"> } {
+  if (
+    value.inventoryKind === INVENTORY_HINT_KIND.MODEL ||
+    value.inventoryKind === INVENTORY_HINT_KIND.GGUF
+  ) {
+    return { inventoryKind: value.inventoryKind };
+  }
+  if (
+    variant?.startsWith("@") &&
+    Array.isArray(value.scopedFiles) &&
+    value.scopedFiles.every((file) => typeof file === "string")
+  ) {
+    return {
+      inventoryKind: scopedDownloadInventoryKind(value.scopedFiles as string[]),
+    };
+  }
+  return {};
 }
 
 function sanitizePersistedJob(
@@ -77,6 +131,7 @@ function sanitizePersistedJob(
     completedBytes: nonNegativeNumber(value.completedBytes),
     completeOnDisk: false,
     expectedBytes: nonNegativeNumber(value.expectedBytes),
+    ...presentationOfPersisted(value),
     fraction: Math.min(Math.max(finiteNumber(value.fraction, 0), 0), 1),
     bytesPerSec: 0,
     etaSeconds: 0,
@@ -85,6 +140,9 @@ function sanitizePersistedJob(
     ...(Number.isSafeInteger(value.serverGeneration)
       ? { serverGeneration: Number(value.serverGeneration) }
       : {}),
+    ...(Number.isSafeInteger(value.serverAttempt)
+      ? { serverAttempt: Number(value.serverAttempt) }
+      : {}),
     ...(Array.isArray(value.scopedFiles) &&
     value.scopedFiles.every((f) => typeof f === "string")
       ? { scopedFiles: value.scopedFiles as string[] }
@@ -92,14 +150,9 @@ function sanitizePersistedJob(
     ...(typeof value.checkpoint === "boolean"
       ? { checkpoint: value.checkpoint }
       : {}),
-    // A held reading survives the reload that carried it: dropping the flag restores the stale
-    // downloadedBytes with the guard reading undefined (so, measured), which is the "0 B left"
-    // the guard exists to stop.
-    //
-    // Absent means "never polled" only for a record written since the field existed. Below that
-    // version a job that HAD polled says nothing either way, so a legacy record already carrying
-    // counters is read as held. It costs one poll of an untightened remainder; believing it
-    // costs the "0 B left" this whole marker is for.
+    ...inventoryKindOfPersisted(value, variant),
+    // A held reading must survive reload or the stale bytes read as measured ("0 B left").
+    // A legacy record already carrying counters is read as held.
     ...(typeof value.measuredTransfer === "boolean"
       ? { measuredTransfer: value.measuredTransfer }
       : legacy && nonNegativeNumber(value.downloadedBytes) > 0
@@ -110,6 +163,15 @@ function sanitizePersistedJob(
       : {}),
     ...(isResolvedTransport(value.cancelTransport)
       ? { cancelTransport: value.cancelTransport }
+      : {}),
+    ...(typeof value.downloadDir === "string" || value.downloadDir === null
+      ? { downloadDir: value.downloadDir }
+      : {}),
+    ...(typeof value.updateCachePath === "string" && value.updateCachePath
+      ? { updateCachePath: value.updateCachePath }
+      : {}),
+    ...(typeof value.engramPrecision === "string" && value.engramPrecision
+      ? { engramPrecision: value.engramPrecision }
       : {}),
   };
 }
@@ -144,30 +206,38 @@ function toPersistedJob(
     downloadedBytes: job.downloadedBytes,
     completedBytes: job.completedBytes,
     expectedBytes: job.expectedBytes,
+    ...(job.presentation !== undefined
+      ? { presentation: job.presentation }
+      : {}),
     fraction: job.fraction,
     error: job.error,
     startedAt: job.startedAt,
     ...(job.serverGeneration !== undefined
       ? { serverGeneration: job.serverGeneration }
       : {}),
+    ...(job.serverAttempt !== undefined
+      ? { serverAttempt: job.serverAttempt }
+      : {}),
     ...(job.scopedFiles !== undefined ? { scopedFiles: job.scopedFiles } : {}),
     ...(job.checkpoint !== undefined ? { checkpoint: job.checkpoint } : {}),
+    ...(job.inventoryKind !== undefined
+      ? { inventoryKind: job.inventoryKind }
+      : {}),
     ...(job.measuredTransfer !== undefined
       ? { measuredTransfer: job.measuredTransfer }
       : {}),
     ...(job.transport !== undefined ? { transport: job.transport } : {}),
-    // Alongside the transport, never instead of it: a fallback run reads as
-    // plain HTTP without this and the reloaded card offers Pause for a stop
-    // that leaves a restart-only partial.
+    // Alongside the transport: a fallback run would otherwise reload offering Pause for a restart-only stop.
     ...(job.cancelTransport !== undefined
       ? { cancelTransport: job.cancelTransport }
       : {}),
+    ...(job.downloadDir !== undefined ? { downloadDir: job.downloadDir } : {}),
+    ...(job.updateCachePath ? { updateCachePath: job.updateCachePath } : {}),
+    ...(job.engramPrecision ? { engramPrecision: job.engramPrecision } : {}),
   };
 }
 
-// Mirrors the backend's normalize_repo_key (strip().lower()) so two casings of
-// one repo share a key (else duplicate jobs / mismatched listeners). Keys only;
-// `repoId` keeps original casing for display and API calls.
+// Mirrors the backend's normalize_repo_key (strip().lower()); `repoId` keeps its casing for display.
 function normalizeRepoIdentity(repoId: string): string {
   return repoId.trim().toLowerCase();
 }
@@ -190,24 +260,17 @@ export function jobKeyOf(
   return variantKey ? `${base}#${variantKey}` : base;
 }
 
-function completedInventoryHintKind(
-  kind: DownloadKind,
-  variant: string | null,
-): InventoryHint["kind"] {
-  return kind === DOWNLOAD_KIND.DATASET
-    ? INVENTORY_HINT_KIND.DATASET
-    : variant
-      ? INVENTORY_HINT_KIND.GGUF
-      : INVENTORY_HINT_KIND.MODEL;
-}
-
 function liveCompletedInventoryHintKeys(): Set<string> {
   const keys = new Set<string>();
   for (const job of Object.values(getState().jobs)) {
     if (job.state !== "complete") continue;
     keys.add(
       inventoryHintKey(
-        completedInventoryHintKind(job.kind, job.variant),
+        downloadInventoryHintKind(
+          job.kind,
+          job.variant,
+          job.inventoryKind,
+        ),
         job.repoId,
       ),
     );
@@ -220,11 +283,13 @@ function collectCompletedInventoryHints(
 ): InventoryHint[] {
   return Object.values(jobs).flatMap((job) => {
     if (job.state !== "complete") return [];
-    // A dictation download is not a chat model arriving. A custom Whisper repo
-    // is only hidden once the backend has scanned its config, so an optimistic
-    // hint would surface it in the chat inventory for the hint's whole TTL.
+    // A dictation download is not a chat model arriving.
     if (job.external) return [];
-    const kind = completedInventoryHintKind(job.kind, job.variant);
+    const kind = downloadInventoryHintKind(
+      job.kind,
+      job.variant,
+      job.inventoryKind,
+    );
     if (
       runtimeRegistry.suppressedCompletedInventoryHints.has(
         inventoryHintKey(kind, job.repoId),
@@ -282,7 +347,6 @@ export const useDownloadManagerStore = create<DownloadManagerState>()(
     partialize: (state) => ({
       jobs: Object.fromEntries(
         Object.entries(state.jobs)
-          // External jobs have no hub job to resume into, so they are not saved.
           .filter(([, job]) => !job.external && ACTIVE_STATES.has(job.state))
           .map(([key, job]) => [key, toPersistedJob(job)] as const),
       ),
@@ -294,38 +358,17 @@ export const useDownloadManagerStore = create<DownloadManagerState>()(
 export const setState = useDownloadManagerStore.setState;
 export const getState = useDownloadManagerStore.getState;
 
-/**
- * Downloads run in the backend, which the quit path reaps, but only this store knows they
- * are in flight. A Tauri quit never fires beforeunload, so mirror it to Rust to ask first.
- */
 export function hasActiveDownloadJob(
   jobs: Record<string, ManagedDownload>,
 ): boolean {
-  // External jobs count too, unlike in `partialize`: their STT sidecars are reached
-  // through the backend, so a quit kills those transfers as well.
+  // External jobs count too, unlike in `partialize`: quitting kills their backend STT transfers.
   return Object.values(jobs).some((job) => ACTIVE_STATES.has(job.state));
 }
 
-function publishDownloadsActive(active: boolean): void {
-  if (!isTauri) return;
-  void import("@tauri-apps/api/core")
-    .then(({ invoke }) =>
-      invoke("set_renderer_activity", { kind: "downloads", active }),
-    )
-    .catch(() => {});
-}
-
-// Transitions only: the poll loop patches progress several times a second.
-let lastPublishedDownloadsActive: boolean | null = null;
-
 function syncDownloadsActivity(state: DownloadManagerState): void {
-  const active = hasActiveDownloadJob(state.jobs);
-  if (active === lastPublishedDownloadsActive) return;
-  lastPublishedDownloadsActive = active;
-  publishDownloadsActive(active);
+  reportDownloadsActive("hub", hasActiveDownloadJob(state.jobs));
 }
 
-// Once for whatever the persisted state restored, then on every change.
 syncDownloadsActivity(getState());
 useDownloadManagerStore.subscribe(syncDownloadsActivity);
 
@@ -369,6 +412,32 @@ export function findActiveJobForRepo(
   return selected;
 }
 
+export function findActiveScopedJobForRepo(
+  jobs: Record<string, ManagedDownload>,
+  kind: DownloadKind,
+  repoId: string,
+  inventoryKind?: "model" | "gguf",
+): ManagedDownload | null {
+  let selected: ManagedDownload | null = null;
+  const repoIdentity = normalizeRepoIdentity(repoId);
+  for (const job of Object.values(jobs)) {
+    if (job.kind !== kind || normalizeRepoIdentity(job.repoId) !== repoIdentity)
+      continue;
+    if (!job.variant?.startsWith("@")) continue;
+    if (
+      inventoryKind &&
+      downloadInventoryHintKind(job.kind, job.variant, job.inventoryKind) !==
+        inventoryKind
+    )
+      continue;
+    if (!ACTIVE_STATES.has(job.state)) continue;
+    if (isPreferredRepoActiveJob(job, selected)) {
+      selected = job;
+    }
+  }
+  return selected;
+}
+
 function hasRuntimePeerForRepo(
   kind: DownloadKind,
   repoId: string,
@@ -383,9 +452,6 @@ function hasRuntimePeerForRepo(
   return false;
 }
 
-// Shared rule for what blocks a fresh GGUF variant start. Peer guard passes
-// includeOwnRuntime:false (runs after this start made its own runtime);
-// requestStart passes both true (runs before any runtime or job exists).
 export function hasVariantRepoActivity(
   kind: DownloadKind,
   repoId: string,
@@ -436,7 +502,11 @@ export function patchJob(key: string, patch: Partial<ManagedDownload>): void {
   ) {
     runtimeRegistry.suppressedCompletedInventoryHints.delete(
       inventoryHintKey(
-        completedInventoryHintKind(previousJob.kind, previousJob.variant),
+        downloadInventoryHintKind(
+          previousJob.kind,
+          previousJob.variant,
+          previousJob.inventoryKind,
+        ),
         previousJob.repoId,
       ),
     );
@@ -476,14 +546,18 @@ export function putJob(job: ManagedDownload): void {
   runtimeRegistry.clearRemovalTimer(job.key);
   if (!job.external) {
     forgetObservedInventoryHint(
-      completedInventoryHintKind(job.kind, job.variant),
+      downloadInventoryHintKind(job.kind, job.variant, job.inventoryKind),
       job.repoId,
     );
   }
   const suppressionChanged =
     runtimeRegistry.suppressedCompletedInventoryHints.delete(
       inventoryHintKey(
-        completedInventoryHintKind(job.kind, job.variant),
+        downloadInventoryHintKind(
+          job.kind,
+          job.variant,
+          job.inventoryKind,
+        ),
         job.repoId,
       ),
     );
@@ -546,6 +620,20 @@ export function scheduleRemoval(key: string, delayMs: number): void {
   runtimeRegistry.removalTimers.set(key, timer);
 }
 
+export function scheduleRetention(key: string, delayMs: number): void {
+  const existing = runtimeRegistry.removalTimers.get(key);
+  if (existing != null) clearRuntimeTimer(existing);
+  const startedAt = getState().jobs[key]?.startedAt;
+  const timer = window.setTimeout(() => {
+    runtimeRegistry.removalTimers.delete(key);
+    const job = getState().jobs[key];
+    if (job?.startedAt === startedAt && job.state === "error") {
+      patchJob(key, { retained: true });
+    }
+  }, delayMs);
+  runtimeRegistry.removalTimers.set(key, timer);
+}
+
 export function selectActiveJob(
   state: DownloadManagerState,
   kind: DownloadKind,
@@ -580,7 +668,9 @@ export function discardDeletedInventoryHints(
     if (
       job.state === "complete" &&
       normalizeRepoIdentity(job.repoId) === repoIdentity &&
-      kinds.includes(completedInventoryHintKind(job.kind, job.variant))
+      kinds.includes(
+        downloadInventoryHintKind(job.kind, job.variant, job.inventoryKind),
+      )
     ) {
       removeJob(job.key);
     }
@@ -591,13 +681,31 @@ export function discardDeletedModelInventoryHints(
   repoId: string,
   variant?: string,
 ): void {
-  if (!variant) {
+  const repoKey = repoKeyOf(DOWNLOAD_KIND.MODEL, repoId);
+  const jobKey = variant ? jobKeyOf(DOWNLOAD_KIND.MODEL, repoId, variant) : null;
+  const deleted = (key: string) =>
+    key === jobKey || (!jobKey && (key === repoKey || key.startsWith(`${repoKey}#`)));
+  for (const key of Array.from(runtimeRegistry.updateTargets.keys())) {
+    if (deleted(key)) runtimeRegistry.updateTargets.delete(key);
+  }
+  for (const stale of Object.values(getState().jobs)) {
+    if (stale.updateCachePath && deleted(stale.key) && !ACTIVE_STATES.has(stale.state)) {
+      patchJob(stale.key, { updateCachePath: undefined });
+    }
+  }
+  if (!variant || !jobKey) {
     discardDeletedInventoryHints(repoId, ["model", "gguf"]);
     return;
   }
-  discardPendingInventoryHint("gguf", repoId);
-  clearCompletedInventoryHint({ kind: "gguf", repoId });
-  const job = getState().jobs[jobKeyOf(DOWNLOAD_KIND.MODEL, repoId, variant)];
+  const job = getState().jobs[jobKey];
+  // Use the shared classifier: hardcoding "gguf" leaves a scoped model download's hint behind.
+  const kind = downloadInventoryHintKind(
+    DOWNLOAD_KIND.MODEL,
+    variant,
+    job?.inventoryKind,
+  );
+  discardPendingInventoryHint(kind, repoId);
+  clearCompletedInventoryHint({ kind, repoId });
   if (job?.state === "complete") {
     removeJob(job.key);
   }
@@ -633,8 +741,12 @@ export function setExpectedBytesForJob(
   if (!job || job.state !== "running" || bytes <= job.expectedBytes) return;
   patchJob(job.key, {
     expectedBytes: bytes,
-    // Measured against the old, smaller total, so it is wrong the moment the
-    // total grows. The bar hides it until the next poll measures one.
+    presentation: presentationForExpectedBytesUpdate(
+      job.presentation,
+      job.expectedBytes,
+      bytes,
+    ),
+    // Measured against the old, smaller total.
     etaSeconds: 0,
     fraction:
       job.fraction > 0

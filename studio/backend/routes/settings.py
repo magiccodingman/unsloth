@@ -1,54 +1,124 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+"""Access to each /api/settings path is decided by the account, shared and owner routers"""
+
+import asyncio
 import functools
 import hashlib
 import re
 import threading
 import time
 from contextvars import ContextVar
-from typing import Any, Literal, Optional, get_args
+from typing import Annotated, Any, Literal, Optional, Union, get_args
 from urllib.parse import unquote, urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from auth.authentication import (
+    allow_ambient_hf_token,
     authenticated_via_api_key,
     get_current_credential,
     get_current_subject,
 )
 from auth.storage import rotate_preview_link_secret
+from auth import policy
+from utils.account_context import (
+    OWNER,
+    bind_account,
+    current_account,
+    is_owner_context,
+    reset_account,
+    run_as,
+)
+from hub.utils.hf_tokens import (
+    HfTokenArg,
+    cache_reads_authorized,
+    cached_read_refused,
+    hf_token_arg,
+)
 
 from routes.provider_credentials import current_credential_write, require_ui_session
 
 from storage import credential_secrets
+from core.inference.diffusion_conditioning import MAX_REQUEST_SIDE
+from core.inference.engine_specs import EngineChoice
 from core.rag.config import (
     default_gguf_repo,
     effective_gguf_repo_for_embedding_model,
 )
 from loggers import get_logger
-from utils.utils import safe_error_detail, log_and_http_error
+from utils.utils import safe_curated_detail, safe_error_detail, log_and_http_error
+from utils.device_sync_settings import (
+    MAX_BACKGROUND_IMAGE_BYTES,
+    background_image_path,
+    background_lock,
+    clear_background,
+    get_chat_background,
+    get_client_preferences,
+    save_background_adjustments,
+    save_background_image,
+    update_client_preferences,
+)
+from utils.translate_history_settings import (
+    MAX_ENTRIES as MAX_TRANSLATE_HISTORY_ENTRIES,
+    MAX_TOTAL_CHARS as MAX_TRANSLATE_HISTORY_CHARS,
+    add_translate_history,
+    clear_translate_history,
+    get_translate_history,
+    import_translate_history,
+    remove_translate_history,
+)
+from utils.onboarding_settings import (
+    account_has_history,
+    get_onboarding,
+    update_onboarding,
+)
 from utils.personalization_settings import (
     MAX_AVATAR_DATA_URL_BYTES,
     PERSONALIZATION_VERSION,
+    drop_unknown_palette,
     get_personalization,
     set_personalization,
 )
 from utils.upload_limits import (
     MAX_UPLOAD_LIMIT_MB,
     MIN_UPLOAD_LIMIT_MB,
+    audio_input_max_bytes,
     default_upload_limit_mb,
     get_upload_limit_mb,
     set_upload_limit_mb,
     upload_limit_bytes,
     upload_limit_label,
 )
+from utils.cache_inventory import CACHE_KEYS, cache_inventory, cache_breakdown, purge_caches
 from utils.xet_notice_settings import reserve_xet_notice
 from utils.chat_preferences_settings import (
     get_show_model_disclaimer,
     migrate_show_model_disclaimer,
     set_show_model_disclaimer,
+)
+from utils.ml_warmup_settings import (
+    ML_WARMUP_FEATURES,
+    MlWarmupFeature,
+    effective_ml_warmup_features,
+    get_ml_warmup_features,
+    ml_warmup_disabled_by_env,
+    set_ml_warmup_features,
 )
 from utils.helper_precache_settings import (
     DEFAULT_HELPER_PRECACHE_ENABLED,
@@ -56,12 +126,40 @@ from utils.helper_precache_settings import (
     helper_model_disabled_by_env,
     set_helper_precache_enabled,
 )
+from utils import (
+    first_token_timeout,
+    sandbox_file_size_limit,
+    sandbox_memory_limit,
+    systemone_settings,
+    tool_result_limit,
+)
+from utils import video_cpu_settings
+from utils.download_speed_limit import (
+    DownloadSpeedLimitUnavailableError,
+    get_download_speed_limit_mbps,
+    set_download_speed_limit_mbps,
+)
 from utils.download_transport_settings import (
     get_download_transport_mode,
     set_download_transport_mode,
 )
+from utils.hub_settings import (
+    HubSettings,
+    active_source,
+    claim_automatic_source,
+    get_hub_settings,
+    set_hub_settings,
+    set_hub_source,
+)
 from picker.schemas import MAX_CHAT_TEMPLATE_BYTES, chat_template_byte_length
+from utils.reasoning_budget import validate_reasoning_budget_message
 from utils.coding_agents import CODING_AGENTS, detect_installed_coding_agents
+from utils.multi_model_settings import (
+    DEFAULT_MULTI_MODEL_ENABLED,
+    DEFAULT_MULTI_MODEL_MODE,
+    get_multi_model_mode,
+    set_multi_model_mode,
+)
 from utils.model_memory_settings import (
     DEFAULT_KEEP_RESIDENT,
     DEFAULT_NO_RAM_RESERVE,
@@ -115,18 +213,38 @@ from utils.keyless_api_access import (
     get_keyless_api_access_settings,
     set_keyless_api_access,
 )
+from utils.mcp_access import (
+    UnknownMcpToolError,
+    forced_by_env,
+    owner_record as mcp_owner_record,
+    set_mcp_settings,
+)
 from utils.preview_sharing_settings import (
     DEFAULT_PREVIEW_SHARING_ENABLED,
     get_preview_sharing_enabled,
     set_preview_sharing_enabled,
+)
+from utils.managed_provider_url_settings import (
+    DEFAULT_MANAGED_PRIVATE_PROVIDER_URLS_ALLOWED,
+    get_managed_private_provider_urls_allowed,
+    private_urls_locked_by_environment,
+    set_managed_private_provider_urls_allowed,
 )
 from utils.current_date_prompt_settings import (
     DEFAULT_CURRENT_DATE_PROMPT_ENABLED,
     get_current_date_prompt_enabled,
     set_current_date_prompt_enabled,
 )
+from utils.trusted_tool_folders_settings import (
+    MAX_TRUSTED_TOOL_FOLDERS,
+    get_trusted_tool_folders,
+    set_trusted_tool_folders,
+)
 from utils.lan_access_settings import (
     lan_access_status,
+    normalize_lan_access_addresses,
+    save_lan_access_addresses,
+    save_lan_access_port,
     set_lan_access_auto_start,
     start_lan_access,
     stop_lan_access,
@@ -144,10 +262,13 @@ from utils.embedding_model_settings import (
     get_rag_embedding_model,
     get_stored_embedding_model,
     reset_rag_embedding_model,
+    set_embedding_device,
     set_rag_embedding_model,
     validate_embedding_model,
 )
+from utils.stt_device_settings import set_stt_device
 from utils.hf_cache_settings import cache_status, get_hf_cache_paths, set_hf_cache_home
+from utils.project_workspace_settings import get_projects_home_status, set_projects_home
 from utils.llama_cpp_path_settings import (
     MAX_CUSTOM_LLAMA_CPP_PATH_LENGTH,
     custom_llama_cpp_path_status,
@@ -160,7 +281,26 @@ from utils.media_generation_preset_settings import (
     upsert_media_generation_preset,
 )
 
+
+async def _require_installation_owner(current_subject: str = Depends(get_current_subject)) -> None:
+    await policy.require_owner()
+
+
+async def _shared_policy_read(current_subject: str = Depends(get_current_subject)):
+    marker = None
+    if not current_account().is_owner:
+        marker = bind_account(OWNER)
+    try:
+        yield
+    finally:
+        if marker is not None:
+            reset_account(marker)
+
+
 router = APIRouter()
+_account_settings_router = APIRouter()
+_owner_settings_router = APIRouter(dependencies = [Depends(_require_installation_owner)])
+_shared_settings_router = APIRouter(dependencies = [Depends(_shared_policy_read)])
 
 logger = get_logger(__name__)
 
@@ -172,8 +312,8 @@ class ImageGenerationPresetParams(BaseModel):
     model_config = ConfigDict(extra = "forbid")
 
     negativePrompt: str = ""
-    width: int = Field(default = 1024, ge = 256, le = 2048, multiple_of = 16)
-    height: int = Field(default = 1024, ge = 256, le = 2048, multiple_of = 16)
+    width: int = Field(default = 1024, ge = 256, le = MAX_REQUEST_SIDE, multiple_of = 16)
+    height: int = Field(default = 1024, ge = 256, le = MAX_REQUEST_SIDE, multiple_of = 16)
     steps: int = Field(default = 9, ge = 1, le = 100)
     guidance: float = Field(default = 0, ge = 0, le = 20)
     batchSize: int = Field(default = 1, ge = 1, le = 32)
@@ -193,6 +333,50 @@ class VideoGenerationPresetParams(BaseModel):
     guidance: float = Field(default = 1, ge = 0, le = 20)
     flowShift: Optional[float] = Field(default = None, gt = 0, le = 100)
     audioFlowShift: Optional[float] = Field(default = None, gt = 0, le = 100)
+    # None = the family's default rate; only families with a frame-rate picker store one.
+    fps: Optional[int] = Field(default = None, ge = 1, le = 120)
+
+
+class TrainingPresetParams(BaseModel):
+    """Image LoRA training form. Numbers carry no bounds: the form autosaves mid-edit, and
+    DiffusionTrainingStartRequest validates them on Start."""
+
+    model_config = ConfigDict(extra = "forbid")
+
+    familyName: str = Field(default = "", max_length = 80)
+    baseChoice: str = Field(default = "", max_length = 1024)
+    customBase: str = Field(default = "", max_length = 4096)
+    durationUnit: Literal["steps", "epochs"] = "steps"
+    steps: float = Field(default = 500, allow_inf_nan = False)
+    epochs: float = Field(default = 10, allow_inf_nan = False)
+    learningRate: float = Field(default = 0.0001, allow_inf_nan = False)
+    rank: float = Field(default = 16, allow_inf_nan = False)
+    resolution: float = Field(default = 768, allow_inf_nan = False)
+    batchSize: float = Field(default = 1, allow_inf_nan = False)
+    gradAccum: float = Field(default = 1, allow_inf_nan = False)
+    seed: float = Field(default = 42, allow_inf_nan = False)
+    saveSteps: float = Field(default = 0, allow_inf_nan = False)
+    sampleEvery: float = Field(default = 0, allow_inf_nan = False)
+    saveTotalLimit: float = Field(default = 2, allow_inf_nan = False)
+    lrScheduler: Literal[
+        "linear",
+        "cosine",
+        "cosine_with_restarts",
+        "polynomial",
+        "constant",
+        "constant_with_warmup",
+    ] = "constant"
+    lrWarmupSteps: float = Field(default = 0, allow_inf_nan = False)
+    gradCheckpoint: bool = True
+    bucketing: bool = True
+    randomFlip: bool = False
+    cfgDropout: float = Field(default = 0, allow_inf_nan = False)
+    loraDropout: float = Field(default = 0, allow_inf_nan = False)
+    flowShiftMode: Literal["default", "custom"] = "default"
+    flowShift: float = Field(default = 3, allow_inf_nan = False)
+    precision: Literal["bf16", "fp16", "no"] = "bf16"
+    basePrecision: Literal["nf4", "bf16", "int8", "fp8", "mxfp8", "auto"] = "auto"
+    compileTransformer: Literal["off", "on", "auto"] = "auto"
 
 
 class MediaGenerationPreset(BaseModel):
@@ -217,6 +401,10 @@ class VideoGenerationPreset(MediaGenerationPreset):
     params: VideoGenerationPresetParams
 
 
+class TrainingPreset(MediaGenerationPreset):
+    params: TrainingPresetParams
+
+
 class MediaGenerationPresetState(BaseModel):
     """A saved generation recipe and the selection that owns it.
 
@@ -238,17 +426,23 @@ class VideoGenerationPresetState(MediaGenerationPresetState):
     currentParams: VideoGenerationPresetParams = Field(default_factory = VideoGenerationPresetParams)
 
 
+class TrainingPresetState(MediaGenerationPresetState):
+    currentParams: TrainingPresetParams = Field(default_factory = TrainingPresetParams)
+
+
 class ImageGenerationPresetSettings(ImageGenerationPresetState):
-    # No cap on the read: upsert_media_generation_preset owns the limit, and refusing to
-    # report a store that somehow exceeds it would only turn a GET into a 500.
+    # No cap on read: upsert_media_generation_preset owns the limit; a cap here would 500 the GET.
     customPresets: list[ImageGenerationPreset] = Field(default_factory = list)
     saved: bool = False
 
 
 class VideoGenerationPresetSettings(VideoGenerationPresetState):
-    # No cap on the read: upsert_media_generation_preset owns the limit, and refusing to
-    # report a store that somehow exceeds it would only turn a GET into a 500.
     customPresets: list[VideoGenerationPreset] = Field(default_factory = list)
+    saved: bool = False
+
+
+class TrainingPresetSettings(TrainingPresetState):
+    customPresets: list[TrainingPreset] = Field(default_factory = list)
     saved: bool = False
 
 
@@ -260,12 +454,7 @@ def _nested_model(annotation: Any) -> Optional[type[BaseModel]]:
 
 
 def _readable(model: type[BaseModel], value: Any) -> Any:
-    """Drop what this build's schema does not define, keeping every field it does.
-
-    `extra = "forbid"` is right for a submitted payload but wrong for reading storage back: a blob
-    holding one field from a newer build would otherwise fail validation, and a stored recipe the
-    user can no longer read is worse than one missing a field this build cannot render anyway.
-    """
+    """extra=forbid suits submitted payloads, not storage: a newer build's field must not fail the read."""
     if isinstance(value, list):
         return [_readable(model, item) for item in value]
     if not isinstance(value, dict):
@@ -299,11 +488,8 @@ def _without_field_at_location(value: Any, location: tuple[Any, ...]) -> tuple[A
 def _validated_without_invalid_fields(
     schema: type[BaseModel], payload: dict
 ) -> tuple[BaseModel, list[tuple[Any, ...]]]:
-    """Validate, dropping only the fields that fail.
-
-    Resetting the whole recipe over one unreadable field would hand the client schema defaults,
-    which it then autosaves over the rest of a perfectly good stored recipe.
-    """
+    """Validate, dropping only the fields that fail. Resetting the whole recipe over one unreadable field would
+    hand the client schema defaults, which it then autosaves over the rest of a good stored recipe."""
     remaining = payload
     removed_locations = []
     while True:
@@ -347,13 +533,7 @@ def _with_value_at_location(
 
 
 def _preserve_recovered_defaults(schema: type[BaseModel], stored: dict, submitted: dict) -> dict:
-    """Do not mistake a recovery default for an edit to an unreadable stored field.
-
-    A downgraded GET omits known fields whose values this schema cannot validate, then Pydantic
-    supplies their defaults in the response. The client cannot tell those defaults from stored
-    values and echoes them in its next state write. Preserve the raw leaf only while the submitted
-    value is still the synthesized value; a real edit remains authoritative.
-    """
+    """A recovery default echoed back unchanged is not an edit: keep the raw stored leaf."""
     recovered, locations = _validated_without_invalid_fields(schema, _readable(schema, stored))
     recovered_values = recovered.model_dump()
     merged = submitted
@@ -383,15 +563,12 @@ def _get_generation_preset_settings(kind, schema):
     try:
         response = schema.model_validate(_readable(schema, stored))
     except ValidationError:
-        # A value this build cannot represent at all. Drop only what fails: one unreadable entry
-        # costs neither the rest of the list nor the state, which is validated on its own here.
+        # Drop only unreadable entries; one bad entry must not cost the rest of the list or the state.
         logger.warning("Dropping unreadable %s generation preset entries", kind)
         presets = schema.model_fields["customPresets"].annotation
         item = _nested_model(get_args(presets)[0] if get_args(presets) else presets)
         readable = []
-        # Only a list is a preset collection. Recovery exists so a store this build cannot
-        # represent still reads; iterating a scalar here would answer 500 instead, which is the
-        # one outcome it is meant to prevent. _custom_presets takes the same view on the write.
+        # Only a list counts as a preset collection; a scalar would 500 here. _custom_presets matches on write.
         raw_presets = stored.get("customPresets")
         for raw in raw_presets if isinstance(raw_presets, list) else []:
             validated = _validated_readable_model(item, raw)
@@ -403,15 +580,12 @@ def _get_generation_preset_settings(kind, schema):
         response, _ = _validated_without_invalid_fields(
             schema, {**state, "customPresets": readable}
         )
-    # Saved means the store owns the CURRENT recipe, not merely that something is stored. A blob
-    # holding named presets but no recipe -- a preset write that landed while the state write did
-    # not -- would otherwise hand back schema defaults dressed as the user's own choice, and the
-    # client suppresses the resident model's defaults for exactly as long as it believes that.
+    # Saved means the store owns the CURRENT recipe, not merely that something is stored.
     response.saved = isinstance(stored.get("currentParams"), dict)
     return response
 
 
-@router.get(
+@_account_settings_router.get(
     "/generation-presets/image",
     response_model = ImageGenerationPresetSettings,
 )
@@ -421,7 +595,7 @@ def get_image_generation_preset_settings(
     return _get_generation_preset_settings("image", ImageGenerationPresetSettings)
 
 
-@router.put("/generation-presets/image")
+@_account_settings_router.put("/generation-presets/image")
 def update_image_generation_preset_settings(
     payload: ImageGenerationPresetState, current_subject: str = Depends(get_current_subject)
 ) -> dict[str, bool]:
@@ -435,7 +609,7 @@ def update_image_generation_preset_settings(
     return {"saved": True}
 
 
-@router.get(
+@_account_settings_router.get(
     "/generation-presets/video",
     response_model = VideoGenerationPresetSettings,
 )
@@ -445,7 +619,7 @@ def get_video_generation_preset_settings(
     return _get_generation_preset_settings("video", VideoGenerationPresetSettings)
 
 
-@router.put("/generation-presets/video")
+@_account_settings_router.put("/generation-presets/video")
 def update_video_generation_preset_settings(
     payload: VideoGenerationPresetState, current_subject: str = Depends(get_current_subject)
 ) -> dict[str, bool]:
@@ -459,8 +633,33 @@ def update_video_generation_preset_settings(
     return {"saved": True}
 
 
+@_account_settings_router.get(
+    "/generation-presets/training",
+    response_model = TrainingPresetSettings,
+)
+def get_training_preset_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> TrainingPresetSettings:
+    return _get_generation_preset_settings("training", TrainingPresetSettings)
+
+
+@_account_settings_router.put("/generation-presets/training")
+def update_training_preset_settings(
+    payload: TrainingPresetState, current_subject: str = Depends(get_current_subject)
+) -> dict[str, bool]:
+    set_media_generation_preset_settings(
+        "training",
+        payload.model_dump(),
+        lambda stored, submitted: _preserve_recovered_defaults(
+            TrainingPresetState, stored, submitted
+        ),
+    )
+    return {"saved": True}
+
+
 def _upsert_custom_generation_preset(
-    kind: Literal["image", "video"], payload: ImageGenerationPreset | VideoGenerationPreset
+    kind: Literal["image", "video", "training"],
+    payload: ImageGenerationPreset | VideoGenerationPreset | TrainingPreset,
 ) -> dict[str, bool]:
     try:
         schema = type(payload)
@@ -474,23 +673,30 @@ def _upsert_custom_generation_preset(
     return {"saved": True}
 
 
-@router.put("/generation-presets/image/custom")
+@_account_settings_router.put("/generation-presets/image/custom")
 def upsert_custom_image_generation_preset(
     payload: ImageGenerationPreset, current_subject: str = Depends(get_current_subject)
 ) -> dict[str, bool]:
     return _upsert_custom_generation_preset("image", payload)
 
 
-@router.put("/generation-presets/video/custom")
+@_account_settings_router.put("/generation-presets/video/custom")
 def upsert_custom_video_generation_preset(
     payload: VideoGenerationPreset, current_subject: str = Depends(get_current_subject)
 ) -> dict[str, bool]:
     return _upsert_custom_generation_preset("video", payload)
 
 
-@router.delete("/generation-presets/{kind}/custom")
+@_account_settings_router.put("/generation-presets/training/custom")
+def upsert_custom_training_preset(
+    payload: TrainingPreset, current_subject: str = Depends(get_current_subject)
+) -> dict[str, bool]:
+    return _upsert_custom_generation_preset("training", payload)
+
+
+@_account_settings_router.delete("/generation-presets/{kind}/custom")
 def delete_custom_generation_preset(
-    kind: Literal["image", "video"],
+    kind: Literal["image", "video", "training"],
     name: str,
     current_subject: str = Depends(get_current_subject),
 ) -> dict[str, bool]:
@@ -499,6 +705,29 @@ def delete_custom_generation_preset(
         raise HTTPException(status_code = 422, detail = "Invalid preset name")
     delete_media_generation_preset(kind, name)
     return {"deleted": True}
+
+
+class MultiModelPayload(BaseModel):
+    # ``mode`` is the current shape; a bare ``enabled`` comes from an older client.
+    enabled: Optional[StrictBool] = None
+    mode: Optional[Literal["off", "fit", "always"]] = None
+
+    @model_validator(mode = "after")
+    def exactly_one(self):
+        if (self.enabled is None) == (self.mode is None):
+            raise ValueError("Send exactly one of mode or enabled.")
+        return self
+
+
+class MultiModelResponse(BaseModel):
+    enabled: bool
+    default_enabled: bool = DEFAULT_MULTI_MODEL_ENABLED
+    mode: Literal["off", "fit", "always"] = DEFAULT_MULTI_MODEL_MODE
+    default_mode: Literal["off", "fit", "always"] = DEFAULT_MULTI_MODEL_MODE
+
+
+def _multi_model_response(mode: str) -> MultiModelResponse:
+    return MultiModelResponse(enabled = mode != "off", mode = mode)
 
 
 class UploadLimitPayload(BaseModel):
@@ -512,6 +741,23 @@ class UploadLimitResponse(BaseModel):
     default_upload_size_mb: int
     min_upload_size_mb: int = MIN_UPLOAD_LIMIT_MB
     max_allowed_upload_size_mb: int = MAX_UPLOAD_LIMIT_MB
+    # Audio page upload cap; None means no cap.
+    audio_input_max_bytes: Optional[int] = None
+
+
+class ToolResultLimitPayload(BaseModel):
+    max_chars: StrictInt = Field(
+        ..., ge = tool_result_limit.MIN_MAX_CHARS, le = tool_result_limit.MAX_MAX_CHARS
+    )
+
+
+class ToolResultLimitResponse(BaseModel):
+    # The cap before a small context window lowers it.
+    max_chars: int
+    default_chars: int = tool_result_limit.DEFAULT_MAX_CHARS
+    min_chars: int = tool_result_limit.MIN_MAX_CHARS
+    max_allowed_chars: int = tool_result_limit.MAX_MAX_CHARS
+    locked_by_environment: bool = False
 
 
 class HuggingFaceTokenPayload(BaseModel):
@@ -531,7 +777,7 @@ class HuggingFaceTokenResponse(BaseModel):
     has_token: bool = False
 
 
-@router.get("/hugging-face-token", response_model = HuggingFaceTokenResponse)
+@_account_settings_router.get("/hugging-face-token", response_model = HuggingFaceTokenResponse)
 def get_hugging_face_token(
     _current_subject: str = Depends(get_current_subject),
     via_api_key: bool = Depends(authenticated_via_api_key),
@@ -541,7 +787,7 @@ def get_hugging_face_token(
     return HuggingFaceTokenResponse(token = token, has_token = token is not None)
 
 
-@router.put("/hugging-face-token", response_model = HuggingFaceTokenResponse)
+@_account_settings_router.put("/hugging-face-token", response_model = HuggingFaceTokenResponse)
 def update_hugging_face_token(
     payload: HuggingFaceTokenPayload,
     credential: tuple = Depends(get_current_credential),
@@ -556,7 +802,9 @@ def update_hugging_face_token(
     return HuggingFaceTokenResponse(token = payload.token, has_token = True)
 
 
-@router.put("/hugging-face-token/migrate", response_model = HuggingFaceTokenResponse)
+@_account_settings_router.put(
+    "/hugging-face-token/migrate", response_model = HuggingFaceTokenResponse
+)
 def migrate_hugging_face_token(
     payload: HuggingFaceTokenPayload,
     credential: tuple = Depends(get_current_credential),
@@ -571,7 +819,7 @@ def migrate_hugging_face_token(
     return HuggingFaceTokenResponse(token = token, has_token = token is not None)
 
 
-@router.delete("/hugging-face-token", response_model = HuggingFaceTokenResponse)
+@_account_settings_router.delete("/hugging-face-token", response_model = HuggingFaceTokenResponse)
 def clear_hugging_face_token(
     credential: tuple = Depends(get_current_credential),
     via_api_key: bool = Depends(authenticated_via_api_key),
@@ -580,6 +828,83 @@ def clear_hugging_face_token(
     with current_credential_write(credential):
         credential_secrets.delete_hf_token()
     return HuggingFaceTokenResponse(token = None, has_token = False)
+
+
+class SystemOneModelOption(BaseModel):
+    name: str
+    description: str
+    download_bytes: int
+    kind: Literal["catalog", "fine_tune"] = "catalog"
+    label: Optional[str] = None
+    available: bool = True
+    unavailable_reason: Optional[str] = None
+    # A GGUF with no PyTorch form: the runtime setting matters, and PyTorch cannot serve it.
+    llama_cpp_only: bool = False
+
+
+class SystemOneConnectionOption(BaseModel):
+    name: str
+    provider_id: str
+    provider: str
+    model: str
+
+
+class SystemOneSettingsResponse(BaseModel):
+    enabled: bool
+    enabled_locked: bool
+    model: str
+    model_locked: bool
+    device: str
+    device_locked: bool
+    gpu_available: bool
+    models: list[SystemOneModelOption]
+    loaded_model: Optional[str] = None
+    loaded_device: Optional[str] = None
+    loading_model: Optional[str] = None
+    installing: bool = False
+    error: Optional[str] = None
+    mcp_url: str
+    # Runtime setting, what a text request to the configured model uses now, and why Auto chose PyTorch.
+    backend: str = "auto"
+    # Whether "mlx" can be chosen as the runtime on this machine.
+    mlx_available: bool = False
+    native_ctx: int = 16384
+    effective_backend: Optional[str] = None
+    loaded_backend: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    input_modalities: list[str] = ["text"]
+    # "laya", "clef" or "gguf" for the configured model, so env-configured local checkpoints get runtime controls.
+    layout: Optional[str] = None
+    has_gguf_form: bool = False
+
+
+class SystemOneSettingsPayload(BaseModel):
+    enabled: Optional[bool] = None
+    model: Optional[str] = None
+    device: Optional[str] = None
+    backend: Optional[str] = None
+    native_ctx: Optional[int] = None
+    input_modalities: Optional[list[str]] = None
+    expected_enabled: Optional[bool] = None
+    expected_model: Optional[str] = None
+
+
+class SystemOneDownloadPlan(BaseModel):
+    repo: Optional[str] = None
+    files: list[str]
+    size_bytes: int
+    cached: bool
+    error: Optional[str] = None
+
+
+class MlWarmupPayload(BaseModel):
+    features: list[MlWarmupFeature]
+
+
+class MlWarmupResponse(BaseModel):
+    features: list[MlWarmupFeature]
+    effective_features: list[MlWarmupFeature]
+    disabled_by_env: bool
 
 
 class HelperPrecachePayload(BaseModel):
@@ -592,6 +917,24 @@ class HelperPrecacheResponse(BaseModel):
     disabled_by_env: bool
 
 
+class DeveloperModePayload(BaseModel):
+    video_cpu: StrictBool
+
+
+class DeveloperModeResponse(BaseModel):
+    # Effective answer (env override, else the setting) and the persisted setting on its own.
+    video_cpu: bool
+    video_cpu_setting: bool
+    default_video_cpu: bool = video_cpu_settings.DEFAULT_VIDEO_CPU_ENABLED
+    # True/False when UNSLOTH_VIDEO_ALLOW_CPU decides, null when the setting does.
+    video_cpu_env_override: Optional[bool] = None
+    # Whether the opt-in changes anything here: only a CPU-only host whose sole blocker is the
+    # missing accelerator. A GPU host already runs video; a broken install stays refused.
+    video_cpu_applicable: bool
+    host_ram_bytes: Optional[int] = None
+    min_ram_bytes: int = video_cpu_settings.VIDEO_CPU_MIN_RAM_GB * 1024**3
+
+
 class DownloadTransportPayload(BaseModel):
     mode: Literal["auto", "xet", "http"]
 
@@ -600,15 +943,44 @@ class DownloadTransportResponse(BaseModel):
     mode: str
     xet_available: bool
     xet_unavailable_reason: Optional[str] = None
-    # What "auto" resolves to here right now, and why.
     auto_resolves_to: str
     auto_reason: Optional[str] = None
 
 
+class DownloadSpeedLimitPayload(BaseModel):
+    mbps: Optional[float] = Field(default = None, ge = 0)
+
+
+class DownloadSpeedLimitResponse(BaseModel):
+    mbps: Optional[float] = None
+
+
+class HubSettingsPayload(BaseModel):
+    hf_endpoint: str = Field(max_length = 2048)
+    datasets_server_follows_endpoint: StrictBool
+
+
+class HubSourcePayload(BaseModel):
+    source: Literal["huggingface", "modelscope"]
+
+
+class HubSettingsResponse(BaseModel):
+    hf_endpoint: str
+    datasets_server_follows_endpoint: bool
+    source: Literal["huggingface", "modelscope"]
+    active_source: Literal["huggingface", "modelscope"]
+    # GET only: the Hub's web origin for links this client opens, None where only the relay reaches it.
+    page_base: Optional[str] = None
+    # The relay path (as /api/health's hub_proxy) page_base belongs to, so a stale request can tell.
+    page_base_relay: Optional[str] = None
+
+
+class HubSourceNoticeResponse(BaseModel):
+    granted: bool
+
+
 class XetNoticeReservePayload(BaseModel):
-    # A legacy localStorage count from a client that has not reported one before.
-    # Can only raise the stored count (see reserve_xet_notice), so a client cannot
-    # talk its own way back under the limit with it.
+    # Can only raise the stored count, so a client cannot reset itself under the limit.
     seen_hint: int = 0
 
 
@@ -616,6 +988,15 @@ class XetNoticeResponse(BaseModel):
     granted: bool
     shown: int
     limit: int
+
+
+class IgpuCarveoutNoticeDismissPayload(BaseModel):
+    # A raise past the dismissed allocation can notify again; absent keeps the record, never lowers it.
+    current_gb: Optional[float] = None
+
+
+class IgpuCarveoutNoticeResponse(BaseModel):
+    dismissed_at_gb: Optional[float] = None
 
 
 class ChatPreferencesPayload(BaseModel):
@@ -641,28 +1022,22 @@ class ModelMemoryResponse(BaseModel):
     no_ram_reserve: bool
     default_keep_resident: bool = DEFAULT_KEEP_RESIDENT
     default_no_ram_reserve: bool = DEFAULT_NO_RAM_RESERVE
-    # Whether --mlock is passed on the next load. False when no_ram_reserve
-    # vetoes it; the UI surfaces that rather than failing silently.
+    # Whether --mlock is passed on next load; False when no_ram_reserve vetoes it, shown in the UI.
     mlock_active: bool
+    # False when llama.cpp has no host copy to lock (full discrete-GPU offload); True if nothing loaded.
+    mlock_applicable: bool = True
     reload_required: bool
-    # Soft RLIMIT_MEMLOCK when finite. mlock cannot exceed it, so the UI warns
-    # that residency will not fully pin a model larger than this. None means
-    # unlimited (macOS) or not applicable (Windows).
+    # Soft RLIMIT_MEMLOCK. None means unlimited (macOS) or not applicable (Windows).
     memlock_limit_bytes: Optional[int] = None
 
 
 class VramBudgetPayload(BaseModel):
-    # None clears the stored budget so env/default applies again; it cannot also
-    # mean "leave untouched" as the model-memory switches do, since there is one
-    # field. Hence required, not defaulted: with a default, {} would mean "clear it"
-    # and a client that dropped the field would silently discard the stored budget.
+    # Required, not defaulted: None clears the budget, so omission must not mean clear.
     fraction: Optional[float] = Field(ge = VRAM_FRACTION_MIN, le = VRAM_FRACTION_MAX)
 
     @field_validator("fraction", mode = "before")
     @classmethod
     def _reject_bool(cls, value: object) -> object:
-        # bool subclasses int, so non-strict parsing turns True into 1.0 and stores
-        # the max budget instead of 422; pydantic coerces before the util's guard.
         if isinstance(value, bool):
             raise ValueError("fraction must be a number, not a boolean")
         return value
@@ -670,8 +1045,7 @@ class VramBudgetPayload(BaseModel):
 
 class VramBudgetResponse(BaseModel):
     fraction: float
-    # False when inherited from UNSLOTH_VRAM_FRACTION or the default, so the UI
-    # knows whether clearing it would change anything.
+    # False when inherited from UNSLOTH_VRAM_FRACTION or the default; the UI shows if clearing matters.
     is_stored: bool
     default_fraction: float = VRAM_FRACTION_DEFAULT
     min_fraction: float = VRAM_FRACTION_MIN
@@ -682,6 +1056,18 @@ class VramBudgetResponse(BaseModel):
 
 class HuggingFaceCachePayload(BaseModel):
     cache_home: Optional[str] = Field(default = None, max_length = 4096)
+
+
+class ProjectsHomePayload(BaseModel):
+    projects_home: Optional[str] = Field(max_length = 4096)
+
+
+class ProjectsHomeResponse(BaseModel):
+    projects_home: str
+    source: Literal["default", "studio", "environment"]
+    editable: bool
+    is_custom: bool
+    environment_variable: Optional[str] = None
 
 
 class HuggingFaceCacheResponse(BaseModel):
@@ -695,6 +1081,50 @@ class HuggingFaceCacheResponse(BaseModel):
     writable: bool
     free_bytes: Optional[int] = None
     environment_variable: Optional[str] = None
+
+
+class CacheEntryResponse(BaseModel):
+    key: str
+    group: str
+    # Clearing costs a re-download, so it is never folded into a clear-everything action.
+    opt_in: bool
+    paths: list[str]
+    measured_paths: list[str] = Field(default_factory = list)
+    clear_size_bytes: Optional[int] = None
+    clear_entry_count: Optional[int] = None
+    system_disk_bytes: Optional[int] = None
+    size_bytes: int
+    entry_count: int
+    present: bool
+    purgeable: bool
+    blocked_reason: Optional[str] = None
+
+
+class CacheInventoryResponse(BaseModel):
+    caches: list[CacheEntryResponse]
+    total_bytes: int
+    reclaimable_bytes: int
+    free_bytes: Optional[int] = None
+    total_disk_bytes: Optional[int] = None
+    refreshing: bool = False
+
+
+class CachePurgePayload(BaseModel):
+    # Cache identifiers, never paths, so a caller cannot name an arbitrary directory.
+    keys: list[str] = Field(min_length = 1, max_length = len(CACHE_KEYS))
+
+
+class CachePurgeResultResponse(BaseModel):
+    key: str
+    freed_bytes: int
+    removed_entries: int
+    errors: list[str]
+
+
+class CachePurgeResponse(BaseModel):
+    results: list[CachePurgeResultResponse]
+    freed_bytes: int
+    inventory: CacheInventoryResponse
 
 
 class LlamaCppPathPayload(BaseModel):
@@ -712,7 +1142,8 @@ class LlamaCppPathResponse(BaseModel):
 
 
 class OpenAIAutoSwitchPayload(BaseModel):
-    enabled: bool
+    # Optional too, so a row saved outside API keys (Model memory) can't resend a stale value.
+    enabled: Optional[bool] = None
     # None leaves the stored value untouched (partial updates can't clobber it).
     auto_unload_idle_seconds: Optional[int] = Field(default = None, ge = 0)
     auto_unload_keep_kv: Optional[bool] = None
@@ -720,7 +1151,6 @@ class OpenAIAutoSwitchPayload(BaseModel):
     auto_unload_api_only: Optional[bool] = None
     # The image/video TTL is its own setting, not a share of the chat one.
     media_auto_unload_idle_seconds: Optional[int] = Field(default = None, ge = 0)
-    # And so is image/video auto-switch, for the same reason.
     media_auto_switch_model: Optional[bool] = None
 
 
@@ -728,36 +1158,30 @@ class OpenAIAutoSwitchResponse(BaseModel):
     enabled: bool
     auto_unload_idle_seconds: int
     default_enabled: bool = DEFAULT_OPENAI_AUTO_SWITCH_ENABLED
-    # True when the idle-unload loop will actually unload (effective TTL > 0). With
-    # UNSLOTH_MODEL_IDLE_TTL set and nothing stored, this is true even while enabled
-    # is false, so the UI can show idle-unload as active instead of "needs enable".
+    # True when effective TTL > 0; with UNSLOTH_MODEL_IDLE_TTL set and nothing stored, even if disabled.
     idle_unload_active: bool = False
     auto_unload_keep_kv: bool = DEFAULT_AUTO_UNLOAD_KEEP_KV
     # Stored, not effective: the UI must round-trip the saved value across an auto-switch toggle.
     auto_download_model: bool = DEFAULT_OPENAI_AUTO_DOWNLOAD_ENABLED
     # When true, the idle unload spares models loaded from the UI, not just via the API.
     auto_unload_api_only: bool = DEFAULT_AUTO_UNLOAD_API_ONLY
-    # Stored, then effective: the UI shows the saved seconds and flags when a veto
-    # (residency, or API-loaded only) is holding the image/video unload off.
+    # Stored, then effective: shows saved seconds while a residency or API-only veto holds unload off.
     media_auto_unload_idle_seconds: int = DEFAULT_MEDIA_AUTO_UNLOAD_IDLE_SECONDS
     media_idle_unload_active: bool = False
     # When true, a media request may load the image or video model it names.
     media_auto_switch_model: bool = DEFAULT_MEDIA_AUTO_SWITCH_ENABLED
 
 
-# A quant suffix, as modelOverrideKey builds it. Matched against the loader's quant pattern,
-# not a length heuristic: a POSIX path may hold a colon and inherit another model's flags.
+# Check the loader's quant pattern, not a length: a POSIX path can contain a colon and inherit flags.
 _MAX_VARIANT_SUFFIX_LEN = 64
 
-# A local id is a path plus an optional quant suffix, and LoadRequest.model_path is unbounded.
-# A limit under PATH_MAX would 422 the server sync while the local save succeeded.
+# Above PATH_MAX since LoadRequest.model_path is unbounded.
 MAX_MODEL_OVERRIDE_KEY_LEN = 4096 + 1 + _MAX_VARIANT_SUFFIX_LEN
 
 # GgufVariantDetail.quant may be a path-qualified variant key, not just a quant suffix.
 MAX_GGUF_VARIANT_KEY_LEN = 4096
 
-# A list longer than MAX_GPU_ID cannot name a device the normalizer would store, so bound it
-# here and reject an oversized array at the boundary instead of walking it.
+# Reject oversized lists here: a list longer than MAX_GPU_ID names no device the normalizer stores.
 MAX_GPU_IDS = MAX_GPU_ID + 1
 
 
@@ -772,6 +1196,12 @@ class ModelOverridePayload(BaseModel):
     """
 
     model_id: str = Field(..., min_length = 1, max_length = MAX_MODEL_OVERRIDE_KEY_LEN)
+    engine_parallelism: Optional[Literal["tensor", "pipeline", "data"]] = None
+    engine_precision: Optional[Literal["auto", "bf16", "fp16", "int4", "int8", "fp8"]] = None
+    engine: Optional[EngineChoice] = None
+    engine_kv_cache_dtype: Optional[Literal["auto", "fp8"]] = None
+    engine_seed: Optional[int] = Field(default = None, ge = 0, le = 2**31 - 1)
+    engine_gpu_memory_utilization: Optional[float] = Field(default = None, ge = 0.05, le = 0.99)
     # None leaves the stored value alone (the UI has no control for flags); [] clears them.
     llama_extra_args: Optional[list[str]] = None
     # ge=1: the setter drops a falsy value, so reject 0 here instead of discarding it silently.
@@ -779,53 +1209,107 @@ class ModelOverridePayload(BaseModel):
     custom_context_length: Optional[int] = Field(default = None, ge = 1, le = 1048576)
     kv_cache_dtype: Optional[str] = Field(default = None, max_length = 32)
     # A discrete set, enforced by the normalizer; these bounds only block absurd values.
-    mlx_kv_bits: Optional[int] = Field(default = None, ge = 2, le = 8)
+    mlx_kv_quant: Optional[str] = Field(default = None, max_length = 16)
+    mlx_kv_bits: Optional[float] = Field(default = None, ge = 2, le = 8)
+
+    @model_validator(mode = "after")
+    def derive_mlx_kv_quant(self):
+        """Fold the pair into the field storage keeps; null is how a client spells Auto."""
+
+        if "mlx_kv_quant" not in self.model_fields_set and self.mlx_kv_bits is not None:
+            from core.inference.mlx_inference import encode_mlx_kv_quant
+            self.mlx_kv_quant = encode_mlx_kv_quant(self.mlx_kv_bits)
+        self.mlx_kv_bits = None
+        return self
+
     speculative_type: Optional[str] = Field(default = None, max_length = 32)
     spec_draft_n_max: Optional[int] = Field(default = None, ge = 1, le = 16)
+    spec_draft_model: Optional[str] = Field(default = None, max_length = 1024)
     # Parallel decode slots (llama-server --parallel), GGUF-only; None follows the server default.
     n_parallel: Optional[int] = Field(default = None, ge = PARALLEL_SLOTS_MIN, le = PARALLEL_SLOTS_MAX)
+    reasoning_budget: Optional[int] = Field(default = None, ge = -1, le = 2_147_483_647)
+    reasoning_budget_message: Optional[str] = None
     # prompt batch sizes (--batch-size / --ubatch-size), gguf-only; none = llama.cpp defaults
     n_batch: Optional[int] = Field(default = None, ge = BATCH_SIZE_MIN, le = BATCH_SIZE_MAX)
     n_ubatch: Optional[int] = Field(default = None, ge = BATCH_SIZE_MIN, le = BATCH_SIZE_MAX)
-    # The remaining llama-server tuning the picker remembers. model_override_load_kwargs
-    # already applies all four off a stored row, so a route that drops them leaves the
-    # setting reaching a picker load and nothing else, and the panel reads the gap back
-    # as unset. Load mode is a discrete set, left to the normalizer like the KV dtype.
+    # model_override_load_kwargs applies all four from a stored row; dropping them strands the setting.
     load_mode: Optional[str] = Field(default = None, max_length = 32)
     spec_draft_cache_type: Optional[str] = Field(default = None, max_length = 32)
-    # Stored on "is not None", not on truth: 0 checkpoints and a 0 or -1 cache are
-    # meaningful values (none kept; cache disabled; no limit). Bounds mirror LoadRequest.
+    # Stored on "is not None": 0 and -1 are meaningful. Bounds mirror LoadRequest.
     ctx_checkpoints: Optional[int] = Field(default = None, ge = 0, le = CTX_CHECKPOINTS_MAX)
     cache_ram: Optional[int] = Field(default = None, ge = CACHE_RAM_MIN_MIB, le = CACHE_RAM_MAX_MIB)
-    # Does this client know the four above exist? A save REPLACES the entry, so an
-    # omission from a build that predates them is indistinguishable from a user
-    # clearing them, and during an upgrade -- a cached bundle, or another LAN client
-    # still on the old build -- that silently deletes settings it never sent. Only a
-    # client that sets this may clear by omission; for anyone else the stored values
-    # are carried over. Default False so an old payload, which cannot set it, is the
-    # safe case. Not a blanket carry-over: that would make clearing impossible for
-    # everyone, trading a mixed-version window for a permanent bug.
+    # A save replaces the entry; only clients setting this may clear the four fields by omission.
     mirrors_server_tuning: bool = False
+    # Reasoning pair came after the four, so a build mirroring the four may predate it; own flag.
+    mirrors_reasoning_budget: bool = False
+    mirrors_spec_draft_model: bool = False
+    # A standalone Engram table by precision (LoadRequest.engram_precision); carried like the
+    # tuning group for a client that does not mirror it.
+    engram_precision: Optional[str] = Field(default = None, max_length = 32, pattern = r"^[A-Za-z0-9_]*$")
+    mirrors_engram_precision: bool = False
     tensor_parallel: bool = False
     disable_vision: bool = False
+    mlx_int8_prefill: bool = False
+    mlx_ane_prefill: bool = False
+    mlx_fast_verify: bool = False
+    mlx_preserve_dtype: bool = False
+    npu_power_mode: Optional[
+        Literal["default", "powersaver", "balanced", "performance", "turbo"]
+    ] = None
+    npu_prefill_chunk_len: Optional[StrictInt] = Field(default = None, ge = 1, le = 1048576)
+    npu_img_pre_resize: Optional[StrictInt] = Field(default = None, ge = 0, le = 4)
+    # Auto (null or "auto") is stored as absence; omitted keeps the stored value.
+    mlx_ple_offload: Optional[Union[Literal["auto", "off"], float]] = None
+    mlx_expert_offload: Optional[Union[Literal["auto", "off"], float]] = None
+
+    @field_validator("mlx_ple_offload", "mlx_expert_offload", mode = "before")
+    @classmethod
+    def _mlx_offload_amount(cls, value: Any) -> Any:
+        from models.inference import _mlx_offload_amount
+        return _mlx_offload_amount(value)
+
+    # Default-engine 16-bit load; only False is stored.
+    load_in_4bit: bool = True
     # Validated in bytes below: pydantic counts characters, so a multi-byte template would pass.
     chat_template_override: Optional[str] = None
     gpu_memory_mode: Optional[Literal["auto", "manual"]] = None
     # -1 is Auto (llama.cpp --fit sizes the offload); the normalizer treats it as unset.
-    gpu_layers: Optional[int] = Field(default = None, ge = -1, le = 1024)
+    gpu_layers: Optional[int] = Field(default = None, ge = -1, le = 2**31 - 1)
     n_cpu_moe: Optional[int] = Field(default = None, ge = 0, le = 1024)
+    tensor_split: Optional[list[float]] = Field(default = None, min_length = 2, max_length = MAX_GPU_IDS)
     gpu_ids: Optional[list[int]] = Field(default = None, max_length = MAX_GPU_IDS)
+    # Which index space gpu_ids is in. Absent means physical, the only thing a client
+    # written before this field could have meant.
+    gpu_index_kind: Optional[Literal["physical", "vulkan", "cuda_device"]] = None
     # An all-default save carries no fields, like a forget; None keeps the legacy contract.
     remove: Optional[bool] = None
-    # Fill in, don't replace: the backfill reads the map once then writes each model, so another
-    # tab's save was overwritten by this browser's older copy. Field level, not entry level: a
-    # legacy entry holds only some fields, and skipping it would strand the rest.
+    # Fill in, don't replace: the backfill reads the map once then writes each model.
     fill_absent_fields: bool = False
+
+    @model_validator(mode = "after")
+    def _tensor_split_matches_gpu_ids(self):
+        if self.tensor_split is not None:
+            from utils.openai_auto_switch_settings import normalize_tensor_split
+            if normalize_tensor_split(self.tensor_split, self.gpu_ids) is None:
+                raise ValueError(
+                    "tensor_split must match an ordered selection of at least two unique GPUs"
+                )
+        return self
+
+    @field_validator("tensor_split")
+    @classmethod
+    def _valid_tensor_split(cls, value: Optional[list[float]]) -> Optional[list[float]]:
+        if value is None:
+            return None
+        from utils.openai_auto_switch_settings import normalize_tensor_split
+
+        if normalize_tensor_split(value, list(range(len(value)))) is None:
+            raise ValueError("tensor_split must be finite, non-negative, and have a positive total")
+        return value
 
     @field_validator("chat_template_override")
     @classmethod
     def _limit_chat_template_bytes(cls, value: Optional[str]) -> Optional[str]:
-        # Mirrors LoadRequest.normalize_blank_chat_template_override.
         if value is None:
             return None
         size = chat_template_byte_length(value)
@@ -835,11 +1319,17 @@ class ModelOverridePayload(BaseModel):
             raise ValueError(f"Chat template exceeds the {MAX_CHAT_TEMPLATE_BYTES}-byte limit.")
         return value
 
+    @field_validator("reasoning_budget_message")
+    @classmethod
+    def _validate_reasoning_budget_message(cls, value: Optional[str]) -> Optional[str]:
+        return None if value is None else validate_reasoning_budget_message(value)
+
     @field_validator(
         "max_seq_length",
         "custom_context_length",
         "spec_draft_n_max",
         "n_parallel",
+        "reasoning_budget",
         "n_batch",
         "n_ubatch",
         "ctx_checkpoints",
@@ -847,13 +1337,12 @@ class ModelOverridePayload(BaseModel):
         "gpu_layers",
         "n_cpu_moe",
         "gpu_ids",
+        "tensor_split",
         mode = "before",
     )
     @classmethod
     def _no_booleans(cls, value: Any) -> Any:
-        # bool subclasses int and pydantic parses non-strictly, so `true` arrives as 1: a
-        # payload could pin GPU 1 or set a one-token context. _bounded_int rejects bools but
-        # never sees one, since coercion happens here first. Only bools, so lax parsing stays.
+        # bool subclasses int and pydantic parses non-strictly.
         if isinstance(value, bool):
             raise ValueError("Expected a number, got a boolean.")
         if isinstance(value, list) and any(isinstance(item, bool) for item in value):
@@ -863,12 +1352,11 @@ class ModelOverridePayload(BaseModel):
 
 class ModelOverridesResponse(BaseModel):
     overrides: dict[str, dict]
-    # Filled only when the caller named a model: the entry ITS load would apply,
-    # resolved here rather than in the browser. The folding rules are Python's
-    # (casefold is not toLowerCase, and an ambiguous fold matches nothing on
-    # purpose), so a client mirroring them can only approximate.
+    # Resolved server-side: Python casefold differs from JS toLowerCase.
     resolved: Optional[dict] = None
     resolved_key: Optional[str] = None
+    # What an explicit remove cleared; empty for a save.
+    removed_keys: list[str] = []
 
 
 def _upload_limit_response(limit_mb: int) -> UploadLimitResponse:
@@ -877,6 +1365,17 @@ def _upload_limit_response(limit_mb: int) -> UploadLimitResponse:
         max_upload_size_bytes = upload_limit_bytes(limit_mb),
         max_upload_size_label = upload_limit_label(limit_mb),
         default_upload_size_mb = default_upload_limit_mb(),
+        audio_input_max_bytes = audio_input_max_bytes(limit_mb),
+    )
+
+
+def _ml_warmup_response(features: frozenset[str] | None = None) -> MlWarmupResponse:
+    selected = get_ml_warmup_features() if features is None else features
+    effective = effective_ml_warmup_features(selected)
+    return MlWarmupResponse(
+        features = [feature for feature in ML_WARMUP_FEATURES if feature in selected],
+        effective_features = [feature for feature in ML_WARMUP_FEATURES if feature in effective],
+        disabled_by_env = ml_warmup_disabled_by_env(),
     )
 
 
@@ -887,9 +1386,26 @@ def _helper_precache_response(enabled: bool | None = None) -> HelperPrecacheResp
     )
 
 
+def _developer_mode_response() -> DeveloperModeResponse:
+    try:
+        from utils.hardware import hardware as hardware_mod
+        applicable = (
+            hardware_mod._video_capability_verdict().get("video_unsupported_reason")
+            == "no_accelerator"
+        )
+    except Exception:  # noqa: BLE001 -- an unanswerable probe must not fail the settings read
+        applicable = False
+    return DeveloperModeResponse(
+        video_cpu = video_cpu_settings.video_cpu_enabled(),
+        video_cpu_setting = video_cpu_settings.get_video_cpu_setting(),
+        video_cpu_env_override = video_cpu_settings.video_cpu_env_override(),
+        video_cpu_applicable = applicable,
+        host_ram_bytes = video_cpu_settings.host_ram_bytes(),
+    )
+
+
 def _download_transport_response(mode: str | None = None) -> DownloadTransportResponse:
-    # No Xet probe: this renders a row, not a download start. The free-RAM gate is asked for
-    # anyway, since the row states what the next download will use.
+    # Renders a row, not a download start: no Xet probe, but the free-RAM gate is still asked for.
     from hub.utils.download_registry import get_download_transport_capabilities
     caps = get_download_transport_capabilities(ram_gate = True)
     return DownloadTransportResponse(
@@ -912,69 +1428,75 @@ _NO_LAUNCH = object()
 
 
 def _active_launch_placement():
-    """``(state, policy_active, mlock_applicable)`` for the running child.
-
-    ``state`` is ``_NO_LAUNCH`` when nothing is running or coming up, so the
-    caller can tell "no process" apart from "a process with no load-mode".
-    """
+    """_NO_LAUNCH means nothing is running or starting, distinct from a process with no load-mode."""
     try:
         from routes.inference import get_llama_cpp_backend
 
         backend = get_llama_cpp_backend()
-        pending = bool(getattr(backend, "_memory_launch_pending", False))
-        if not backend.is_active and not pending:
-            return _NO_LAUNCH, False, True
+        # Read once: two reads can straddle the marker clear and mix two launches.
+        pending = getattr(backend, "_memory_pending_launch", None)
+        if not backend.is_active and pending is None:
+            return _NO_LAUNCH, False, True, None, False, False, None
         return (
             getattr(backend, "_memory_state", None),
             bool(getattr(backend, "_memory_policy_active", False)),
             bool(getattr(backend, "_memory_mlock_applicable", True)),
+            getattr(backend, "_memory_direct_io", None),
+            bool(getattr(backend, "_memory_dio_applicable", False)),
+            # The policy's pair, not the aggregate: never withdraw a user's own `dio`.
+            bool(getattr(backend, "_memory_dio_flags", None)),
+            pending,
         )
     except Exception:
-        return _NO_LAUNCH, False, True
+        return _NO_LAUNCH, False, True, None, False, False, None
+
+
+def _launch_effect_of(settings):
+    """Mirrors should_mlock: with no-reserve on, the residency toggle reaches no flag."""
+    keep_resident, no_ram_reserve = settings
+    return (keep_resident and not no_ram_reserve, no_ram_reserve)
 
 
 def _model_memory_reload_required() -> bool:
-    """True when the loaded process's memory placement contradicts the settings.
-
-    Compares the state the child ACTUALLY launched with -- env defaults plus
-    last-wins argv, so a user-supplied --mlock / --no-mmap counts -- against
-    what the current settings would produce. The idle-unload veto applies
-    immediately (the loop re-reads each poll), so only placement can be stale.
-
-    Keyed on is_active, not is_loaded: a save that lands while a load is still
-    passing its health check would otherwise report no reload while the child is
-    already committed to the pre-save flags. _memory_launch_pending covers the
-    same window before Popen, where the placement is decided but _process is
-    still None.
-    """
-    state, policy_active, mlock_applicable = _active_launch_placement()
+    """Keyed on is_active, not is_loaded, so a save landing mid-health-check still triggers a reload."""
+    state, policy_active, mlock_applicable, direct_io, dio_applicable, dio_managed, pending = (
+        _active_launch_placement()
+    )
     if state is _NO_LAUNCH:
         return False
 
-    # Same predicate the duplicate-load comparator uses, so the reload hint and
-    # the reload path can never disagree.
+    # Answer from the pending snapshot whenever one exists; old _memory_state can linger.
+    if pending is not None:
+        from utils.model_memory_settings import get_model_memory_settings
+
+        # Compare by effect: no-reserve overrides keep-resident for every loader flag.
+        return _launch_effect_of(get_model_memory_settings()) != _launch_effect_of(pending)
+
+    # Same predicate the duplicate-load comparator uses.
     from core.inference.llama_server_args import memory_state_satisfies_settings
 
-    return not memory_state_satisfies_settings(state, policy_active, mlock_applicable)
+    return not memory_state_satisfies_settings(
+        state, policy_active, mlock_applicable, direct_io, dio_applicable, dio_managed
+    )
 
 
 def _model_memory_mlock_active(want_mlock: bool) -> bool:
-    """Whether page-locking is actually in force, not merely asked for.
-
-    This drives the locked-memory cap warning, so taking it from the toggles
-    alone would tell a discrete-GPU user to raise a limit nothing consults.
-    With nothing running this is the intent, so the UI reflects the toggle. Once
-    a child exists it is what that child got: a full offload to a discrete GPU
-    skips the lock, and a diffusion runner has no load-mode at all, so claiming
-    otherwise would warn about ulimit -l for a lock nobody took. A user's own
-    --mlock counts, since the resolver reads the launched argv.
-    """
+    """Reports what the running child got, not what was asked: a full offload skips the lock."""
     if not want_mlock:
         return False
-    state, _policy_active, _applicable = _active_launch_placement()
+    state, _policy_active, _applicable, _direct_io, _dio_applicable, _dio_managed, _pending = (
+        _active_launch_placement()
+    )
     if state is _NO_LAUNCH:
         return True
     return bool(state and state[0])
+
+
+def _model_memory_mlock_applicable() -> bool:
+    state, _policy_active, applicable, _direct_io, _dio_applicable, _dio_managed, _pending = (
+        _active_launch_placement()
+    )
+    return state is _NO_LAUNCH or bool(applicable)
 
 
 def _model_memory_response() -> ModelMemoryResponse:
@@ -984,34 +1506,28 @@ def _model_memory_response() -> ModelMemoryResponse:
         keep_resident = keep_resident,
         no_ram_reserve = no_ram_reserve,
         mlock_active = mlock_active,
+        mlock_applicable = _model_memory_mlock_applicable(),
         reload_required = _model_memory_reload_required(),
         memlock_limit_bytes = memlock_limit_bytes() if mlock_active else None,
     )
 
 
 def _vram_budget_reload_required(fraction: float) -> bool:
-    """True when a child is running that was sized against a different budget.
-
-    Compares against the fraction the child actually launched with, not merely
-    "is something loaded", so re-saving the same value does not nag for a reload.
-    Exact equality is fine: both sides come from the same clamp, so a stored 0.97
-    and a launched 0.97 are the same float.
-    """
+    """True when a child is running that was sized against a different budget. Compares against the fraction the
+    child actually launched with, so re-saving the same value does not nag for a reload. Exact equality is
+    fine: both sides come from the same clamp."""
     try:
         from routes.inference import get_llama_cpp_backend
 
         backend = get_llama_cpp_backend()
-        # A planned-but-unspawned load has no _process, so is_active is False while
-        # the child is already committed to its captured fraction; answer from the
-        # pending value there, as _active_launch_placement does for Model Memory.
+        # An unspawned load has no _process yet; answer from the pending value.
         pending = getattr(backend, "_vram_fraction_pending", None)
         if pending is not None:
             return float(pending) != float(fraction)
         if not backend.is_active:
             return False
         launched = getattr(backend, "_vram_fraction_launched", None)
-        # A child predating this field, or from a path that never set it, cannot be
-        # compared; say no rather than nagging on every save.
+        # A child predating this field cannot be compared, so say no rather than nagging on every save.
         if launched is None:
             return False
         return float(launched) != float(fraction)
@@ -1053,14 +1569,34 @@ def _llama_cpp_path_response() -> LlamaCppPathResponse:
     )
 
 
-@router.get("/hugging-face-cache", response_model = HuggingFaceCacheResponse)
+@_owner_settings_router.get("/hugging-face-cache", response_model = HuggingFaceCacheResponse)
 def get_hugging_face_cache(
     current_subject: str = Depends(get_current_subject),
 ) -> HuggingFaceCacheResponse:
     return _hugging_face_cache_response()
 
 
-@router.put("/hugging-face-cache", response_model = HuggingFaceCacheResponse)
+@_owner_settings_router.get("/projects-home", response_model = ProjectsHomeResponse)
+def get_projects_home(current_subject: str = Depends(get_current_subject)) -> ProjectsHomeResponse:
+    return ProjectsHomeResponse(**get_projects_home_status())
+
+
+@_owner_settings_router.put("/projects-home", response_model = ProjectsHomeResponse)
+def update_projects_home(
+    payload: ProjectsHomePayload,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> ProjectsHomeResponse:
+    require_ui_session(via_api_key)
+    try:
+        return ProjectsHomeResponse(**set_projects_home(payload.projects_home))
+    except RuntimeError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+
+
+@_owner_settings_router.put("/hugging-face-cache", response_model = HuggingFaceCacheResponse)
 def update_hugging_face_cache(
     payload: HuggingFaceCachePayload, current_subject: str = Depends(get_current_subject)
 ) -> HuggingFaceCacheResponse:
@@ -1073,12 +1609,67 @@ def update_hugging_face_cache(
     return _hugging_face_cache_response()
 
 
-@router.get("/llama-cpp-path", response_model = LlamaCppPathResponse)
+@_owner_settings_router.get("/caches", response_model = CacheInventoryResponse)
+async def get_caches(
+    refresh: bool = False,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> CacheInventoryResponse:
+    """Size every cache this install writes to, plus the free space around them.
+
+    ``refresh`` re-walks every cache instead of reusing a size measured in the
+    last minute, for the Recheck the UI offers after something big was written.
+    It is the interactive button, and a walk of a large hub or triton cache is
+    seconds of stat calls in the shared executor with no memo in front of it, so
+    only a UI session may ask for one. A plain read stays open to an API key.
+    """
+    if refresh:
+        require_ui_session(via_api_key)
+    # Cold walks of a large hub or triton cache take seconds, so this runs off the event loop.
+    inventory = await asyncio.to_thread(cache_inventory, refresh = refresh)
+    return CacheInventoryResponse(**inventory)
+
+
+@_owner_settings_router.get("/caches/{key}/breakdown")
+async def get_cache_breakdown(
+    key: str,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    require_ui_session(via_api_key)
+    try:
+        return await asyncio.to_thread(cache_breakdown, key)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+
+
+@_owner_settings_router.post("/caches/purge", response_model = CachePurgeResponse)
+async def purge_caches_endpoint(
+    payload: CachePurgePayload,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> CachePurgeResponse:
+    """Empty the named caches. Only the interactive UI may delete anything."""
+    require_ui_session(via_api_key)
+    try:
+        result = await asyncio.to_thread(purge_caches, payload.keys)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            str(exc),
+            event = "settings.purge_caches_failed",
+            log = logger,
+        ) from exc
+    return CachePurgeResponse(**result)
+
+
+@_owner_settings_router.get("/llama-cpp-path", response_model = LlamaCppPathResponse)
 def get_llama_cpp_path(current_subject: str = Depends(get_current_subject)) -> LlamaCppPathResponse:
     return _llama_cpp_path_response()
 
 
-@router.put("/llama-cpp-path", response_model = LlamaCppPathResponse)
+@_owner_settings_router.put("/llama-cpp-path", response_model = LlamaCppPathResponse)
 def update_llama_cpp_path(
     payload: LlamaCppPathPayload,
     current_subject: str = Depends(get_current_subject),
@@ -1094,7 +1685,6 @@ def update_llama_cpp_path(
         raise log_and_http_error(
             exc,
             400,
-            # Validator messages are safe to expose to the UI.
             str(exc),
             event = "settings.update_llama_cpp_path_failed",
             log = logger,
@@ -1102,12 +1692,59 @@ def update_llama_cpp_path(
     return _llama_cpp_path_response()
 
 
-@router.get("/upload-limit", response_model = UploadLimitResponse)
+@_shared_settings_router.get("/multi-model", response_model = MultiModelResponse)
+def get_multi_model(current_subject: str = Depends(get_current_subject)) -> MultiModelResponse:
+    return _multi_model_response(get_multi_model_mode())
+
+
+@_owner_settings_router.put("/multi-model", response_model = MultiModelResponse)
+def update_multi_model(
+    payload: MultiModelPayload,
+    background_tasks: BackgroundTasks,
+    current_subject: str = Depends(get_current_subject),
+) -> MultiModelResponse:
+    """Off, When they fit or Always. Takes effect on the next load; Off also unloads the idle kept models."""
+    try:
+        mode = payload.mode
+        if mode is None:
+            # A legacy "on" never downgrades Always to When they fit.
+            current = get_multi_model_mode()
+            mode = (current if current != "off" else "fit") if payload.enabled else "off"
+        set_multi_model_mode(mode)
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            safe_error_detail(exc, fallback = "Could not save the multiple models setting."),
+            event = "settings.update_multi_model_failed",
+            log = logger,
+        ) from exc
+    logger.info("settings.multi_model_updated subject=%s mode=%s", current_subject, mode)
+    if mode == "off":
+        # Back to one model: the idle kept ones go after the reply (a teardown can take minutes),
+        # a busy one once it is ejected. One that fails to unload stays tracked as stuck.
+        background_tasks.add_task(_unload_idle_models)
+    return _multi_model_response(mode)
+
+
+def _unload_idle_models() -> None:
+    from core.inference import model_slots
+    from routes.inference import release_chat_after_kept_models
+
+    try:
+        model_slots.unload_idle()
+    except Exception:
+        logger.warning("settings.multi_model_unload_idle_failed", exc_info = True)
+    # The primary's own unload kept CHAT while these were loaded.
+    release_chat_after_kept_models()
+
+
+@_shared_settings_router.get("/upload-limit", response_model = UploadLimitResponse)
 def get_upload_limit(current_subject: str = Depends(get_current_subject)) -> UploadLimitResponse:
     return _upload_limit_response(get_upload_limit_mb())
 
 
-@router.put("/upload-limit", response_model = UploadLimitResponse)
+@_owner_settings_router.put("/upload-limit", response_model = UploadLimitResponse)
 def update_upload_limit(
     payload: UploadLimitPayload, current_subject: str = Depends(get_current_subject)
 ) -> UploadLimitResponse:
@@ -1124,14 +1761,89 @@ def update_upload_limit(
     return _upload_limit_response(limit_mb)
 
 
-@router.get("/helper-precache", response_model = HelperPrecacheResponse)
+class FirstTokenTimeoutPayload(BaseModel):
+    minutes: StrictInt = Field(ge = 0, le = first_token_timeout.MAX_MINUTES)
+
+
+class FirstTokenTimeoutResponse(FirstTokenTimeoutPayload):
+    default_minutes: int = first_token_timeout.DEFAULT_MINUTES
+    max_minutes: int = first_token_timeout.MAX_MINUTES
+
+
+@_shared_settings_router.get("/first-token-timeout", response_model = FirstTokenTimeoutResponse)
+def get_first_token_timeout(current_subject: str = Depends(get_current_subject)):
+    return FirstTokenTimeoutResponse(minutes = first_token_timeout.get_minutes())
+
+
+@_owner_settings_router.put("/first-token-timeout", response_model = FirstTokenTimeoutResponse)
+def update_first_token_timeout(
+    payload: FirstTokenTimeoutPayload, current_subject: str = Depends(get_current_subject)
+):
+    first_token_timeout.set_minutes(payload.minutes)
+    return FirstTokenTimeoutResponse(minutes = payload.minutes)
+
+
+def _tool_result_limit_response() -> ToolResultLimitResponse:
+    return ToolResultLimitResponse(
+        max_chars = tool_result_limit.effective_max_chars(),
+        locked_by_environment = tool_result_limit.locked_by_environment(),
+    )
+
+
+@_shared_settings_router.get("/tool-result-limit", response_model = ToolResultLimitResponse)
+def get_tool_result_limit(
+    current_subject: str = Depends(get_current_subject),
+) -> ToolResultLimitResponse:
+    return _tool_result_limit_response()
+
+
+@_owner_settings_router.put("/tool-result-limit", response_model = ToolResultLimitResponse)
+def update_tool_result_limit(
+    payload: ToolResultLimitPayload, current_subject: str = Depends(get_current_subject)
+) -> ToolResultLimitResponse:
+    """Save how many characters of one tool result the model reads. Applies from the next tool call."""
+    if tool_result_limit.locked_by_environment():
+        raise HTTPException(
+            status_code = 409,
+            detail = f"{tool_result_limit.MAX_CHARS_ENV} is set in the environment Unsloth runs in, which decides this.",
+        )
+    try:
+        max_chars = tool_result_limit.set_max_chars(payload.max_chars)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_error_detail(exc, fallback = "Invalid tool output limit."),
+            event = "settings.update_tool_result_limit_failed",
+            log = logger,
+        ) from exc
+    logger.info(
+        "settings.tool_result_limit_updated subject=%s max_chars=%s", current_subject, max_chars
+    )
+    return _tool_result_limit_response()
+
+
+@_shared_settings_router.get("/ml-warmup", response_model = MlWarmupResponse)
+def get_ml_warmup(current_subject: str = Depends(get_current_subject)) -> MlWarmupResponse:
+    return _ml_warmup_response()
+
+
+@_owner_settings_router.put("/ml-warmup", response_model = MlWarmupResponse)
+def update_ml_warmup(
+    payload: MlWarmupPayload, current_subject: str = Depends(get_current_subject)
+) -> MlWarmupResponse:
+    """Save the selected ML warmup features for the next Unsloth startup."""
+    return _ml_warmup_response(set_ml_warmup_features(payload.features))
+
+
+@_shared_settings_router.get("/helper-precache", response_model = HelperPrecacheResponse)
 def get_helper_precache(
     current_subject: str = Depends(get_current_subject),
 ) -> HelperPrecacheResponse:
     return _helper_precache_response()
 
 
-@router.put("/helper-precache", response_model = HelperPrecacheResponse)
+@_owner_settings_router.put("/helper-precache", response_model = HelperPrecacheResponse)
 def update_helper_precache(
     payload: HelperPrecachePayload, current_subject: str = Depends(get_current_subject)
 ) -> HelperPrecacheResponse:
@@ -1148,14 +1860,310 @@ def update_helper_precache(
     return _helper_precache_response(enabled)
 
 
-@router.get("/download-transport", response_model = DownloadTransportResponse)
+@_shared_settings_router.get("/developer-mode", response_model = DeveloperModeResponse)
+def get_developer_mode(
+    current_subject: str = Depends(get_current_subject),
+) -> DeveloperModeResponse:
+    return _developer_mode_response()
+
+
+@_owner_settings_router.put("/developer-mode", response_model = DeveloperModeResponse)
+def update_developer_mode(
+    payload: DeveloperModePayload, current_subject: str = Depends(get_current_subject)
+) -> DeveloperModeResponse:
+    try:
+        enabled = video_cpu_settings.set_video_cpu_setting(payload.video_cpu)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_error_detail(exc, fallback = "Invalid Developer mode setting."),
+            event = "settings.update_developer_mode_failed",
+            log = logger,
+        ) from exc
+    logger.info("settings.developer_mode_updated subject=%s video_cpu=%s", current_subject, enabled)
+    return _developer_mode_response()
+
+
+def _decision_description(checkpoint, mlx: bool) -> str:
+    from core.systemone import catalog
+    if (
+        mlx
+        and catalog.MLX_COMPANIONS.get(checkpoint.name)
+        and catalog.CHECKPOINTS.get(checkpoint.name) == checkpoint
+    ):
+        return checkpoint.description.replace("llama.cpp only", "llama.cpp or MLX")
+    return checkpoint.description
+
+
+def _clef_availability(checkpoint, reason: Optional[str]) -> dict:
+    from core.systemone import laya_runtime
+
+    only_mlx = getattr(checkpoint, "backend", None) == laya_runtime.MLX
+    if only_mlx or getattr(checkpoint, "layout", "laya") == laya_runtime.GGUF:
+        # A non-Clef MLX-only entry (Decider) is flagged too, so its runtime row stays reachable.
+        only = {} if only_mlx and checkpoint.layout == "clef" else {"llama_cpp_only": True}
+        # Selectable under a PyTorch runtime: the runtime row then says to switch it.
+        try:
+            laya_runtime.select(checkpoint, preference = "auto")
+        except laya_runtime.Unavailable as exc:
+            return {**only, "available": False, "unavailable_reason": exc.message}
+        return only
+    if reason is None or getattr(checkpoint, "layout", "laya") != "clef":
+        return {}
+    # llama.cpp serves Clef without CUDA or ROCm, and so does the MLX engine on Apple Silicon.
+    if laya_runtime.native_ready(checkpoint) or laya_runtime.mlx_ready(checkpoint):
+        return {}
+    return {"available": False, "unavailable_reason": reason}
+
+
+def _systemone_response(request: Request) -> SystemOneSettingsResponse:
+    from core.systemone.native_worker import reuse_found_binary
+    with reuse_found_binary():
+        return _systemone_answer(request)
+
+
+def _systemone_answer(request: Request) -> SystemOneSettingsResponse:
+    from pathlib import Path
+
+    from core.systemone import catalog, laya_runtime
+    from routes.systemone import MCP_PATH
+
+    clef_reason = catalog.clef_unsupported_reason(wait = False)
+    enabled = systemone_settings.get_enabled()
+    runtime = laya_runtime.status()
+    configured = catalog.default_checkpoint()
+    model = configured.name
+    if is_owner_context():
+        fine_tunes = catalog.fine_tunes()
+    else:
+        # Other accounts see only the configured model, never the owner's other output folders.
+        fine_tunes = [configured] if catalog.is_fine_tune_name(configured.name) else []
+        if runtime["loaded_model"] != model:
+            runtime["loaded_model"] = runtime["device"] = None
+        if runtime["loading_model"] != model:
+            runtime["loading_model"] = None
+    error = runtime["error"]
+    if runtime["error_model"] not in (None, model):
+        error = None
+    port = getattr(request.app.state, "server_port", None) or request.scope["server"][1]
+    # First: it waits for device detection, which the MLX answers below read without waiting.
+    gpu_available = systemone_settings.gpu_available()
+    effective, fallback = laya_runtime.effective_backend(configured)
+    mlx_available = laya_runtime.mlx_available()
+    if runtime["loaded_model"] == model and runtime["fallback_reason"]:
+        fallback = runtime["fallback_reason"]
+    return SystemOneSettingsResponse(
+        enabled = enabled,
+        enabled_locked = systemone_settings.enabled_locked(),
+        model = model,
+        model_locked = systemone_settings.model_locked(),
+        # llama.cpp and MLX default to the GPU when no device is stored; report where they actually run.
+        device = systemone_settings.clef_device()
+        if effective in ("llama.cpp", "mlx")
+        else systemone_settings.get_device(),
+        device_locked = systemone_settings.device_locked(),
+        gpu_available = gpu_available,
+        models = [
+            SystemOneModelOption(
+                name = c.name,
+                description = _decision_description(c, mlx_available),
+                download_bytes = c.download_bytes,
+                label = c.label,
+                **_clef_availability(c, clef_reason),
+            )
+            for c in catalog.CHECKPOINTS.values()
+        ]
+        + [
+            SystemOneModelOption(
+                name = c.name,
+                description = c.description,
+                download_bytes = 0,
+                kind = "fine_tune",
+                label = Path(c.source).name,
+                **_clef_availability(c, clef_reason),
+            )
+            for c in fine_tunes
+        ],
+        loaded_model = runtime["loaded_model"],
+        loaded_device = runtime["device"],
+        loading_model = runtime["loading_model"],
+        installing = runtime["installing"],
+        error = error,
+        mcp_url = f"http://127.0.0.1:{port}{MCP_PATH}/",
+        backend = systemone_settings.get_backend(),
+        mlx_available = mlx_available,
+        native_ctx = systemone_settings.get_native_ctx(),
+        effective_backend = effective,
+        loaded_backend = runtime["loaded_backend"] if runtime["loaded_model"] else None,
+        fallback_reason = fallback if effective == "pytorch" or effective is None else None,
+        input_modalities = laya_runtime.input_modalities(configured),
+        layout = getattr(configured, "layout", None),
+        has_gguf_form = laya_runtime.has_native_form(configured),
+    )
+
+
+_SYSTEMONE_SETTINGS_LOCK = threading.Lock()
+
+
+def _systemone_values(payload: SystemOneSettingsPayload) -> dict[str, Any]:
+    try:
+        return systemone_settings.validate(
+            **payload.model_dump(
+                include = {
+                    "enabled",
+                    "model",
+                    "device",
+                    "backend",
+                    "native_ctx",
+                    "input_modalities",
+                },
+                exclude_none = True,
+            )
+        )
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_curated_detail(exc, fallback = "Invalid Decision API setting."),
+            event = "settings.update_systemone_failed",
+            log = logger,
+        ) from exc
+
+
+def _check_systemone_expectations(payload: SystemOneSettingsPayload) -> None:
+    from core.systemone import catalog
+    changed = (
+        payload.expected_enabled is not None
+        and systemone_settings.get_enabled() != payload.expected_enabled
+    ) or (
+        payload.expected_model is not None
+        and catalog.default_checkpoint().name != payload.expected_model
+    )
+    if changed:
+        raise HTTPException(status_code = 409, detail = "Decision API settings changed. Try again.")
+
+
+# Not the shared router, which reads as the owner for everyone: this answer depends on who asks.
+@_account_settings_router.get("/systemone", response_model = SystemOneSettingsResponse)
+def get_systemone_settings(
+    request: Request, current_subject: str = Depends(get_current_subject)
+) -> SystemOneSettingsResponse:
+    return _systemone_response(request)
+
+
+async def _refresh_decision_models(payload: SystemOneSettingsPayload) -> None:
+    from core.systemone import catalog
+    from routes.systemone import refresh_listed_decision_models
+    if catalog.parse_connection(payload.model):
+        await refresh_listed_decision_models()
+
+
+@_owner_settings_router.put("/systemone", response_model = SystemOneSettingsResponse)
+async def update_systemone_settings(
+    payload: SystemOneSettingsPayload,
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+) -> SystemOneSettingsResponse:
+    await _refresh_decision_models(payload)
+    return await asyncio.to_thread(_save_systemone_settings, payload, request)
+
+
+def _save_systemone_settings(
+    payload: SystemOneSettingsPayload, request: Request
+) -> SystemOneSettingsResponse:
+    from core.systemone import laya_runtime
+    with _SYSTEMONE_SETTINGS_LOCK:
+        _check_systemone_expectations(payload)
+        values = _systemone_values(payload)
+        if values:
+            # The resident model was built from the old settings; drop it so the next request uses the new ones.
+            try:
+                laya_runtime.unload()
+            except laya_runtime.Unavailable as exc:
+                raise HTTPException(status_code = 409, detail = exc.message) from None
+            systemone_settings.save(values)
+    return _systemone_response(request)
+
+
+@_owner_settings_router.post("/systemone/validate", status_code = 204)
+async def validate_systemone_settings(
+    payload: SystemOneSettingsPayload, current_subject: str = Depends(get_current_subject)
+) -> None:
+    await _refresh_decision_models(payload)
+    await asyncio.to_thread(_validate_systemone_settings, payload)
+
+
+def _validate_systemone_settings(payload: SystemOneSettingsPayload) -> None:
+    with _SYSTEMONE_SETTINGS_LOCK:
+        _check_systemone_expectations(payload)
+        _systemone_values(payload)
+
+
+@_owner_settings_router.get(
+    "/systemone/connections", response_model = list[SystemOneConnectionOption]
+)
+async def list_systemone_connections(
+    current_subject: str = Depends(get_current_subject),
+) -> list[SystemOneConnectionOption]:
+    from core.systemone import catalog
+    from routes.systemone import refresh_listed_decision_models
+
+    await refresh_listed_decision_models()
+    return [
+        SystemOneConnectionOption(
+            name = catalog.Connection(row["id"], model).name,
+            provider_id = row["id"],
+            provider = row["display_name"],
+            model = model,
+        )
+        for row, models in await asyncio.to_thread(catalog.decision_connections)
+        for model in models
+    ]
+
+
+@_owner_settings_router.get("/systemone/resolve", response_model = SystemOneDownloadPlan)
+def resolve_systemone_download(
+    model: Optional[str] = None,
+    backend: Optional[str] = None,
+    current_subject: str = Depends(get_current_subject),
+) -> SystemOneDownloadPlan:
+    from core.systemone import catalog, laya_runtime
+
+    checkpoint = (
+        catalog.default_checkpoint()
+        if model is None
+        else catalog.parse_connection(model) or catalog.resolve(model)
+    )
+    if checkpoint is None:
+        raise HTTPException(status_code = 400, detail = "Unknown Decision API model.")
+    if isinstance(checkpoint, catalog.Connection):
+        return SystemOneDownloadPlan(files = [], size_bytes = 0, cached = True)
+    if backend is not None and backend not in systemone_settings.BACKENDS:
+        raise HTTPException(status_code = 400, detail = "Unknown Decision API runtime.")
+    return SystemOneDownloadPlan(**laya_runtime.download_plan(checkpoint, preference = backend))
+
+
+@_owner_settings_router.post("/systemone/unload", response_model = SystemOneSettingsResponse)
+def unload_systemone_model(
+    request: Request, current_subject: str = Depends(get_current_subject)
+) -> SystemOneSettingsResponse:
+    from core.systemone import laya_runtime
+    try:
+        laya_runtime.unload()
+    except laya_runtime.Unavailable as exc:
+        raise HTTPException(status_code = 409, detail = exc.message) from None
+    return _systemone_response(request)
+
+
+@_shared_settings_router.get("/download-transport", response_model = DownloadTransportResponse)
 def get_download_transport(
     current_subject: str = Depends(get_current_subject),
 ) -> DownloadTransportResponse:
     return _download_transport_response()
 
 
-@router.put("/download-transport", response_model = DownloadTransportResponse)
+@_owner_settings_router.put("/download-transport", response_model = DownloadTransportResponse)
 def update_download_transport(
     payload: DownloadTransportPayload, current_subject: str = Depends(get_current_subject)
 ) -> DownloadTransportResponse:
@@ -1172,7 +2180,107 @@ def update_download_transport(
     return _download_transport_response(mode)
 
 
-@router.post("/xet-notice/reserve", response_model = XetNoticeResponse)
+@_shared_settings_router.get("/download-speed-limit", response_model = DownloadSpeedLimitResponse)
+def get_download_speed_limit(
+    current_subject: str = Depends(get_current_subject),
+) -> DownloadSpeedLimitResponse:
+    try:
+        return DownloadSpeedLimitResponse(mbps = get_download_speed_limit_mbps())
+    except DownloadSpeedLimitUnavailableError as exc:
+        raise HTTPException(status_code = 503, detail = str(exc)) from None
+
+
+@_owner_settings_router.put("/download-speed-limit", response_model = DownloadSpeedLimitResponse)
+def update_download_speed_limit(
+    payload: DownloadSpeedLimitPayload, current_subject: str = Depends(get_current_subject)
+) -> DownloadSpeedLimitResponse:
+    try:
+        mbps = set_download_speed_limit_mbps(payload.mbps)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_error_detail(exc, fallback = "Invalid download speed limit."),
+            event = "settings.update_download_speed_limit_failed",
+            log = logger,
+        ) from exc
+    return DownloadSpeedLimitResponse(mbps = mbps)
+
+
+def _hub_settings_response(settings: HubSettings) -> HubSettingsResponse:
+    return HubSettingsResponse(
+        hf_endpoint = settings.hf_endpoint,
+        datasets_server_follows_endpoint = settings.datasets_server_follows_endpoint,
+        source = settings.source,
+        active_source = active_source(),
+    )
+
+
+# Owner only: the endpoint can name a private address that other accounts' clients must not learn.
+@_owner_settings_router.get("/hub", response_model = HubSettingsResponse)
+def get_hub(
+    request: Request, current_subject: str = Depends(get_current_subject)
+) -> HubSettingsResponse:
+    from hub import endpoint_proxy
+    from utils.client_ip import client_ip
+    from utils.hf_endpoint import (
+        DEFAULTS_BY_HEALTH_KEY,
+        browser_hf_endpoint,
+        endpoint_is_reachable_by,
+    )
+
+    response = _hub_settings_response(get_hub_settings())
+    endpoint = browser_hf_endpoint()
+    if active_source() == "huggingface" and endpoint_is_reachable_by(endpoint, client_ip(request)):
+        response.page_base = endpoint
+        response.page_base_relay = endpoint_proxy.relay_path(
+            endpoint_proxy.HUB_PREFIX, endpoint, DEFAULTS_BY_HEALTH_KEY["hf_endpoint"]
+        )
+    return response
+
+
+@_owner_settings_router.put("/hub", response_model = HubSettingsResponse)
+def update_hub(
+    payload: HubSettingsPayload,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> HubSettingsResponse:
+    # The endpoint receives the installation's Hugging Face token, like the token routes above.
+    require_ui_session(via_api_key)
+    try:
+        settings = set_hub_settings(payload.hf_endpoint, payload.datasets_server_follows_endpoint)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_error_detail(exc, fallback = "Invalid Hugging Face endpoint."),
+            event = "settings.update_hub_failed",
+            log = logger,
+        ) from exc
+    return _hub_settings_response(settings)
+
+
+@_owner_settings_router.put("/hub/source", response_model = HubSettingsResponse)
+def update_hub_source(
+    payload: HubSourcePayload,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> HubSettingsResponse:
+    require_ui_session(via_api_key)
+    return _hub_settings_response(set_hub_source(payload.source))
+
+
+@_owner_settings_router.post("/hub/source-notice", response_model = HubSourceNoticeResponse)
+def claim_hub_source_notice(
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> HubSourceNoticeResponse:
+    """Keep the automatic ModelScope default; granted once, to the UI that tells the owner."""
+    require_ui_session(via_api_key)
+    return HubSourceNoticeResponse(granted = claim_automatic_source())
+
+
+@_owner_settings_router.post("/xet-notice/reserve", response_model = XetNoticeResponse)
 def post_xet_notice_reserve(
     payload: XetNoticeReservePayload, current_subject: str = Depends(get_current_subject)
 ) -> XetNoticeResponse:
@@ -1190,14 +2298,40 @@ def post_xet_notice_reserve(
     return XetNoticeResponse(**result)
 
 
-@router.get("/chat-preferences", response_model = ChatPreferencesResponse)
+@_account_settings_router.post(
+    "/igpu-carveout-notice/dismiss", response_model = IgpuCarveoutNoticeResponse
+)
+def post_igpu_carveout_notice_dismiss(
+    payload: IgpuCarveoutNoticeDismissPayload, current_subject: str = Depends(get_current_subject)
+) -> IgpuCarveoutNoticeResponse:
+    """Stop offering the integrated-GPU memory advice at this allocation.
+
+    Stored server-side rather than in the browser: an Unsloth origin is not stable,
+    so a per-origin store hands out a fresh notice every time the port moves.
+    """
+    from utils.igpu_carveout_notice_settings import dismiss_notice
+
+    try:
+        stored = dismiss_notice(payload.current_gb)
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            safe_error_detail(exc, fallback = "Could not dismiss the GPU memory notice."),
+            event = "settings.dismiss_igpu_carveout_notice_failed",
+            log = logger,
+        ) from exc
+    return IgpuCarveoutNoticeResponse(dismissed_at_gb = stored)
+
+
+@_account_settings_router.get("/chat-preferences", response_model = ChatPreferencesResponse)
 def get_chat_preferences(
     current_subject: str = Depends(get_current_subject),
 ) -> ChatPreferencesResponse:
     return _chat_preferences_response()
 
 
-@router.put("/chat-preferences", response_model = ChatPreferencesResponse)
+@_account_settings_router.put("/chat-preferences", response_model = ChatPreferencesResponse)
 def update_chat_preferences(
     payload: ChatPreferencesPayload, current_subject: str = Depends(get_current_subject)
 ) -> ChatPreferencesResponse:
@@ -1214,7 +2348,7 @@ def update_chat_preferences(
     return _chat_preferences_response(enabled)
 
 
-@router.post("/chat-preferences/migrate", response_model = ChatPreferencesResponse)
+@_account_settings_router.post("/chat-preferences/migrate", response_model = ChatPreferencesResponse)
 def migrate_chat_preferences(
     payload: ChatPreferencesMigrationPayload, current_subject: str = Depends(get_current_subject)
 ) -> ChatPreferencesResponse:
@@ -1231,12 +2365,12 @@ def migrate_chat_preferences(
     return _chat_preferences_response(enabled)
 
 
-@router.get("/model-memory", response_model = ModelMemoryResponse)
+@_owner_settings_router.get("/model-memory", response_model = ModelMemoryResponse)
 def get_model_memory(current_subject: str = Depends(get_current_subject)) -> ModelMemoryResponse:
     return _model_memory_response()
 
 
-@router.put("/model-memory", response_model = ModelMemoryResponse)
+@_owner_settings_router.put("/model-memory", response_model = ModelMemoryResponse)
 def update_model_memory(
     payload: ModelMemoryPayload, current_subject: str = Depends(get_current_subject)
 ) -> ModelMemoryResponse:
@@ -1262,6 +2396,8 @@ _LAST_LOCAL_MODEL_LOCK = threading.Lock()
 
 def _last_local_model_key(subject: str) -> str:
     """Per-subject key: one shared row would hand user B user A's last model."""
+    if not current_account().is_owner:
+        subject = current_account().account_id
     subject = (subject or "").strip()
     if not subject:
         return LAST_LOCAL_MODEL_SETTING_KEY
@@ -1271,8 +2407,7 @@ def _last_local_model_key(subject: str) -> str:
 
 
 def _read_last_local_model(subject: str) -> "dict | None":
-    """The subject's record, falling back to the pre-scoping shared row so an
-    upgrade keeps the model the install already remembered."""
+    """Subject's record, else the pre-scoping shared row so upgrades keep the remembered model."""
     from storage.studio_db import get_app_setting
 
     stored = get_app_setting(_last_local_model_key(subject), None)
@@ -1291,8 +2426,7 @@ class LastLocalModelPayload(BaseModel):
     gguf_variant: Optional[str] = Field(default = None, max_length = MAX_GGUF_VARIANT_KEY_LEN)
     # Epoch ms of the load; orders writes from surfaces that keep their own local shadow.
     loaded_at: Optional[int] = Field(default = None, ge = 0)
-    # The client clock when the request was sent: the skew (server_now - client_now)
-    # translates loaded_at into the server frame. Never persisted.
+    # Client clock at send; skew (server_now - client_now) maps loaded_at to server time. Not persisted.
     client_now: Optional[int] = Field(default = None, ge = 0)
 
 
@@ -1305,7 +2439,7 @@ class LastLocalModelResponse(BaseModel):
     server_now: Optional[int] = None
 
 
-@router.get("/last-local-model", response_model = LastLocalModelResponse)
+@_account_settings_router.get("/last-local-model", response_model = LastLocalModelResponse)
 def get_last_local_model(
     current_subject: str = Depends(get_current_subject),
 ) -> LastLocalModelResponse:
@@ -1320,14 +2454,13 @@ def get_last_local_model(
     return LastLocalModelResponse(**payload.model_dump(exclude = {"client_now"}), server_now = _now)
 
 
-@router.put("/last-local-model", response_model = LastLocalModelResponse)
+@_account_settings_router.put("/last-local-model", response_model = LastLocalModelResponse)
 def update_last_local_model(
     payload: LastLocalModelPayload, current_subject: str = Depends(get_current_subject)
 ) -> LastLocalModelResponse:
     from storage.studio_db import upsert_app_settings
 
-    # loaded_at orders stamped writes so a delayed older PUT cannot overwrite a newer
-    # load; the stored record is returned. Unstamped writes stay last-write-wins.
+    # loaded_at orders stamped writes so a delayed older PUT cannot overwrite a newer load.
     _server_now = int(time.time() * 1000)
     _key = _last_local_model_key(current_subject)
     with _LAST_LOCAL_MODEL_LOCK:
@@ -1359,12 +2492,138 @@ def update_last_local_model(
     )
 
 
-@router.get("/vram-budget", response_model = VramBudgetResponse)
+class DiffusionAcceleratorFallbackRecord(BaseModel):
+    accelerator: str
+    fallback: Optional[str] = None
+    # Qualifying failures under the current fingerprint; `proven` means one named the BUILD.
+    strikes: int = 0
+    proven: bool = False
+    diverting: bool = False
+    # Taken under a different driver, bundle or set of cards, so it is already inert.
+    stale: bool = False
+
+
+class DiffusionAcceleratorFallbackResponse(BaseModel):
+    records: list[DiffusionAcceleratorFallbackRecord] = []
+    # False when UNSLOTH_DIFFUSION_SD_CPP_VULKAN_FALLBACK is off, where no record can divert.
+    enabled: bool = True
+    diverting: bool = False
+
+
+PINNED_MODELS_SETTING_KEY = "model_picker_pinned"
+PINNED_CONNECTED_MODELS_SETTING_KEY = "model_picker_pinned_connected"
+# Embedding models pinned to the RAG menu.
+PINNED_EMBEDDING_MODELS_SETTING_KEY = "rag_embedding_pinned"
+MAX_PINNED_MODELS = 512
+# Room for a "::quant" suffix or an "external::<connection>::" prefix on top of a model id.
+_MAX_PIN_KEY_LEN = MAX_MODEL_OVERRIDE_KEY_LEN + 512
+_PinKey = Annotated[str, StringConstraints(min_length = 1, max_length = _MAX_PIN_KEY_LEN)]
+
+
+class PinnedModelsPayload(BaseModel):
+    """Either list may be omitted; only what is sent is replaced."""
+
+    model_config = ConfigDict(extra = "forbid")
+
+    pinned: Optional[list[_PinKey]] = Field(default = None, max_length = MAX_PINNED_MODELS)
+    connected: Optional[list[_PinKey]] = Field(default = None, max_length = MAX_PINNED_MODELS)
+    embedding: Optional[list[_PinKey]] = Field(default = None, max_length = MAX_PINNED_MODELS)
+
+
+class PinnedModelsResponse(BaseModel):
+    # None = never stored, so the browser seeds it.
+    pinned: Optional[list[str]] = None
+    connected: Optional[list[str]] = None
+    embedding: Optional[list[str]] = None
+
+
+def _pinned_models_response() -> PinnedModelsResponse:
+    from storage.studio_db import get_app_settings
+
+    stored = get_app_settings(
+        [
+            PINNED_MODELS_SETTING_KEY,
+            PINNED_CONNECTED_MODELS_SETTING_KEY,
+            PINNED_EMBEDDING_MODELS_SETTING_KEY,
+        ]
+    )
+
+    def _ids(value: Any) -> Optional[list[str]]:
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else None
+
+    return PinnedModelsResponse(
+        pinned = _ids(stored.get(PINNED_MODELS_SETTING_KEY)),
+        connected = _ids(stored.get(PINNED_CONNECTED_MODELS_SETTING_KEY)),
+        embedding = _ids(stored.get(PINNED_EMBEDDING_MODELS_SETTING_KEY)),
+    )
+
+
+@_account_settings_router.get("/pinned-models", response_model = PinnedModelsResponse)
+def get_pinned_models(current_subject: str = Depends(get_current_subject)) -> PinnedModelsResponse:
+    """Per-account picker pins: an account switch clears the browser copy."""
+    return _pinned_models_response()
+
+
+@_account_settings_router.put("/pinned-models", response_model = PinnedModelsResponse)
+def update_pinned_models(
+    payload: PinnedModelsPayload, current_subject: str = Depends(get_current_subject)
+) -> PinnedModelsResponse:
+    from storage.studio_db import upsert_app_settings
+
+    updates: dict[str, Any] = {}
+    if payload.pinned is not None:
+        updates[PINNED_MODELS_SETTING_KEY] = list(dict.fromkeys(payload.pinned))
+    if payload.connected is not None:
+        updates[PINNED_CONNECTED_MODELS_SETTING_KEY] = list(dict.fromkeys(payload.connected))
+    if payload.embedding is not None:
+        updates[PINNED_EMBEDDING_MODELS_SETTING_KEY] = list(dict.fromkeys(payload.embedding))
+    if updates:
+        upsert_app_settings(updates, read_back = False)
+    return _pinned_models_response()
+
+
+def _diffusion_accelerator_fallback_response() -> DiffusionAcceleratorFallbackResponse:
+    from core.inference.sd_cpp_backend import accelerator_runtime_failure_state
+    return DiffusionAcceleratorFallbackResponse(**accelerator_runtime_failure_state())
+
+
+@_owner_settings_router.get(
+    "/diffusion-accelerator-fallback", response_model = DiffusionAcceleratorFallbackResponse
+)
+def get_diffusion_accelerator_fallback(
+    current_subject: str = Depends(get_current_subject),
+) -> DiffusionAcceleratorFallbackResponse:
+    """Which native diffusion accelerators this host has been recorded as unable to run.
+
+    Upstream publishes one generic ROCm stable-diffusion.cpp build, not one per gfx arch, so a card
+    it carries no kernels for cannot start it and the host moves to Vulkan (#9278, #8814).
+    """
+    return _diffusion_accelerator_fallback_response()
+
+
+@_owner_settings_router.delete(
+    "/diffusion-accelerator-fallback", response_model = DiffusionAcceleratorFallbackResponse
+)
+def clear_diffusion_accelerator_fallback(
+    current_subject: str = Depends(get_current_subject),
+) -> DiffusionAcceleratorFallbackResponse:
+    """Forget the records, so the next load tries this host's own accelerator again.
+
+    A driver upgrade or a new card retires them through the fingerprint; this is the way back for a
+    fix it cannot see. Reinstalling does not clear them: the record lives in settings, not the tree.
+    """
+    from core.inference.sd_cpp_backend import clear_accelerator_runtime_failures
+
+    clear_accelerator_runtime_failures()
+    return _diffusion_accelerator_fallback_response()
+
+
+@_owner_settings_router.get("/vram-budget", response_model = VramBudgetResponse)
 def get_vram_budget(current_subject: str = Depends(get_current_subject)) -> VramBudgetResponse:
     return _vram_budget_response()
 
 
-@router.put("/vram-budget", response_model = VramBudgetResponse)
+@_owner_settings_router.put("/vram-budget", response_model = VramBudgetResponse)
 def update_vram_budget(
     payload: VramBudgetPayload, current_subject: str = Depends(get_current_subject)
 ) -> VramBudgetResponse:
@@ -1384,17 +2643,44 @@ def update_vram_budget(
 class CodingAgentsResponse(BaseModel):
     # All agents `unsloth start` supports, in the CLI's declared order.
     agents: tuple[str, ...] = CODING_AGENTS
-    # Subset of `agents` whose CLI binary was found on PATH; the frontend uses
-    # this to default the API-keys panel to a command the user can run as-is.
+    # Subset of `agents` whose CLI is on PATH, used to default the API-keys panel's command.
     detected: list[str]
 
 
-@router.get("/coding-agents", response_model = CodingAgentsResponse)
+@_owner_settings_router.get("/coding-agents", response_model = CodingAgentsResponse)
 def get_coding_agents(current_subject: str = Depends(get_current_subject)) -> CodingAgentsResponse:
     return CodingAgentsResponse(detected = detect_installed_coding_agents())
 
 
-@router.get("/openai-auto-switch", response_model = OpenAIAutoSwitchResponse)
+class ChatImageSwapSetting(BaseModel):
+    enabled: StrictBool
+
+
+class ChatImageSwapSettingResponse(ChatImageSwapSetting):
+    managed_by_env: bool
+
+
+@_owner_settings_router.get("/chat-image-swap", response_model = ChatImageSwapSettingResponse)
+def get_chat_image_swap_setting():
+    import os
+    from core.inference.chat_media_swap import SWAP_ENV, swap_enabled
+    return ChatImageSwapSettingResponse(
+        enabled = swap_enabled(), managed_by_env = SWAP_ENV in os.environ
+    )
+
+
+@_owner_settings_router.put("/chat-image-swap", response_model = ChatImageSwapSettingResponse)
+def update_chat_image_swap_setting(payload: ChatImageSwapSetting):
+    from core.inference.chat_media_swap import SWAP_SETTING_KEY
+    from storage.studio_db import upsert_app_settings
+    from utils.openai_auto_switch_settings import _invalidate
+
+    upsert_app_settings({SWAP_SETTING_KEY: payload.enabled})
+    _invalidate(SWAP_SETTING_KEY)
+    return get_chat_image_swap_setting()
+
+
+@_owner_settings_router.get("/openai-auto-switch", response_model = OpenAIAutoSwitchResponse)
 def get_openai_auto_switch(
     current_subject: str = Depends(get_current_subject),
 ) -> OpenAIAutoSwitchResponse:
@@ -1411,7 +2697,7 @@ def get_openai_auto_switch(
     )
 
 
-@router.put("/openai-auto-switch", response_model = OpenAIAutoSwitchResponse)
+@_owner_settings_router.put("/openai-auto-switch", response_model = OpenAIAutoSwitchResponse)
 def update_openai_auto_switch(
     payload: OpenAIAutoSwitchPayload, current_subject: str = Depends(get_current_subject)
 ) -> OpenAIAutoSwitchResponse:
@@ -1442,11 +2728,13 @@ def update_openai_auto_switch(
             log = logger,
         ) from exc
     idle_unload_active = get_auto_unload_idle_seconds() > 0
-    if not keep_kv or not idle_unload_is_configured():
-        # Drop already-saved chat context too. Configured, not effective: residency
-        # zeroes the TTL, and that must not discard KV the user still wants.
-        from core.inference.llama_keepwarm import purge_kv_resume
+    from core.inference.llama_keepwarm import purge_kv_resume
+
+    if not keep_kv:
         purge_kv_resume()
+    elif not idle_unload_is_configured():
+        # Only the chat TTL's own stash; one kept across a media swap survives a TTL save.
+        purge_kv_resume(origin = "idle")
     return OpenAIAutoSwitchResponse(
         enabled = enabled,
         auto_unload_idle_seconds = idle_seconds,
@@ -1460,7 +2748,66 @@ def update_openai_auto_switch(
     )
 
 
-@router.get("/openai-auto-switch/overrides", response_model = ModelOverridesResponse)
+class ModelAliasEntry(BaseModel):
+    name: str
+    model: str
+    load_settings: Optional[dict[str, Any]] = None
+
+
+class ModelAliasesPayload(BaseModel):
+    aliases: list[ModelAliasEntry] = Field(default_factory = list)
+    revision: Optional[str] = None
+
+
+class ModelAliasesResponse(BaseModel):
+    aliases: list[ModelAliasEntry]
+    revision: str
+
+
+@_owner_settings_router.get("/model-aliases", response_model = ModelAliasesResponse)
+def get_model_aliases_setting(
+    current_subject: str = Depends(get_current_subject),
+) -> ModelAliasesResponse:
+    from utils.model_aliases import get_model_aliases, model_aliases_revision
+    aliases = get_model_aliases()
+    return ModelAliasesResponse(aliases = aliases, revision = model_aliases_revision(aliases))
+
+
+@_owner_settings_router.put("/model-aliases", response_model = ModelAliasesResponse)
+async def update_model_aliases_setting(
+    payload: ModelAliasesPayload, current_subject: str = Depends(get_current_subject)
+) -> ModelAliasesResponse:
+    from core.systemone import catalog as decision_catalog
+    from routes.inference import _openai_catalog_objects
+    from utils.model_aliases import AliasConflict, model_aliases_revision, set_model_aliases
+
+    # Decision ids (clef, laya-multilingual) are reserved even while that API is off.
+    objects = await _openai_catalog_objects()
+    model_ids = [o["id"] for o in objects if isinstance(o.get("id"), str)]
+    model_ids += list(decision_catalog.CHECKPOINTS)
+    try:
+        aliases = await asyncio.to_thread(
+            set_model_aliases,
+            [entry.model_dump(exclude_unset = True) for entry in payload.aliases],
+            model_ids,
+            payload.revision,
+        )
+    except AliasConflict as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_curated_detail(exc, fallback = "Invalid model alias."),
+            event = "settings.update_model_aliases_failed",
+            log = logger,
+        ) from exc
+    return ModelAliasesResponse(aliases = aliases, revision = model_aliases_revision(aliases))
+
+
+@_account_settings_router.get(
+    "/openai-auto-switch/overrides", response_model = ModelOverridesResponse
+)
 def get_openai_auto_switch_overrides(
     model_id: Optional[str] = None,
     alias_id: Optional[str] = None,
@@ -1494,19 +2841,7 @@ def _bare_model_id(model_id: str) -> Optional[str]:
 
 
 def _fallback_supplies_extra_args(model_id: str, target_id: str) -> bool:
-    """Whether a load for this model would still pick flags off another entry.
-
-    The carry-over copies a legacy bare ``repo`` row's flags onto the first
-    ``repo:QUANT`` save and leaves the bare row in place, and a load reads the
-    qualified key first and the bare one after it. So clearing the box for the quant
-    is only a clear while the quant keeps a row of its own: an all-default save
-    stores nothing, and the next load falls through to a row no page can show.
-
-    Answered rather than repaired. Stripping the flags off the bare row was the first
-    fix and it is too broad: that row is the fallback for every quant that has no row,
-    so forgetting Q4's flags took Q6's with them, and it did nothing at all when a
-    sibling quant had a row of its own.
-    """
+    """A quant's cleared flags only stick if it has its own row; the bare repo row is the fallback."""
     from utils.openai_auto_switch_settings import get_model_override
 
     for candidate in (
@@ -1522,13 +2857,63 @@ def _fallback_supplies_extra_args(model_id: str, target_id: str) -> bool:
     return False
 
 
-def _other_quants_remain(bare_id: str, removed_ids: list[str]) -> bool:
-    """Whether a quant of ``bare_id`` other than the ones being removed still has an entry.
+def _fallback_supplies_reasoning_flag(model_id: str, target_id: str) -> bool:
+    """Keeps the -1 tombstone so the qualified row still shadows any fallback reasoning flag."""
+    from core.inference.llama_server_args import (
+        parse_reasoning_budget_message_override,
+        parse_reasoning_budget_override,
+    )
+    from utils.openai_auto_switch_settings import get_model_override
 
-    Such a quant has its own settings and never reads the bare fallback, so this is not
-    "is anyone inheriting" but "is this forget the last one for the model". If it is not,
-    the bare entry stays: an inheriting quant is exactly what it is there for.
-    """
+    for candidate in (
+        _bare_model_id(model_id),
+        _legacy_standalone_gguf_key(model_id),
+    ):
+        if not candidate or candidate == target_id:
+            continue
+        stored = get_model_override(candidate)
+        if stored.get("reasoning_budget", -1) != -1 or stored.get("reasoning_budget_message"):
+            return True
+        stored_args = stored.get("llama_extra_args")
+        if not stored_args:
+            continue
+        try:
+            if (
+                parse_reasoning_budget_override(stored_args) is not None
+                or parse_reasoning_budget_message_override(stored_args) is not None
+            ):
+                return True
+        except ValueError:
+            # A malformed stored flag is the loader's problem, not this save's.
+            continue
+    return False
+
+
+def _owner_fallback_answers(model_id: str, target_id: str) -> bool:
+    """A defaults save keeps its own row, or the account inherits the owner's flags, context and layers."""
+    from utils.openai_auto_switch_settings import cached_repo_alias_keys, get_model_override
+
+    if is_owner_context():
+        return False
+    candidates = [
+        key
+        for key in (_bare_model_id(model_id), _legacy_standalone_gguf_key(model_id))
+        if key and key != target_id
+    ]
+    # The account's own broader row answers first; the same-account rules above cover it.
+    if any(get_model_override(key) for key in candidates):
+        return False
+
+    def _owner_has_row() -> bool:
+        return any(get_model_override(key) for key in (model_id, *candidates)) or bool(
+            cached_repo_alias_keys(model_id)
+        )
+
+    return run_as(OWNER, _owner_has_row)
+
+
+def _other_quants_remain(bare_id: str, removed_ids: list[str]) -> bool:
+    """Whether another quant of bare_id keeps an entry; quants never read the bare fallback."""
     from utils.openai_auto_switch_settings import split_quant_suffix
 
     removed = {key.strip().lower() for key in removed_ids}
@@ -1543,16 +2928,7 @@ def _other_quants_remain(bare_id: str, removed_ids: list[str]) -> bool:
 
 
 def _legacy_standalone_gguf_key(model_id: str) -> Optional[str]:
-    """The stored ``<path>:LABEL`` entry for a bare standalone .gguf path, if any.
-
-    A loose file has no quant to choose between, so it is keyed by the bare path,
-    but the label derived from its filename is never empty and that is how the
-    picker keyed the same file before, so an upgraded install carries entries
-    under it. The auto-switch loader reads that spelling after the bare path
-    misses; resolve_model_override_key does not, since folding a POSIX path only
-    touches an existing suffix. None for an id that already names a quant, for a
-    repo id, and when nothing is stored under the derived key.
-    """
+    """Older builds keyed loose .gguf files as <path>:LABEL, read only after the bare path misses."""
     import os
 
     if not model_id.lower().endswith(".gguf"):
@@ -1570,18 +2946,7 @@ def _legacy_standalone_gguf_key(model_id: str) -> Optional[str]:
 
 
 def _fill_target_id(target_id: str) -> str:
-    """Where a one-time backfill write for ``target_id`` has to land.
-
-    A fill only adds, so unlike a save it cannot retire the other spelling of a cached
-    repo. Creating the snapshot-path key while the server already holds the repo id
-    would leave two entries for one quant, and the loader reads the load path before the
-    advertised id, so an upgraded browser's pre-upgrade copy would shadow the newer
-    server config on every API load. Fill into the entry already there instead: nothing
-    outranks it, and the fields it lacks still arrive.
-
-    Only in that direction. A repo-id key never outranks an existing path entry, and two
-    snapshot paths name two caches, neither of which is knowably the one loaded here.
-    """
+    """A fill only adds, so it must not create a snapshot-path key beside a server repo-id entry."""
     from core.inference.model_ids import hf_cache_repo_id
     from utils.openai_auto_switch_settings import split_quant_suffix
 
@@ -1599,23 +2964,13 @@ def _fill_target_id(target_id: str) -> str:
     return target_id
 
 
-# One override write at a time. A save stores its target key and then reads the map back to
-# retire the other spelling of the same cached repo, and a remove clears up to four keys, each
-# its own transaction: atomic on their own, but not as a sequence. This route is a plain `def`,
-# so FastAPI runs it in a threadpool, and two clients saving one quant under both spellings (the
-# repo id the picker sends and the snapshot path an upgraded install still holds) could each
-# write before either cleanup ran and then retire the other's row, leaving no override at all
-# from two saves that both returned 200. Serialize the whole handler instead: overrides are
-# written by a settings edit, never on a hot path, and the server runs one process.
+# Serializes save/remove sequences: threadpool runs could retire each other's rows.
 _override_write_lock = threading.Lock()
 
 
 def _serialized_override_write(func):
-    """Run ``func`` under _override_write_lock, keeping the handler body as it reads.
-
-    functools.wraps carries __wrapped__, which inspect.signature follows, so FastAPI still
-    sees the endpoint's own parameters and dependencies.
-    """
+    """Run ``func`` under _override_write_lock. functools.wraps carries __wrapped__, which
+    inspect.signature follows, so FastAPI still sees the endpoint's own parameters and dependencies."""
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -1625,13 +2980,20 @@ def _serialized_override_write(func):
     return wrapper
 
 
-@router.put("/openai-auto-switch/overrides", response_model = ModelOverridesResponse)
+@_account_settings_router.put(
+    "/openai-auto-switch/overrides", response_model = ModelOverridesResponse
+)
 @_serialized_override_write
 def update_openai_auto_switch_override(
     payload: ModelOverridePayload, current_subject: str = Depends(get_current_subject)
 ) -> ModelOverridesResponse:
-    from core.inference.llama_server_args import drop_managed_flags, validate_extra_args
-    from utils.openai_auto_switch_settings import get_model_override
+    from core.inference.llama_server_args import (
+        drop_managed_flags,
+        parse_ctx_override,
+        strip_shadowing_flags,
+        validate_extra_args,
+    )
+    from utils.openai_auto_switch_settings import MAX_SEQ_LENGTH_CEILING, get_model_override
 
     try:
         if payload.fill_absent_fields and payload.remove is True:
@@ -1639,9 +3001,7 @@ def update_openai_auto_switch_override(
             raise ValueError("fill_absent_fields cannot be combined with remove.")
         # Only model_id is the documented "remove"; otherwise omitted flags carry over.
         requested_extra_args = payload.llama_extra_args
-        # fill_absent_fields and mirrors_server_tuning are write modes, not saved fields:
-        # leaving either in would make every payload look non-empty (they are bools, so
-        # exclude_none does not drop them) and break the legacy "no fields means remove".
+        # Exclude write-mode bools, or every payload looks non-empty and breaks legacy remove.
         saved_fields = payload.model_dump(
             exclude = {
                 "model_id",
@@ -1649,57 +3009,88 @@ def update_openai_auto_switch_override(
                 "remove",
                 "fill_absent_fields",
                 "mirrors_server_tuning",
+                "mirrors_reasoning_budget",
+                "mirrors_spec_draft_model",
+                "mirrors_engram_precision",
             },
             exclude_none = True,
         )
         if payload.remove is not None:
             is_removal = payload.remove
         else:
-            # Both booleans are carried, not just counted: they are stored only when
-            # true, so an override whose one setting is either of them has no other
-            # saved field and would otherwise read as a removal and be deleted.
             is_removal = (
                 not payload.tensor_parallel
                 and not payload.disable_vision
+                and not payload.mlx_int8_prefill
+                and not payload.mlx_ane_prefill
+                and not payload.mlx_fast_verify
+                and not payload.mlx_preserve_dtype
+                and payload.load_in_4bit
+                # null clears just that knob, so naming one is not a forget.
+                and not {
+                    "mlx_ple_offload",
+                    "mlx_expert_offload",
+                    "npu_power_mode",
+                    "npu_prefill_chunk_len",
+                    "npu_img_pre_resize",
+                }
+                & payload.model_fields_set
                 and not {
                     key: value
                     for key, value in saved_fields.items()
-                    if key not in ("tensor_parallel", "disable_vision")
+                    if key
+                    not in (
+                        "tensor_parallel",
+                        "disable_vision",
+                        "mlx_int8_prefill",
+                        "mlx_ane_prefill",
+                        "mlx_fast_verify",
+                        "mlx_preserve_dtype",
+                        "load_in_4bit",
+                    )
                 }
             )
         if requested_extra_args is None and not is_removal:
             stored = get_model_override(payload.model_id)
-            # A fill keeps the stored flags without echoing them back through validation: one
-            # denylisted since it was saved would 400 the migration, which then retries forever.
+            # A fill skips re-validation: a newly denylisted flag would 400 the migration forever.
             if not (payload.fill_absent_fields and stored):
                 requested_extra_args = stored.get("llama_extra_args")
                 if requested_extra_args is None:
-                    # First per-quant save for flags under the bare repo id; carry them over.
                     bare_id = _bare_model_id(payload.model_id)
                     if bare_id:
                         requested_extra_args = get_model_override(bare_id).get("llama_extra_args")
                 if requested_extra_args is None:
-                    # And for a standalone .gguf upgraded from the build that keyed it by its
-                    # filename label: the bare path written here is read before that key, so
-                    # its flags would go dark with no page able to show or restore them.
+                    # Carry flags from the legacy filename-label key of a standalone .gguf.
                     legacy_id = _legacy_standalone_gguf_key(payload.model_id)
                     if legacy_id:
                         requested_extra_args = get_model_override(legacy_id).get("llama_extra_args")
                 if requested_extra_args is None:
-                    # Same for the other spelling of a cached repo, which this save retires
-                    # below: its flags have nowhere else to live, and the page cannot show them.
+                    # Cached repo's other spelling is retired by this save; its flags have nowhere else to live.
                     for alias_id in cached_repo_alias_keys(payload.model_id):
                         requested_extra_args = get_model_override(alias_id).get("llama_extra_args")
                         if requested_extra_args is not None:
                             break
+        fields_set = payload.model_fields_set
+        reset_reasoning_budget = "reasoning_budget" in fields_set and payload.reasoning_budget == -1
+        reset_reasoning_budget_message = (
+            "reasoning_budget_message" in fields_set and payload.reasoning_budget_message == ""
+        )
+        if not payload.fill_absent_fields and requested_extra_args:
+            requested_extra_args = strip_shadowing_flags(
+                requested_extra_args,
+                strip_context = False,
+                strip_cache = False,
+                strip_spec = False,
+                strip_template = False,
+                strip_split_mode = False,
+                strip_reasoning_budget = reset_reasoning_budget,
+                strip_reasoning_budget_message = reset_reasoning_budget_message,
+            )
         # Not validated on an explicit remove: a 400 would only leave the override in place.
         if payload.remove is True:
             extra_args = []
         elif payload.llama_extra_args is None:
-            # Carried over, not sent: the caller is saving some other field and this
-            # value predates the request. A flag denylisted since it was written is
-            # dropped rather than refused, or an unrelated save fails naming a flag
-            # the user may not remember writing (and cannot fix from this payload).
+            # Drop newly denylisted carried flags rather than failing an unrelated save.
             extra_args, dropped_flags = drop_managed_flags(requested_extra_args)
             if dropped_flags:
                 logger.warning(
@@ -1709,22 +3100,26 @@ def update_openai_auto_switch_override(
                 )
         else:
             extra_args = validate_extra_args(requested_extra_args)
-        # Same shape as the extra-args carry-over above, for the same reason: a save
-        # replaces the entry, so a field the caller never knew about must survive it.
-        # A client that declares it mirrors these clears by omission as usual; an
-        # older one keeps whatever is stored. On a remove the whole entry goes, so
-        # there is nothing to preserve.
-        # Gated on is_removal, not on payload.remove: the documented legacy contract is a
-        # payload carrying only model_id, which leaves remove None while is_removal is
-        # true. Carrying anything over there would rebuild a non-empty row and the clear
-        # would silently do nothing.
+        # Gated on is_removal: legacy remove is a payload with only model_id (remove is None).
         _tuning_fields = ("load_mode", "spec_draft_cache_type", "ctx_checkpoints", "cache_ram")
-        _kept_tuning = {name: getattr(payload, name) for name in _tuning_fields}
-        if not payload.mirrors_server_tuning and not is_removal:
-            # The same spellings the extra-args carry-over walks, and in the same order.
-            # A cached repo is not an ordinary folded match, so a save under the repo id
-            # while the row sits under the snapshot path finds nothing here and then
-            # retires that alias below, taking the tuning with it.
+        _reasoning_fields = ("reasoning_budget", "reasoning_budget_message")
+        _drafter_fields = ("spec_draft_model",)
+        _engram_fields = ("engram_precision",)
+        _kept_tuning = {
+            name: getattr(payload, name)
+            for name in _tuning_fields + _reasoning_fields + _drafter_fields + _engram_fields
+        }
+        # Each group is carried only for a client that does not mirror it.
+        _carried_fields = (
+            (() if payload.mirrors_server_tuning else _tuning_fields)
+            + (() if payload.mirrors_reasoning_budget else _reasoning_fields)
+            + (() if payload.mirrors_spec_draft_model else _drafter_fields)
+            + (() if payload.mirrors_engram_precision else _engram_fields)
+        )
+        _alias_row: dict = {}
+        if not is_removal:
+            # The same spellings the extra-args carry-over walks: a cached repo is not an ordinary folded match,
+            # so a save under the repo id would find nothing and retire the alias with its tuning.
             _alias_ids = [payload.model_id]
             for _candidate in (
                 _bare_model_id(payload.model_id),
@@ -1733,51 +3128,29 @@ def update_openai_auto_switch_override(
             ):
                 if _candidate and _candidate not in _alias_ids:
                     _alias_ids.append(_candidate)
-            # Load order, not the order they were collected in. A lookup reads the
-            # concrete load path before the advertised repo id, so on a cache upgraded
-            # from a build that keyed rows by path, the snapshot row is the one that
-            # applies and the one the retirement block below clears. Reading the repo
-            # row first would adopt tuning no load has ever used and drop the tuning
-            # that was live. Stable, so every other spelling keeps its position.
+            # Load order: the concrete load path is read before the advertised repo id.
             _alias_ids.sort(key = lambda _key: not is_cache_load_path_key(_key))
-            # Taken as a unit from the first row that exists, not field by field down
-            # the list. A load stops at the first non-empty row (resolve_override_for_load)
-            # rather than merging, so tuning in a row that never wins is dormant, and
-            # filling a gap in the winner from a loser would switch it on as a side effect
-            # of saving something unrelated. Single-valued above, so the distinction only
-            # shows up here.
+            # Take tuning as a unit from the first existing row; loads do not merge rows.
             for _alias_id in _alias_ids:
-                _stored_tuning = get_model_override(_alias_id)
-                if not _stored_tuning:
+                _alias_row = get_model_override(_alias_id)
+                if not _alias_row:
                     continue
-                for name in _tuning_fields:
+                for name in _carried_fields:
                     if _kept_tuning[name] is None:
-                        _kept_tuning[name] = _stored_tuning.get(name)
+                        _kept_tuning[name] = _alias_row.get(name)
                 break
+        removed_keys: list[str] = []
         if payload.remove is True:
-            # An explicit remove wins over any other field. Remove the key a load resolves to,
-            # not the literal one sent (the browser normalizes casing), and every spelling:
-            # clearing one of two leaves the survivor as the sole fold match.
+            # Remove every resolved spelling, or a survivor becomes the sole fold match.
             target_ids = resolve_model_override_keys(payload.model_id) or [
                 payload.model_id,
             ]
-            for target_id in target_ids:
-                set_model_override(target_id, llama_extra_args = [], max_seq_length = None)
-            # A standalone .gguf is keyed by its bare path now, but a load also reads the
-            # filename-derived <path>:LABEL an upgraded install holds, which would outlive this.
+            removed_keys.extend(target_ids)
+            # Standalone .gguf is keyed by bare path now; the old <path>:LABEL entry is also removed here.
             legacy_id = _legacy_standalone_gguf_key(payload.model_id)
             if legacy_id and legacy_id not in target_ids:
-                set_model_override(
-                    legacy_id,
-                    llama_extra_args = [],
-                    max_seq_length = None,
-                )
-            # The mirror image of the carry-over above: a save under repo:QUANT copies the
-            # flags off a legacy bare `repo` entry and leaves it in place, and the loader falls
-            # back to it when the qualified key misses, so clearing only the qualified key hands
-            # the same flags straight back and the forget does nothing. Nothing in the UI can
-            # reach that bare entry. Only once it is nobody else's fallback, though: it backs
-            # every quant with no entry of its own, so forgetting Q4 must not strip Q8.
+                removed_keys.append(legacy_id)
+            # Also clear the legacy bare `repo` entry, but only when no other quant falls back to it.
             bare_id = _bare_model_id(payload.model_id)
             if (
                 bare_id
@@ -1787,64 +3160,140 @@ def update_openai_auto_switch_override(
                     target_ids,
                 )
             ):
-                set_model_override(
-                    bare_id,
-                    llama_extra_args = [],
-                    max_seq_length = None,
-                )
-            # And the other spelling of a cached repo: the loader reads the load path before
-            # the advertised id, so clearing only the id leaves the path entry still applying.
+                removed_keys.append(bare_id)
+            # Cached repo's other spelling: the loader reads the load path before the id, so clear it too.
             for alias_id in cached_repo_alias_keys(payload.model_id):
-                set_model_override(alias_id, llama_extra_args = [], max_seq_length = None)
+                if alias_id not in removed_keys:
+                    removed_keys.append(alias_id)
+            for removed_id in removed_keys:
+                set_model_override(removed_id, llama_extra_args = [], max_seq_length = None)
         else:
-            # Save under the key a load resolves to, as the removal branch does: the literal
-            # id would leave two keys for one model, making every other casing ambiguous.
+            # Save under the resolved key so one model never has two keys.
             target_id = resolve_model_override_key(payload.model_id) or payload.model_id
             if payload.fill_absent_fields:
-                # A fill retires nothing below, so it must not create the higher-priority
-                # spelling of a row the server already holds.
+                # A fill retires nothing, so it must not create a higher-priority spelling of an existing row.
                 target_id = _fill_target_id(target_id)
-            # An explicit clear keeps a row even when nothing else is set, so long as a
-            # fallback would otherwise answer for this model: "no launch flags" and
-            # "nothing stored" are the same thing everywhere else, and different here.
-            # Written on the quant's own key, so no other quant is touched.
+            # Keep an explicitly empty row when a fallback would otherwise answer for this model.
             keep_empty = (
                 payload.llama_extra_args == []
                 and not payload.fill_absent_fields
                 and _fallback_supplies_extra_args(payload.model_id, target_id)
+            ) or (
+                # A managed account's explicit save shadows the owner's row, defaults included.
+                not is_removal
+                and not payload.fill_absent_fields
+                and _owner_fallback_answers(payload.model_id, target_id)
             )
+            # Unsent defaults are still written when a broader entry would answer with the flag this row shadows.
+            _kept_reasoning_budget = _kept_tuning["reasoning_budget"]
+            _kept_reasoning_budget_message = _kept_tuning["reasoning_budget_message"]
+            if (
+                not payload.fill_absent_fields
+                and _kept_reasoning_budget is None
+                and _kept_reasoning_budget_message is None
+                and _fallback_supplies_reasoning_flag(payload.model_id, target_id)
+            ):
+                _kept_reasoning_budget = -1
+                _kept_reasoning_budget_message = ""
+            # llama.cpp takes the last -c; store it as the context or auto-switch strips it (#11511).
+            max_seq_length = payload.max_seq_length
+            custom_context_length = payload.custom_context_length
+            if payload.llama_extra_args is not None and not payload.fill_absent_fields:
+                try:
+                    explicit_ctx = parse_ctx_override(extra_args)
+                except ValueError:
+                    explicit_ctx = None
+                # Past the stored ceiling the field would be dropped, leaving the flag unchecked.
+                if explicit_ctx and explicit_ctx <= MAX_SEQ_LENGTH_CEILING:
+                    if max_seq_length is not None:
+                        max_seq_length = explicit_ctx
+                    if custom_context_length is not None:
+                        custom_context_length = explicit_ctx
+            tensor_split = payload.tensor_split
+            if "tensor_split" not in fields_set:
+                previous = get_model_override(target_id)
+                if previous.get("gpu_ids") == payload.gpu_ids and previous.get(
+                    "gpu_index_kind", "physical"
+                ) == (payload.gpu_index_kind or "physical"):
+                    tensor_split = previous.get("tensor_split")
             set_model_override(
                 target_id,
                 llama_extra_args = extra_args,
                 keep_empty_extra_args = keep_empty,
-                max_seq_length = payload.max_seq_length,
-                custom_context_length = payload.custom_context_length,
+                engine_parallelism = payload.engine_parallelism
+                if payload.engine_parallelism is not None or is_removal
+                else get_model_override(target_id).get("engine_parallelism"),
+                engine_precision = payload.engine_precision
+                if payload.engine_precision is not None or is_removal
+                else get_model_override(target_id).get("engine_precision"),
+                engine = payload.engine
+                if payload.engine is not None or is_removal
+                else get_model_override(target_id).get("engine"),
+                **{
+                    field: getattr(payload, field)
+                    if field in fields_set or is_removal
+                    else get_model_override(target_id).get(field)
+                    for field in (
+                        "engine_kv_cache_dtype",
+                        "engine_seed",
+                        "engine_gpu_memory_utilization",
+                    )
+                },
+                # Omitted keeps what the row a load reads holds, which may be an alias retired below.
+                **{
+                    field: getattr(payload, field)
+                    if field in fields_set or is_removal
+                    else (_alias_row or get_model_override(target_id)).get(field)
+                    for field in (
+                        "mlx_ple_offload",
+                        "mlx_expert_offload",
+                        "npu_power_mode",
+                        "npu_prefill_chunk_len",
+                        "npu_img_pre_resize",
+                    )
+                },
+                max_seq_length = max_seq_length,
+                custom_context_length = custom_context_length,
                 kv_cache_dtype = payload.kv_cache_dtype,
-                mlx_kv_bits = payload.mlx_kv_bits,
+                mlx_kv_quant = payload.mlx_kv_quant,
                 speculative_type = payload.speculative_type,
                 spec_draft_n_max = payload.spec_draft_n_max,
+                spec_draft_model = _kept_tuning["spec_draft_model"],
                 n_parallel = payload.n_parallel,
+                reasoning_budget = (
+                    None
+                    if payload.fill_absent_fields and reset_reasoning_budget
+                    else _kept_reasoning_budget
+                ),
+                reasoning_budget_message = (
+                    None
+                    if payload.fill_absent_fields and reset_reasoning_budget_message
+                    else _kept_reasoning_budget_message
+                ),
                 n_batch = payload.n_batch,
                 n_ubatch = payload.n_ubatch,
                 load_mode = _kept_tuning["load_mode"],
                 spec_draft_cache_type = _kept_tuning["spec_draft_cache_type"],
                 ctx_checkpoints = _kept_tuning["ctx_checkpoints"],
                 cache_ram = _kept_tuning["cache_ram"],
+                engram_precision = _kept_tuning["engram_precision"],
                 tensor_parallel = payload.tensor_parallel,
                 disable_vision = payload.disable_vision,
+                mlx_int8_prefill = payload.mlx_int8_prefill,
+                mlx_ane_prefill = payload.mlx_ane_prefill,
+                mlx_fast_verify = payload.mlx_fast_verify,
+                mlx_preserve_dtype = payload.mlx_preserve_dtype,
+                load_in_4bit = payload.load_in_4bit,
                 chat_template_override = payload.chat_template_override,
                 gpu_memory_mode = payload.gpu_memory_mode,
                 gpu_layers = payload.gpu_layers,
                 n_cpu_moe = payload.n_cpu_moe,
                 gpu_ids = payload.gpu_ids,
+                tensor_split = tensor_split,
+                gpu_index_kind = payload.gpu_index_kind,
                 fill_absent_fields = payload.fill_absent_fields,
             )
-            # A repo cached outside the active HF cache is keyed here by its repo id, while the
-            # loader reads the snapshot path first and an older release keyed the row by that
-            # path, so an upgrade can hold both. Retire the spelling this save supersedes (its
-            # flags were carried over above), or the leftover outranks the key just written.
-            # After the write, so a rejected save deletes nothing. Not on a fill: that pass only
-            # adds, and the migration mirroring both spellings must not delete either.
+            # A repo cached outside the active HF cache is keyed here by its repo id
             if not payload.fill_absent_fields:
                 for alias_id in cached_repo_alias_keys(target_id):
                     set_model_override(alias_id, llama_extra_args = [], max_seq_length = None)
@@ -1856,7 +3305,55 @@ def update_openai_auto_switch_override(
             event = "settings.update_model_override_failed",
             log = logger,
         ) from exc
-    return ModelOverridesResponse(overrides = get_model_overrides())
+    return ModelOverridesResponse(overrides = get_model_overrides(), removed_keys = removed_keys)
+
+
+class ModelSamplingDefaultsPayload(BaseModel):
+    """One model's saved sampling defaults. A null or missing field follows the model's recommendation;
+    all of them null forgets the model."""
+
+    model_id: str = Field(..., min_length = 1, max_length = MAX_MODEL_OVERRIDE_KEY_LEN)
+    sampling: Optional[dict[str, Optional[float]]] = None
+
+
+class ModelSamplingDefaultsResponse(BaseModel):
+    defaults: dict[str, dict]
+    # What a request naming the given model gets, resolved here so the browser need not mirror the key rules.
+    resolved: Optional[dict] = None
+
+
+@_account_settings_router.get(
+    "/model-sampling-defaults", response_model = ModelSamplingDefaultsResponse
+)
+def get_model_sampling_defaults_route(
+    model_id: Optional[str] = None, current_subject: str = Depends(get_current_subject)
+) -> ModelSamplingDefaultsResponse:
+    from utils.model_sampling_defaults import get_model_sampling_defaults, saved_sampling_defaults
+    return ModelSamplingDefaultsResponse(
+        defaults = get_model_sampling_defaults(),
+        resolved = saved_sampling_defaults(model_id) if model_id else None,
+    )
+
+
+@_account_settings_router.put(
+    "/model-sampling-defaults", response_model = ModelSamplingDefaultsResponse
+)
+def update_model_sampling_defaults_route(
+    payload: ModelSamplingDefaultsPayload, current_subject: str = Depends(get_current_subject)
+) -> ModelSamplingDefaultsResponse:
+    from utils.model_sampling_defaults import (
+        get_model_sampling_defaults,
+        saved_sampling_defaults,
+        set_model_sampling_defaults,
+    )
+    try:
+        set_model_sampling_defaults(payload.model_id, payload.sampling)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    return ModelSamplingDefaultsResponse(
+        defaults = get_model_sampling_defaults(),
+        resolved = saved_sampling_defaults(payload.model_id),
+    )
 
 
 class EmbeddingModelPayload(BaseModel):
@@ -1864,7 +3361,7 @@ class EmbeddingModelPayload(BaseModel):
     # The repo /resolve named, stored so the loader opens what was downloaded.
     gguf_repo: Optional[str] = Field(default = None, max_length = MAX_EMBEDDING_MODEL_LENGTH)
     # And the backend it needs, so a model with no GGUF is not sent to llama-server.
-    backend: Optional[Literal["llama", "sentence-transformers"]] = None
+    backend: Optional[Literal["llama", "sentence-transformers", "connection"]] = None
     # Token for gated/private repos during verification (not stored).
     hf_token: Optional[str] = Field(default = None, max_length = 512)
     # Skip HF verification (offline installs, local paths HF can't see).
@@ -1879,13 +3376,53 @@ class EmbeddingModelResponse(BaseModel):
     is_custom: bool
     # Whether THIS model is held in memory right now, for the status line.
     loaded: bool = False
-    # Whether ANY embedder is resident, for the Unload action: saving a new model
-    # does not release the old one, so the selected model is the wrong question.
+    # Whether ANY embedder is resident.
     backend_loaded: bool = False
+    embedding_device: Literal["auto", "cpu", "gpu"] = "auto"
+    # RAG_EMBED_DEVICE names a device, so Settings shows it read-only.
+    embedding_device_locked: bool = False
+
+
+class EmbeddingDevicePayload(BaseModel):
+    device: Literal["auto", "cpu", "gpu"]
+
+
+class SttDevicePayload(BaseModel):
+    device: Literal["auto", "cpu", "gpu"]
+    only_if_unset: bool = False
+
+
+class SttDeviceResponse(BaseModel):
+    device: Literal["auto", "cpu", "gpu"] = "auto"
+    locked: bool = False
+    # Distinguishes an unset preference from a saved Auto choice.
+    saved: bool = False
+
+
+def _stt_device_response() -> SttDeviceResponse:
+    from core.inference.audio_device import audio_device_env_locked, stt_device_default
+    from utils.stt_device_settings import stt_device_is_saved
+    try:
+        return SttDeviceResponse(
+            device = stt_device_default(),  # type: ignore[arg-type]
+            locked = audio_device_env_locked(),
+            saved = stt_device_is_saved(),
+        )
+    except Exception:  # noqa: BLE001 - probe must never block reading settings
+        return SttDeviceResponse()
+
+
+def _embedding_device_state() -> tuple[str, bool]:
+    from core.rag import config as rag_config
+    try:
+        return rag_config.embed_device_preference(), rag_config.embed_device_locked()
+    except Exception:  # noqa: BLE001 - probe must never block reading settings
+        return "auto", False
 
 
 def _embedding_model_response() -> EmbeddingModelResponse:
     model = get_rag_embedding_model()
+    device, device_locked = _embedding_device_state()
     return EmbeddingModelResponse(
         embedding_model = model,
         embedding_gguf_repo = effective_gguf_repo_for_embedding_model(model),
@@ -1894,6 +3431,8 @@ def _embedding_model_response() -> EmbeddingModelResponse:
         is_custom = get_stored_embedding_model() is not None,
         loaded = _embedder_is_loaded(model),
         backend_loaded = _any_embedder_is_loaded(),
+        embedding_device = device,
+        embedding_device_locked = device_locked,
     )
 
 
@@ -1934,10 +3473,8 @@ def _model_names_gguf_repo(model: str) -> bool:
 
 
 def _llama_runtime_available() -> bool:
-    """Whether a llama-server binary this install can launch is present.
-
-    Shares the embedder's own probe so the resolver and the loader cannot disagree
-    about whether the backend exists."""
+    """Whether a llama-server binary this install can launch is present. Shares the embedder's own probe
+    so the resolver and the loader cannot disagree about whether the backend exists."""
     from core.rag import embeddings
     try:
         return embeddings._llama_server_runtime_available()
@@ -1945,27 +3482,20 @@ def _llama_runtime_available() -> bool:
         return True
 
 
-def _llama_backend_active(model: str | None = None) -> bool:
-    """Whether llama serves the active model, or would serve ``model`` if supplied.
-
-    Delegates to the embeddings module so a runtime fallback from
-    sentence-transformers to llama-server (after a torch/CUDA load or encode
-    failure) is honored: in that state the process loads only inert GGUF, so the
-    ST pickle gate below must not hard-block a repo whose GGUF companion is clean.
-    Before any backend is built this still reflects the resolver."""
+def _llama_backend_active(model: str | None = None, token: HfTokenArg = None) -> bool:
+    """Follows the embeddings resolver, so a sentence-transformers fallback to llama-server counts."""
     from core.rag import embeddings
     try:
         if model is not None:
-            return embeddings.resolved_backend_for_model(model) == "llama-server"
+            return embeddings.resolved_backend_for_model(model, token) == "llama-server"
         return embeddings.active_backend_is_llama()
     except Exception:  # noqa: BLE001 - backend probe must never block saving
         return False
 
 
 def _resolves_as_local_gguf(model: str) -> bool:
-    """True when ``model`` is a local .gguf file or a directory holding one, so
-    a save on the llama-server backend needs no HF verification (the artifact
-    itself is the proof)."""
+    """True when ``model`` is a local .gguf file or a directory holding one, so a save on the
+    llama-server backend needs no HF verification: the artifact itself is the proof."""
     from core.rag.embed_llama_server import LlamaServerBackend
     try:
         return LlamaServerBackend._resolve_local_gguf(model) is not None
@@ -1974,17 +3504,14 @@ def _resolves_as_local_gguf(model: str) -> bool:
 
 
 def _local_gguf_backend_error(model: str) -> str | None:
-    """409 detail when ``model`` is a local dir without a .gguf but this install
-    embeds via llama-server (macOS/CPU default), which needs one. A
-    sentence-transformers-only folder would verify fine yet fail at first index.
-    None when not applicable. ``force`` skips this check like HF verification."""
+    """409 detail when ``model`` is a local dir without a .gguf but this install embeds via llama-server
+    (macOS/CPU default), which needs one: a sentence-transformers-only folder would verify fine yet fail at
+    first index. ``force`` skips this check like HF verification."""
     from pathlib import Path
 
     from utils.paths import normalize_path
 
-    # Normalized as _resolve_local_gguf normalizes it, or a WSL drive-letter dir
-    # reads as "not a directory" here and the 409 that would have explained it
-    # never fires.
+    # Normalize like _resolve_local_gguf, or WSL drive-letter dirs read as missing.
     if not Path(normalize_path(model)).expanduser().is_dir():
         return None
     from core.rag.embed_llama_server import LlamaServerBackend
@@ -2005,14 +3532,13 @@ def _local_gguf_backend_error(model: str) -> str | None:
 
 
 def _hf_gguf_backend_error(model: str, hf_token: Optional[str]) -> str | None:
-    """409 detail when the llama-server backend would find no .gguf for an HF
-    repo: neither the derived companion repo nor the repo itself has one. Saves
-    that verify as embedding models would otherwise fail at first index.
-    None when not applicable; ``force`` skips this like HF verification."""
+    """409 detail when the llama-server backend would find no .gguf for an HF repo: neither the derived
+    companion repo nor the repo itself has one, so saves that verify as embedding models would fail at
+    first index. ``force`` skips this like HF verification."""
     from pathlib import Path
 
     if Path(model).expanduser().exists():
-        return None  # local paths are handled by the local checks
+        return None
     if not _llama_backend_active(model):
         return None
     candidates = _embedding_gguf_candidates(model)
@@ -2030,7 +3556,6 @@ def _hf_gguf_backend_error(model: str, hf_token: Optional[str]) -> str | None:
 
 
 def _no_embedding_weights_error(candidates: list[str]) -> str:
-    """Error after the caller has already exhausted GGUF and ST resolution."""
     checked = " or ".join(repr(c) for c in candidates)
     return (
         f"No GGUF weights found in {checked}, and no safetensors to fall back to. "
@@ -2038,7 +3563,15 @@ def _no_embedding_weights_error(candidates: list[str]) -> str:
     )
 
 
-@router.get("/embedding-model", response_model = EmbeddingModelResponse)
+def _st_cannot_load_error(model: str, candidates: list[str]) -> str:
+    checked = " or ".join(repr(c) for c in candidates)
+    return (
+        f"No GGUF weights found in {checked}, and {model!r} needs a newer sentence-transformers or "
+        "transformers than this install has."
+    )
+
+
+@_owner_settings_router.get("/embedding-model", response_model = EmbeddingModelResponse)
 def get_embedding_model(
     current_subject: str = Depends(get_current_subject),
 ) -> EmbeddingModelResponse:
@@ -2047,10 +3580,8 @@ def get_embedding_model(
 
 class EmbeddingModelResolveResponse(BaseModel):
     embedding_model: str
-    backend: Literal["llama", "sentence-transformers"]
-    # Repo the picker hands the download manager, and the files to take from it.
-    # Split GGUF plans contain every shard in the selected family.
-    # Both None when nothing needs fetching, or when ``error`` is set.
+    backend: Literal["llama", "sentence-transformers", "connection"]
+    # download source; split plans include every shard; both fields are None on no fetch or error
     download_repo: Optional[str] = None
     files: Optional[list[str]] = None
     cached: bool = False
@@ -2062,8 +3593,7 @@ def _embedding_gguf_candidates(model: str) -> list[str]:
     """Repos the loader would try for ``model``'s GGUF, in its order."""
     from core.rag import config as rag_config
 
-    # An env override is the loader's only source. A stored mirror from an older
-    # selection must not outrank it, and discovery must not replace it later.
+    # An env override is the loader's only source.
     if rag_config.gguf_repo_is_explicit():
         return rag_config.gguf_repo_candidates(model)
     try:
@@ -2076,8 +3606,7 @@ def _embedding_gguf_candidates(model: str) -> list[str]:
     )
 
 
-# A GGUF conversion must come from the same owner as the model. Repo names are
-# not proof of provenance, so an unsloth/ pick only ever downloads from unsloth.
+# A GGUF conversion must come from the same owner as the model.
 _GGUF_MIRROR_SEARCH_LIMIT = 25
 _GGUF_LIST_DEADLINE_S = 20.0
 _EMBEDDING_RESOLVE_DEADLINE: ContextVar[float | None] = ContextVar(
@@ -2086,7 +3615,7 @@ _EMBEDDING_RESOLVE_DEADLINE: ContextVar[float | None] = ContextVar(
 
 
 def _call_with_embedding_resolve_budget(fn, *, name: str):
-    """Run one remote probe inside the resolution's single time budget."""
+    """run one remote probe within the shared resolution deadline."""
     deadline = _EMBEDDING_RESOLVE_DEADLINE.get()
     timeout = (
         _GGUF_LIST_DEADLINE_S
@@ -2101,15 +3630,18 @@ def _call_with_embedding_resolve_budget(fn, *, name: str):
 
 
 def _with_embedding_resolve_budget(fn):
-    """Give one GET/PUT resolution a deadline shared by every Hub fallback."""
+    """share one deadline and ST proof scope so timeout skips cannot erase earlier results."""
 
     @functools.wraps(fn)
     def _wrapped(*args, **kwargs):
         if _EMBEDDING_RESOLVE_DEADLINE.get() is not None:
             return fn(*args, **kwargs)
+        from core.rag.embeddings import st_load_proof_scope
+
         marker = _EMBEDDING_RESOLVE_DEADLINE.set(time.monotonic() + _GGUF_LIST_DEADLINE_S)
         try:
-            return fn(*args, **kwargs)
+            with st_load_proof_scope():
+                return fn(*args, **kwargs)
         finally:
             _EMBEDDING_RESOLVE_DEADLINE.reset(marker)
 
@@ -2117,7 +3649,7 @@ def _with_embedding_resolve_budget(fn):
 
 
 def _list_repo_files_bounded(repo: str, hf_token: Optional[str]) -> list[str]:
-    """List a Hub repo without letting a blackholed route pin Settings forever."""
+    """bound Hub listing time so a blackholed route cannot pin Settings."""
     from huggingface_hub import list_repo_files
     return _call_with_embedding_resolve_budget(
         lambda: list_repo_files(repo, token = hf_token),
@@ -2126,26 +3658,11 @@ def _list_repo_files_bounded(repo: str, hf_token: Optional[str]) -> list[str]:
 
 
 def _gguf_conversion_name_matches(hit_name: str, base: str) -> bool:
-    """Whether a search hit names a conversion of exactly ``base``.
-
-    Prefix matching is unsafe (``foo`` must never resolve to ``foo-bar-GGUF``).
-    The Hub filter already requires GGUF; this check accepts only the common
-    conversion suffix spellings and the exact model name.
-    """
+    """Exact name or a common -gguf/_gguf/.gguf conversion suffix; prefix matching is unsafe (foo
+    must never match foo-bar-GGUF)."""
     name = hit_name.casefold()
     base = base.casefold()
     return name == base or name in {f"{base}-gguf", f"{base}_gguf", f"{base}.gguf"}
-
-
-def _gguf_files_for_pick(names: list[str], picked: str) -> Optional[list[str]]:
-    """The complete downloadable file family for a picked GGUF.
-
-    llama-server opens split siblings implicitly, so a single selected shard is
-    not a usable plan. Incomplete published families are rejected. Deferred to the
-    loader so the plan offered here and the transfer it performs name one set.
-    """
-    from core.rag.embed_llama_server import LlamaServerBackend
-    return LlamaServerBackend._split_family(names, picked)
 
 
 def _pick_downloadable_gguf(names: list[str]) -> Optional[list[str]]:
@@ -2157,15 +3674,10 @@ def _pick_downloadable_gguf(names: list[str]) -> Optional[list[str]]:
 
 
 def _search_hub_for_gguf(model: str, hf_token: Optional[str]) -> Optional[tuple[str, list[str]]]:
-    """``(repo, files)`` for a GGUF conversion of ``model`` published by the same
-    owner under a name the -GGUF candidates do not cover.
-
-    Same owner only: a third party's "Qwen3-Embedding-8B-GGUF" is an unverified
-    re-upload, and picking unsloth/X must download unsloth's own weights."""
+    """Same owner only: a third-party re-upload is unverified; unsloth/X must download its weights."""
     from core.rag import config as rag_config
 
-    # The loader cannot open a discovered mirror while an explicit repo override
-    # is active, so returning one would create a download that can never satisfy it.
+    # Under an explicit repo override the loader cannot open a discovered mirror, so none is returned.
     if rag_config.gguf_repo_is_explicit():
         return None
     owner, _, name = model.rpartition("/")
@@ -2277,21 +3789,13 @@ def _st_backend_available() -> bool:
 
 
 def _is_st_weight_name(basename: str) -> bool:
-    """Whether a filename is a checkpoint, not just something ending in a suffix.
-
-    Shared with the loader so the plan and the cache check cannot disagree."""
+    """Whether a filename is a checkpoint, not just a suffix match; shared with the loader so both agree."""
     from utils.utils import is_st_weight_name
     return is_st_weight_name(basename)
 
 
 def _st_weight_source(model: str, hf_token: Optional[str]) -> Optional[tuple[str, list[str]]]:
-    """``(repo, weight files)`` for the repo an ST load of ``model`` would open.
-
-    A slashless name such as ``all-MiniLM-L6-v2`` resolves under the
-    ``sentence-transformers/`` namespace, which is what the loader's own
-    ``st_repo_id_candidates`` encodes. Probing only the literal id refused the
-    alias outright and a forced save then pinned it cache-only.
-    """
+    """Probes every st_repo_id_candidates entry; the literal id alone refused slashless aliases."""
     from utils.utils import st_repo_id_candidates
 
     for candidate in st_repo_id_candidates(model) or [model]:
@@ -2320,11 +3824,9 @@ def _st_weight_files(model: str, hf_token: Optional[str]) -> Optional[list[str]]
 
 
 def _cached_snapshot_has_st_weights(model: str) -> bool:
-    """Whether the cached snapshot holds a checkpoint ST itself can open.
-
-    ``hf_cache_snapshot_is_loadable`` counts ``.gguf``, which is right for the
-    llama backend and wrong here: a cached GGUF-only repo would come back ready
-    with no checkpoint ST can load. No network."""
+    """Whether the cached snapshot holds a checkpoint ST itself can open. ``hf_cache_snapshot_is_loadable``
+    counts ``.gguf``, which is right for the llama backend and wrong here: a cached GGUF-only repo would
+    come back ready with no checkpoint ST can load. No network."""
     try:
         from utils.utils import snapshot_has_st_weights
         return snapshot_has_st_weights(model)
@@ -2333,11 +3835,7 @@ def _cached_snapshot_has_st_weights(model: str) -> bool:
 
 
 def _cached_st_source(model: str):
-    """``(repo id, snapshot dir)`` the cached ST weights for ``model`` came from.
-
-    The same predicate as ``_cached_snapshot_has_st_weights``, keeping the repo it
-    matched under rather than reducing it to a yes: for a slashless alias that repo
-    is the ``sentence-transformers/`` one, and the PUT verifies and scans it."""
+    """Returns the repo that matched, not a yes/no, since the PUT verifies and scans that repo."""
     try:
         from utils.utils import cached_st_source
         return cached_st_source(model)
@@ -2363,19 +3861,15 @@ def _cached_st_weight_names(model: str) -> list[str]:
 
 
 def _safetensors_plan(model: str, hf_token: Optional[str]) -> Optional[tuple[str, list[str]]]:
-    """``(repo, files)`` for running ``model`` on sentence-transformers instead.
-
-    An embedder with no GGUF still works from its own safetensors, for about 1 GB
-    more memory, which beats refusing the model or pulling a stranger's conversion."""
+    """``(repo, files)`` for running ``model`` on sentence-transformers instead. An embedder with no GGUF still
+    works from its own safetensors, for about 1 GB more memory, which beats refusing the model or pulling a
+    stranger's conversion."""
     if not _st_backend_available():
         return None
-    # A complete local snapshot is the same proof the listing gives, and works
-    # offline, where the listing fails and a downloaded model became unselectable.
+    # A complete local snapshot is enough and works offline.
     from utils.utils import cached_st_repo
 
-    # The repo the snapshot is actually filed under: a slashless name caches under
-    # sentence-transformers/, and naming the literal id sends the download manager
-    # at a repo that usually does not exist.
+    # Slashless names cache under sentence-transformers/.
     cached_repo = cached_st_repo(model)
     if cached_repo:
         return (cached_repo, _cached_st_weight_names(cached_repo))
@@ -2383,7 +3877,6 @@ def _safetensors_plan(model: str, hf_token: Optional[str]) -> Optional[tuple[str
 
 
 def _sentence_transformers_fallback_allowed(model: str) -> bool:
-    """Whether a newly selected model can actually be served by ST in this process."""
     try:
         from core.rag import embeddings
         return embeddings.sentence_transformers_fallback_allowed(model)
@@ -2391,9 +3884,25 @@ def _sentence_transformers_fallback_allowed(model: str) -> bool:
         return False
 
 
+def _sentence_transformers_can_load(model: str, token: HfTokenArg = None) -> bool:
+    try:
+        from core.rag import embeddings
+    except Exception:  # noqa: BLE001 - unimportable embedder: no proof either way
+        return True
+    # check known failures before the deadline so a timeout cannot erase earlier proof
+    if embeddings.sentence_transformers_known_unloadable(model):
+        return False
+    try:
+        return _call_with_embedding_resolve_budget(
+            lambda: embeddings.sentence_transformers_can_load(model, token),
+            name = "embed-settings-st-load-check",
+        )
+    except Exception:  # noqa: BLE001 - spent budget: no proof either way
+        return True
+
+
 def _hf_files_size(repo: str, files: list[str], hf_token: Optional[str]) -> Optional[int]:
-    """Total bytes of ``files`` in ``repo``, for the confirm dialog. None when the
-    hub does not say; the dialog has copy for that."""
+    """return total file bytes for confirmation, or None when Hub omits the sizes."""
     try:
         from huggingface_hub import model_info
 
@@ -2435,24 +3944,18 @@ def _local_sentence_transformer_is_present(model: str) -> bool:
         if not is_local_path(model):
             return False
         p = Path(normalize_path(model)).expanduser()
-        # ST cannot open a .gguf. Falling through reaches the no-loadable-weights
-        # error rather than reporting it ready and failing at the first index.
+        # ST cannot open a .gguf: returning False reaches the no-loadable-weights error, not a false ready.
         if p.is_file() and p.suffix.lower() == ".gguf":
             return False
         if not p.exists():
             return False
-        # A directory has to hold a checkpoint, not merely exist: modules.json
-        # alone also passes is_embedding_model's local-path check.
+        # A directory must hold a checkpoint: modules.json alone passes the local-path check.
         if not p.is_dir():
-            # SentenceTransformer takes a directory or a repo id, never a bare
-            # checkpoint file.
+            # SentenceTransformer takes a directory or a repo id, never a bare checkpoint file.
             return False
         if not any(_is_st_weight_name(child.name) and child.is_file() for child in p.rglob("*")):
             return False
-        # And a WHOLE one: half a shard family, or a module modules.json declares
-        # and the directory lacks, read as ready and failed at the first index.
-        # Same completeness test a Hub snapshot gets, so a local copy of a model
-        # is judged the way the downloaded one is.
+        # A partial shard family, or a module modules.json declares but the directory lacks, reads as ready.
         from utils.utils import checkpoint_directory_is_complete
 
         return checkpoint_directory_is_complete(p)
@@ -2462,44 +3965,57 @@ def _local_sentence_transformer_is_present(model: str) -> bool:
 
 @_with_embedding_resolve_budget
 def _resolve_embedding_model_plan(
-    resolved: str, token: Optional[str]
+    resolved: str, token: HfTokenArg
 ) -> EmbeddingModelResolveResponse:
     """Server-owned artifact/backend plan shared by GET and PUT.
 
     The PUT must not persist a client assertion that the GET never validated,
     so both routes use this exact resolver.
+
+    The cache lookups below read the operator's disk without consulting the credential,
+    so a caller who cannot reach the repo must not learn its cached state from them. A
+    local path the caller named itself is not the Hub cache and stays available.
+
+    Per REPO, not per request: a lookup often answers with a stored override, a
+    ``sentence-transformers/`` alias or a derived ``-GGUF`` conversion rather than
+    ``resolved``, and /auth-check answers 200 for any string on a public base.
     """
-    # Resolve for the model being selected, not the backend still serving the
-    # previous model. A model-scoped runtime fallback must not force the next
-    # selection onto llama-server.
-    on_llama = _llama_backend_active(resolved)
+
+    def _authorized(repo: Optional[str]) -> bool:
+        """Goes through the shared gate, so the forced-anonymous sentinel keeps a cached public repo."""
+        if not repo:
+            return False
+        return not cached_read_refused(token, repo_id = repo, is_cached = lambda: True)
+
+    from core.rag import config as rag_config
+
+    if rag_config.is_connection_model(resolved):
+        return _connection_embedding_plan(resolved)
+
+    # Cache lookups are authorized per matched repo; a pre-gate would probe the Hub on every
+    # resolve.
+
+    # Resolve for the model being selected.
+    on_llama = _llama_backend_active(resolved, token)
     backend: Literal["llama", "sentence-transformers"] = (
         "llama" if on_llama else "sentence-transformers"
     )
 
     if not on_llama:
-        # A valid local SentenceTransformer path is already the artifact; it is
-        # not a Hub repo for the download manager to fetch.
+        # A valid local SentenceTransformer path is the artifact itself, never a Hub repo to download.
         if _local_sentence_transformer_is_present(resolved):
             return EmbeddingModelResolveResponse(
                 embedding_model = resolved, backend = backend, cached = True
             )
-        # The alias-aware predicate alone: it already pairs the ST file family with
-        # the loadable check PER CANDIDATE. Conjoining the generic one asked it
-        # about whichever cache directory matched first, so a stale literal entry
-        # beside a complete sentence-transformers/ snapshot reported uncached.
-        # The repo the cache hit came from, not just whether there was one: the
-        # PUT verifies and scans whatever this names, and for a slashless alias
-        # that is the sentence-transformers/ candidate. The literal id sent both
-        # at a repo that usually does not exist, 409ing a model already on disk.
+        # Looked up before authorization: slashless aliases are filed under sentence-transformers/.
+        # Learning which repo answered is not the leak; returning its state is, so it is authorized.
         cached_source = _cached_st_source(resolved)
+        if cached_source is not None and not _authorized(cached_source[0]):
+            cached_source = None
         cached = cached_source is not None
         source = None if cached else _st_weight_source(resolved, token)
         if not cached and source is None:
-            # is_embedding_model gates on tags, so a feature-extraction repo
-            # publishing no loadable checkpoint reaches here and would be offered
-            # as a download ST cannot open. The llama-to-ST fallback already
-            # proves the weights exist; this path did not.
+            # is_embedding_model gates on tags only, so a repo with no loadable checkpoint would still be offered.
             return EmbeddingModelResolveResponse(
                 embedding_model = resolved,
                 backend = backend,
@@ -2508,9 +4024,7 @@ def _resolve_embedding_model_plan(
                     "The repository publishes no checkpoint this backend can load."
                 ),
             )
-        # The repo that actually publishes the weights, which for a slashless
-        # alias is the sentence-transformers/ one, not the literal name. Same
-        # question whether the answer came from the cache or from the Hub.
+        # The weight-publishing repo: a slashless alias maps to sentence-transformers/, not its literal name.
         if cached:
             download_repo = cached_source[0]
         elif source is None:
@@ -2526,16 +4040,11 @@ def _resolve_embedding_model_plan(
         )
 
     local_gguf = _resolves_as_local_gguf(resolved)
-    # Routing a model here does not make the backend runnable: without a binary
-    # the plan is advertised as valid and the transfer persisted, and the first
-    # warm fails in _resolve_binary. Scoped to models only llama can serve, since
-    # one with safetensors still has the usable ST fallback further down.
+    # Without a binary the plan is advertised as valid and the first warm fails in _resolve_binary.
     llama_only = (
         local_gguf
         or _model_names_gguf_repo(resolved)
-        # An explicit llama policy (or a runtime pin) refuses the safetensors
-        # fallback for every model, not only GGUF-named ones, so an ordinary repo
-        # id is just as unservable here without a binary.
+        # A llama policy or runtime pin refuses the safetensors fallback for all models, not just GGUF names.
         or not _sentence_transformers_fallback_allowed(resolved)
     )
     if llama_only and not _llama_runtime_available():
@@ -2559,9 +4068,10 @@ def _resolve_embedding_model_plan(
         )
 
     candidates = _embedding_gguf_candidates(resolved)
-    # Match the loader's online fast path exactly: only the preferred repo and
-    # only the configured variant can suppress the download offer.
+    # Match the loader's online fast path: only the preferred repo and configured variant.
     cached_repo = _cached_embedding_gguf(candidates[:1], require_variant = True)
+    if cached_repo and not _authorized(cached_repo):
+        cached_repo = None
     if cached_repo:
         return EmbeddingModelResolveResponse(
             embedding_model = resolved,
@@ -2571,9 +4081,10 @@ def _resolve_embedding_model_plan(
         )
     plan = _remote_embedding_gguf_plan(candidates, token) or _search_hub_for_gguf(resolved, token)
     if plan is None:
-        # The loader's offline fallback accepts any complete cached quant from
-        # any candidate only after its bounded online listing fails.
+        # the offline fallback accepts any complete cached quant after bounded online listing fails
         cached_repo = _cached_embedding_gguf(candidates, require_variant = False)
+        if cached_repo and not _authorized(cached_repo):
+            cached_repo = None
         if cached_repo:
             return EmbeddingModelResolveResponse(
                 embedding_model = resolved,
@@ -2581,33 +4092,35 @@ def _resolve_embedding_model_plan(
                 download_repo = cached_repo,
                 cached = True,
             )
-        # No GGUF from this publisher: run it on its own safetensors only when
-        # configuration/runtime policy can actually select ST for this model.
-        st_plan = (
-            _safetensors_plan(resolved, token)
-            if _sentence_transformers_fallback_allowed(resolved)
-            else None
-        )
+        # use publisher safetensors only when this process can select ST
+        st_allowed = _sentence_transformers_fallback_allowed(resolved)
+        st_unloadable = st_allowed and not _sentence_transformers_can_load(resolved, token)
+        st_plan = _safetensors_plan(resolved, token) if st_allowed and not st_unloadable else None
+        # authorize the plan's repo to avoid exposing a cached private repo through an alias
+        if st_plan is not None and not _authorized(st_plan[0]):
+            st_plan = None
         if st_plan is None:
             return EmbeddingModelResolveResponse(
                 embedding_model = resolved,
                 backend = backend,
-                # Every remote/cache/fallback probe above has already failed;
-                # do not repeat the bounded Hub calls merely to format an error.
-                error = _no_embedding_weights_error(candidates),
+                error = (
+                    _st_cannot_load_error(resolved, candidates)
+                    if st_unloadable
+                    else _no_embedding_weights_error(candidates)
+                ),
             )
         st_repo, _st_files = st_plan
         return EmbeddingModelResolveResponse(
             embedding_model = resolved,
             backend = "sentence-transformers",
             download_repo = st_repo,
-            # Same alias-aware predicate, asked about the repo the plan named
-            # rather than the alias the user typed.
+            # check the authorized plan repo because slashless aliases are cached under sentence-transformers/
             cached = _cached_snapshot_has_st_weights(st_repo),
             size_bytes = _hf_snapshot_size(st_repo, token),
         )
     repo, files = plan
-    if _cached_embedding_gguf_files(repo, files):
+    # authorize the resolved repo before reporting whether the operator has its exact files cached
+    if _authorized(repo) and _cached_embedding_gguf_files(repo, files):
         return EmbeddingModelResolveResponse(
             embedding_model = resolved,
             backend = backend,
@@ -2624,11 +4137,39 @@ def _resolve_embedding_model_plan(
     )
 
 
-@router.get("/embedding-model/resolve", response_model = EmbeddingModelResolveResponse)
+def _connection_embedding_plan(model: str) -> EmbeddingModelResolveResponse:
+    """Nothing to download; only whether the named connection exists, without a network call."""
+    from core.rag.embed_connection import ConnectionEmbedderError, resolve_connection_model
+
+    try:
+        resolve_connection_model(model)
+        error = None
+    except ConnectionEmbedderError as exc:
+        error = str(exc)
+    return EmbeddingModelResolveResponse(embedding_model = model, backend = "connection", error = error)
+
+
+def _probe_connection_embedder(model: str) -> None:
+    """One live embed, so a chat-only endpoint or a wrong model id is caught at save time (409)."""
+    from core.rag.embed_connection import ConnectionEmbeddingBackend
+
+    probe = ConnectionEmbeddingBackend(attempts = 1)
+    try:
+        probe.warm(model_name = model)
+    except Exception as exc:  # noqa: BLE001 - any failure is the forceable verification error
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    finally:
+        probe.close()
+
+
+@_owner_settings_router.get(
+    "/embedding-model/resolve", response_model = EmbeddingModelResolveResponse
+)
 def resolve_embedding_model(
     model: str,
     # Header, not a query param: keeps a gated-repo token out of URLs and logs.
     hf_token: Optional[str] = Header(None, alias = "X-Unsloth-HF-Token"),
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
     current_subject: str = Depends(get_current_subject),
 ) -> EmbeddingModelResolveResponse:
     """What saving ``model`` would need fetched, and whether it is already here.
@@ -2646,13 +4187,16 @@ def resolve_embedding_model(
             event = "settings.resolve_embedding_model_failed",
             log = logger,
         ) from exc
-    token = (hf_token or "").strip() or None
+    # Classified, not just stripped; the GET must refuse exactly what the PUT refuses.
+    token = hf_token_arg(hf_token, allow_ambient_token = allow_ambient_token)
     return _resolve_embedding_model_plan(resolved, token)
 
 
-@router.put("/embedding-model", response_model = EmbeddingModelResponse)
+@_owner_settings_router.put("/embedding-model", response_model = EmbeddingModelResponse)
 def update_embedding_model(
-    payload: EmbeddingModelPayload, current_subject: str = Depends(get_current_subject)
+    payload: EmbeddingModelPayload,
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
+    current_subject: str = Depends(get_current_subject),
 ) -> EmbeddingModelResponse:
     """Set the RAG embedding model. Unless ``force`` is set, the repo is verified
     to be an embedding model via HF metadata; an unverifiable model (wrong type,
@@ -2672,14 +4216,12 @@ def update_embedding_model(
             event = "settings.update_embedding_model_failed",
             log = logger,
         ) from exc
-    hf_token = (payload.hf_token or "").strip() or None
+    hf_token = hf_token_arg(payload.hf_token, allow_ambient_token = allow_ambient_token)
     from utils.utils import hf_env_offline
 
-    # Offline, both the Hub malware scan and the is-embedding check are unreachable and degrade
-    # to the local cache below; capture the state once.
+    # Offline, the Hub malware scan and embedding check fall back to cache; capture this state once.
     local_only_load = hf_env_offline()
-    # Resolve again server-side. The client fields are only an optimistic echo
-    # of GET /resolve; neither a repository nor a backend is trusted on its word.
+    # Re-resolve server-side; client fields are only an optimistic echo.
     plan = _resolve_embedding_model_plan(model, hf_token)
     requested_repo = (payload.gguf_repo or "").strip() or None
     if payload.backend is not None and payload.backend != plan.backend:
@@ -2692,45 +4234,42 @@ def update_embedding_model(
             status_code = 400,
             detail = "The embedding download repository was not validated for this model.",
         )
+    if plan.backend == "connection":
+        if not payload.force:
+            if plan.error:
+                raise HTTPException(status_code = 409, detail = plan.error)
+            _probe_connection_embedder(model)
+        set_rag_embedding_model(model, backend = "connection")
+        logger.info(
+            "settings.embedding_model_updated subject=%s model=%s forced=%s",
+            current_subject,
+            model,
+            payload.force,
+        )
+        return _embedding_model_response()
     destination_is_llama = plan.backend == "llama"
-    # Verify and scan the repo the loader will actually open. A slashless alias
-    # resolves under sentence-transformers/, so checking the literal name scanned a
-    # repo that usually does not exist (failing open, or a forceable 409) or, worse,
-    # a different top-level repo that does. Only the ST path can diverge: a llama
-    # download_repo is the GGUF companion, which is not what is scanned here.
+    # Scan the repo the loader opens (slashless aliases resolve under sentence-transformers/).
     verify_target = model
     if not destination_is_llama and plan.download_repo and plan.download_repo != model:
         verify_target = plan.download_repo
-    # The env/default model needs no verification; saving it is a no-op override.
-    # A local GGUF on the llama-server backend is accepted as-is: it is exactly
-    # what the backend loads, and HF metadata cannot verify a local path.
+    # A local GGUF on llama-server is accepted as-is: HF metadata cannot verify a local path.
     is_local_gguf = destination_is_llama and _resolves_as_local_gguf(model)
-    # The pickle gate only matters for the sentence-transformers backend, which is what
-    # deserializes pickles. On the llama-server backend the embedder loads GGUF files
-    # (inert) from effective_gguf_repo(), so scanning the ST repo's pickle here would
-    # wrongly reject a custom repo whose GGUF companion is clean; the GGUF availability
-    # checks below cover that path instead.
+    # Pickle scan only for the ST backend; llama-server loads inert GGUFs.
     scan_st_pickle = (
         model != default_embedding_model() and not is_local_gguf and not destination_is_llama
     )
     if scan_st_pickle:
-        # Malware/pickle gate before we persist a repo the embedder later loads with
-        # SentenceTransformer. Runs even under force (force only skips the is-embedding
-        # type check for offline/local repos HF cannot verify); local paths and
-        # unreachable scans fail open inside evaluate_file_security.
+        # Security gate runs even under force; local paths and unreachable scans fail open.
         from utils.security import evaluate_file_security, security_load_subdirs
         from core.rag.embeddings import _st_module_subdirs
 
-        # Fall back to the loader's own token so a gated/private repo is actually scanned
-        # (a token-less scan fails open for exactly the repo that would still load).
+        # Use the loader's token: a token-less scan fails open on gated repos that would still load.
         scan_token = hf_token or _ambient_hf_token()
-        # Offline: subdir probes would hit the network and hang; the offline gate walks the
-        # whole cached snapshot, so no load-subdir hints are needed.
+        # Offline, subdir probes would hang on the network; the gate walks the whole snapshot instead.
         if local_only_load:
             load_subdirs = ()
         else:
-            # Include ST module dirs (0_Transformer/) so a flagged pickle directly under one
-            # blocks instead of passing as an unreferenced nested shard.
+            # Include ST module dirs (0_Transformer/) or a flagged pickle under one passes as unreferenced.
             load_subdirs = tuple(
                 dict.fromkeys(
                     (
@@ -2745,8 +4284,7 @@ def update_embedding_model(
             load_subdirs = load_subdirs,
             local_only_load = local_only_load,
         ).blocked:
-            # 403, not 409: the client routes every 409 into the forceable "save anyway"
-            # flow, but this block is a hard, non-forceable security refusal.
+            # 403, not 409: the client treats every 409 as forceable.
             if local_only_load:
                 detail = (
                     f"{model!r} has cached pickle weights that cannot be security-scanned "
@@ -2762,21 +4300,18 @@ def update_embedding_model(
     if model != default_embedding_model() and not payload.force and not is_local_gguf:
         from core.rag import config as rag_config
 
-        # A GGUF-named repo on the llama-server backend is loaded from its .gguf
-        # files, which rarely carry sentence-transformers metadata; verify the
-        # GGUF is available (below) rather than the ST embedding-metadata gate,
-        # which would wrongly 409 a valid online GGUF embedder.
+        # GGUF-named llama-server repos rarely carry ST metadata, so verify GGUF availability, not that gate.
         gguf_named = destination_is_llama and rag_config._names_gguf(model)
         if not gguf_named and not is_embedding_model(verify_target, hf_token = hf_token):
-            # Offline, is_embedding_model can only confirm the ST layout (modules.json); a
-            # transformers-native embedder (e.g. gte-modernbert) is unverifiable without Hub
-            # metadata. If already cached and loadable, accept it rather than raising a 409 that
-            # online would not (ST can load any cached encoder). Uncached -> 409.
+            # Offline, only the ST layout is checkable, so a cached loadable embedder passes; uncached 409s.
             from utils.utils import hf_cache_snapshot_is_loadable
 
-            # Require a genuinely loadable cache (config + weights), not just a resolved refs/main,
-            # so a metadata-only partial cache still gets the forceable 409.
-            offline_cached = local_only_load and hf_cache_snapshot_is_loadable(verify_target)
+            # Require config + weights so a metadata-only cache still gets the forceable 409.
+            offline_cached = (
+                local_only_load
+                and cache_reads_authorized(hf_token, repo_id = verify_target)
+                and hf_cache_snapshot_is_loadable(verify_target)
+            )
             if not offline_cached:
                 raise HTTPException(
                     status_code = 409,
@@ -2786,10 +4321,7 @@ def update_embedding_model(
                         "you may be offline)."
                     ),
                 )
-        # The shared resolver already applied the bounded listing and the exact
-        # destination backend, so PUT and GET cannot disagree. Any plan error
-        # counts, not just llama ones: is_embedding_model gates on tags, so a repo
-        # with no loadable checkpoint passes it and would be persisted anyway.
+        # Any plan error refuses the save, not only llama ones: tag-gated checks pass checkpoint-less repos.
         if plan.error:
             raise HTTPException(status_code = 409, detail = plan.error)
     trusted_backend = None
@@ -2798,24 +4330,14 @@ def update_embedding_model(
     trusted_download_pending = False
     if plan.error is None:
         trusted_backend = "llama-server" if destination_is_llama else "sentence-transformers"
-        # The exact family this transfer delivers. A repo publishing no
-        # RAG_EMBED_GGUF_VARIANT is served another quant on purpose, which the
-        # loader's variant lookup cannot recognize as what was downloaded, so
-        # without this the model stays cache-only and an eviction reads as
-        # "never downloaded" though the transfer finished.
+        # Exact family delivered; no RAG_EMBED_GGUF_VARIANT: the loader misses it and stays cache-only.
         trusted_gguf_files = plan.files if destination_is_llama else None
-        # A sentence-transformers download repo is not a GGUF source. Keeping
-        # it out also prevents a later runtime fallback from mislabelling it.
+        # A sentence-transformers repo is not a GGUF source, so a later fallback must not mislabel it.
         trusted_gguf_repo = plan.download_repo if destination_is_llama else None
-        # The setting may be activated so both mounted settings surfaces stay
-        # in sync, but its loader must remain cache-only until this transfer is
-        # complete. That prevents a close/cancel from becoming an implicit
-        # first-index download.
+        # Loader stays cache-only until the transfer completes, or cancel becomes an implicit download.
         trusted_download_pending = bool(plan.download_repo and not plan.cached)
     else:
-        # Save anyway, over a failed plan: nothing validated to record, but the
-        # marker still has to go on or both loaders take their uncached path and
-        # fetch invisibly at the first index, which this picker exists to replace.
+        # Save over a failed plan: the pending marker must still be written, or loaders fetch invisibly.
         trusted_download_pending = True
     set_rag_embedding_model(
         model,
@@ -2833,7 +4355,7 @@ def update_embedding_model(
     return _embedding_model_response()
 
 
-@router.post("/embedding-model/unload", response_model = EmbeddingModelResponse)
+@_owner_settings_router.post("/embedding-model/unload", response_model = EmbeddingModelResponse)
 def unload_embedding_model(
     current_subject: str = Depends(get_current_subject),
 ) -> EmbeddingModelResponse:
@@ -2847,7 +4369,58 @@ def unload_embedding_model(
     return _embedding_model_response()
 
 
-@router.delete("/embedding-model", response_model = EmbeddingModelResponse)
+@_owner_settings_router.put("/embedding-model/device", response_model = EmbeddingModelResponse)
+def update_embedding_device(
+    payload: EmbeddingDevicePayload, current_subject: str = Depends(get_current_subject)
+) -> EmbeddingModelResponse:
+    """Run the embedder on the CPU, the GPU, or the hardware default, for every embedding model. The vectors
+    keep their embedding space, so indexed documents stay searchable. A failed GPU start falls back to CPU."""
+    from core.rag import config as rag_config
+
+    if rag_config.embed_device_locked():
+        raise HTTPException(
+            status_code = 409, detail = "The embedding device is set by RAG_EMBED_DEVICE."
+        )
+    if set_embedding_device(payload.device):
+        from core.rag import embeddings
+
+        # The resident embedder stays on its old device until rebuilt; the next index or search rebuilds it.
+        embeddings.release_backend()
+    logger.info(
+        "settings.embedding_device_updated subject=%s device=%s", current_subject, payload.device
+    )
+    return _embedding_model_response()
+
+
+@_owner_settings_router.get("/stt-device", response_model = SttDeviceResponse)
+def get_stt_device_setting(
+    current_subject: str = Depends(get_current_subject),
+) -> SttDeviceResponse:
+    """Voice Settings "Load into": where a cold STT API load places the model (#15280)."""
+    return _stt_device_response()
+
+
+@_owner_settings_router.put("/stt-device", response_model = SttDeviceResponse)
+def update_stt_device_setting(
+    payload: SttDevicePayload, current_subject: str = Depends(get_current_subject)
+) -> SttDeviceResponse:
+    """Persist Voice Settings "Load into" so ``/v1/audio/transcriptions`` honours it on a cold load.
+
+    ``UNSLOTH_AUDIO_DEVICE`` still wins when set. An already-resident model is not moved;
+    the next cold load (or an explicit ``device`` on ``/audio/stt/load``) applies the choice.
+    """
+    from core.inference.audio_device import audio_device_env_locked
+
+    if audio_device_env_locked():
+        raise HTTPException(
+            status_code = 409, detail = "The STT device is set by UNSLOTH_AUDIO_DEVICE."
+        )
+    set_stt_device(payload.device, only_if_unset = payload.only_if_unset)
+    logger.info("settings.stt_device_updated subject=%s device=%s", current_subject, payload.device)
+    return _stt_device_response()
+
+
+@_owner_settings_router.delete("/embedding-model", response_model = EmbeddingModelResponse)
 def reset_embedding_model(
     current_subject: str = Depends(get_current_subject),
 ) -> EmbeddingModelResponse:
@@ -2861,7 +4434,7 @@ class PreviewLinkRotateResponse(BaseModel):
     rotated: bool = True
 
 
-@router.post("/preview-links/rotate", response_model = PreviewLinkRotateResponse)
+@_owner_settings_router.post("/preview-links/rotate", response_model = PreviewLinkRotateResponse)
 def rotate_preview_links(
     current_subject: str = Depends(get_current_subject),
 ) -> PreviewLinkRotateResponse:
@@ -2880,6 +4453,42 @@ class KeylessApiAccessResponse(BaseModel):
     scope: Literal["off", "inference", "full"]
     tools: bool
     exposure: Optional[Literal["colab", "public_url", "private_lan", "network"]] = None
+    suspended_by_accounts: bool = False
+
+
+class McpAccessPayload(BaseModel):
+    # Either or both; a bare ``enabled`` comes from an older client.
+    enabled: Optional[StrictBool] = None
+    disabled_tools: Optional[list[StrictStr]] = None
+    # One tool's switch, merged into the stored list on the server so concurrent toggles both land.
+    tool_states: Optional[dict[StrictStr, StrictBool]] = None
+
+    @model_validator(mode = "after")
+    def at_least_one(self):
+        if not self.model_fields_set:
+            raise ValueError("Send enabled, disabled_tools or tool_states.")
+        if {"disabled_tools", "tool_states"} <= self.model_fields_set:
+            raise ValueError("Send disabled_tools or tool_states, not both.")
+        for name in self.model_fields_set:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null.")
+        return self
+
+
+class McpToolSetting(BaseModel):
+    name: str
+    area: str
+    enabled: bool
+    chat: bool
+
+
+class McpAccessResponse(BaseModel):
+    enabled: bool
+    forced_by_env: bool
+    # Display only: where an agent should point. Agents connect to whatever address reaches this server.
+    url: str
+    # Null when unreadable, so a client never saves a full list from a fake "every tool off" view.
+    tools: Optional[list[McpToolSetting]]
 
 
 class PreviewSharingPayload(BaseModel):
@@ -2891,6 +4500,17 @@ class PreviewSharingResponse(BaseModel):
     default_enabled: bool = DEFAULT_PREVIEW_SHARING_ENABLED
 
 
+class ManagedProviderUrlsPayload(BaseModel):
+    allowed: StrictBool
+
+
+class ManagedProviderUrlsResponse(BaseModel):
+    allowed: bool
+    default_allowed: bool = DEFAULT_MANAGED_PRIVATE_PROVIDER_URLS_ALLOWED
+    # Env UNSLOTH_STUDIO_BLOCK_PRIVATE_PROVIDER_URLS=1 locks it, so the UI says why, not a silent revert.
+    locked_by_environment: bool = False
+
+
 class CurrentDatePromptPayload(BaseModel):
     enabled: StrictBool
 
@@ -2898,6 +4518,30 @@ class CurrentDatePromptPayload(BaseModel):
 class CurrentDatePromptResponse(BaseModel):
     enabled: bool
     default_enabled: bool = DEFAULT_CURRENT_DATE_PROMPT_ENABLED
+
+
+class TrustedToolFoldersPayload(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+
+    folders: list[StrictStr] = Field(max_length = MAX_TRUSTED_TOOL_FOLDERS)
+
+
+class TrustedToolFoldersResponse(BaseModel):
+    folders: list[str]
+
+
+class ChatMemoryPayload(BaseModel):
+    enabled: Optional[StrictBool] = None
+    text: Optional[StrictStr] = None
+
+
+class ChatMemoryResponse(BaseModel):
+    enabled: bool
+    text: str
+    path: str
+    max_bytes: int
+    # UNSLOTH_STUDIO_AGENTS_MD=0 keeps every AGENTS.md out of chats, whatever the switch says.
+    locked_by_environment: bool
 
 
 class RemoteAccessAutoStartPayload(BaseModel):
@@ -2928,7 +4572,7 @@ def _remote_access_response(request: Request) -> RemoteAccessResponse:
     return RemoteAccessResponse(**remote_access_status(request.app.state))
 
 
-@router.get("/remote-access", response_model = RemoteAccessResponse)
+@_owner_settings_router.get("/remote-access", response_model = RemoteAccessResponse)
 def get_remote_access(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -2937,7 +4581,7 @@ def get_remote_access(
     return _remote_access_response(request)
 
 
-@router.post("/remote-access/start", response_model = RemoteAccessResponse)
+@_owner_settings_router.post("/remote-access/start", response_model = RemoteAccessResponse)
 def start_remote_access_route(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -2951,7 +4595,7 @@ def start_remote_access_route(
     return response
 
 
-@router.post("/remote-access/stop", response_model = RemoteAccessResponse)
+@_owner_settings_router.post("/remote-access/stop", response_model = RemoteAccessResponse)
 def stop_remote_access_route(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -2974,7 +4618,7 @@ def stop_remote_access_route(
     return response
 
 
-@router.put("/remote-access/auto-start", response_model = RemoteAccessResponse)
+@_owner_settings_router.put("/remote-access/auto-start", response_model = RemoteAccessResponse)
 def update_remote_access_auto_start(
     request: Request,
     payload: RemoteAccessAutoStartPayload,
@@ -2996,12 +4640,39 @@ class LanAccessAutoStartPayload(BaseModel):
     enabled: StrictBool
 
 
+class LanAccessPortPayload(BaseModel):
+    port: Optional[StrictInt] = Field(ge = 1, le = 65535)
+
+
+class LanAccessAddressesPayload(BaseModel):
+    # required, so a body that forgets the field cannot silently reset the choice to Automatic
+    addresses: Optional[list[StrictStr]]
+
+    @field_validator("addresses")
+    @classmethod
+    def _bindable(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        normalized = normalize_lan_access_addresses(value)
+        return list(normalized) if normalized is not None else None
+
+
+class LanAccessAddress(BaseModel):
+    address: str
+    public: bool = False
+    host_only: bool = False
+
+
 class LanAccessResponse(BaseModel):
     state: Literal["off", "online", "error"]
     urls: list[str] = []
     public_urls: list[str] = []
     error: Optional[str] = None
     auto_start: bool
+
+    configured_port: Optional[int] = None
+    active_port: Optional[int] = None
+    configured_addresses: Optional[list[str]] = None
+    available_addresses: list[LanAccessAddress] = []
+    configured_public_addresses: list[str] = []
     managed_by: Optional[Literal["launch", "settings"]] = None
     can_start: bool
     can_stop: bool
@@ -3018,7 +4689,7 @@ def _lan_access_response(request: Request) -> LanAccessResponse:
     return LanAccessResponse(**lan_access_status(request.app))
 
 
-@router.get("/lan-access", response_model = LanAccessResponse)
+@_owner_settings_router.get("/lan-access", response_model = LanAccessResponse)
 def get_lan_access(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -3027,7 +4698,7 @@ def get_lan_access(
     return _lan_access_response(request)
 
 
-@router.post("/lan-access/start", response_model = LanAccessResponse)
+@_owner_settings_router.post("/lan-access/start", response_model = LanAccessResponse)
 def start_lan_access_route(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -3041,7 +4712,7 @@ def start_lan_access_route(
     return response
 
 
-@router.post("/lan-access/stop", response_model = LanAccessResponse)
+@_owner_settings_router.post("/lan-access/stop", response_model = LanAccessResponse)
 def stop_lan_access_route(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -3055,7 +4726,7 @@ def stop_lan_access_route(
     return response
 
 
-@router.put("/lan-access/auto-start", response_model = LanAccessResponse)
+@_owner_settings_router.put("/lan-access/auto-start", response_model = LanAccessResponse)
 def update_lan_access_auto_start(
     request: Request,
     payload: LanAccessAutoStartPayload,
@@ -3073,14 +4744,52 @@ def update_lan_access_auto_start(
     return _lan_access_response(request)
 
 
-@router.get("/preview-sharing", response_model = PreviewSharingResponse)
+@_owner_settings_router.put("/lan-access/port", response_model = LanAccessResponse)
+def update_lan_access_port(
+    request: Request,
+    payload: LanAccessPortPayload,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+) -> LanAccessResponse:
+    try:
+        response = LanAccessResponse(**save_lan_access_port(request.app, payload.port))
+    except RuntimeError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    logger.info(
+        "settings.lan_access_port_updated subject=%s port=%s",
+        current_subject,
+        payload.port if payload.port is not None else "automatic",
+    )
+    return response
+
+
+@_owner_settings_router.put("/lan-access/addresses", response_model = LanAccessResponse)
+def update_lan_access_addresses(
+    request: Request,
+    payload: LanAccessAddressesPayload,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+) -> LanAccessResponse:
+    try:
+        response = LanAccessResponse(**save_lan_access_addresses(request.app, payload.addresses))
+    except RuntimeError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    logger.info(
+        "settings.lan_access_addresses_updated subject=%s addresses=%s",
+        current_subject,
+        ",".join(payload.addresses) if payload.addresses is not None else "automatic",
+    )
+    return response
+
+
+@_owner_settings_router.get("/preview-sharing", response_model = PreviewSharingResponse)
 def get_preview_sharing(
     current_subject: str = Depends(get_current_subject),
 ) -> PreviewSharingResponse:
     return PreviewSharingResponse(enabled = get_preview_sharing_enabled())
 
 
-@router.put("/preview-sharing", response_model = PreviewSharingResponse)
+@_owner_settings_router.put("/preview-sharing", response_model = PreviewSharingResponse)
 def update_preview_sharing(
     payload: PreviewSharingPayload, current_subject: str = Depends(get_current_subject)
 ) -> PreviewSharingResponse:
@@ -3099,14 +4808,60 @@ def update_preview_sharing(
     return PreviewSharingResponse(enabled = enabled)
 
 
-@router.get("/current-date-prompt", response_model = CurrentDatePromptResponse)
+def _managed_provider_urls_response() -> ManagedProviderUrlsResponse:
+    # Report EFFECTIVE, not stored: a switch on while every save is refused misleads.
+    return ManagedProviderUrlsResponse(
+        allowed = get_managed_private_provider_urls_allowed(),
+        locked_by_environment = private_urls_locked_by_environment(),
+    )
+
+
+@_shared_settings_router.get("/managed-provider-urls", response_model = ManagedProviderUrlsResponse)
+def get_managed_provider_urls(
+    current_subject: str = Depends(get_current_subject),
+) -> ManagedProviderUrlsResponse:
+    """Readable by any account: a managed one has to be able to tell a refusal the owner can lift
+    from one nobody on this installation can, and it learns the same bit by trying to save a URL."""
+    return _managed_provider_urls_response()
+
+
+@_owner_settings_router.put("/managed-provider-urls", response_model = ManagedProviderUrlsResponse)
+def update_managed_provider_urls(
+    payload: ManagedProviderUrlsPayload,
+    current_subject: str = Depends(get_current_subject),
+    # Installation policy: set at the console, not from a remote key that happens to be owned.
+    _ui_session: None = Depends(_require_ui_session),
+) -> ManagedProviderUrlsResponse:
+    """Allow or refuse private and LAN provider base URLs for the installation's managed accounts.
+
+    Off by default. The preference is stored either way, so removing
+    ``UNSLOTH_STUDIO_BLOCK_PRIVATE_PROVIDER_URLS`` later restores what the owner chose here rather
+    than a default.
+    """
+    try:
+        allowed = set_managed_private_provider_urls_allowed(payload.allowed)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_error_detail(exc, fallback = "Invalid managed provider URL setting."),
+            event = "settings.update_managed_provider_urls_failed",
+            log = logger,
+        ) from exc
+    logger.info(
+        "settings.managed_provider_urls_updated subject=%s allowed=%s", current_subject, allowed
+    )
+    return _managed_provider_urls_response()
+
+
+@_account_settings_router.get("/current-date-prompt", response_model = CurrentDatePromptResponse)
 def get_current_date_prompt(
     current_subject: str = Depends(get_current_subject),
 ) -> CurrentDatePromptResponse:
     return CurrentDatePromptResponse(enabled = get_current_date_prompt_enabled())
 
 
-@router.put("/current-date-prompt", response_model = CurrentDatePromptResponse)
+@_account_settings_router.put("/current-date-prompt", response_model = CurrentDatePromptResponse)
 def update_current_date_prompt(
     payload: CurrentDatePromptPayload, current_subject: str = Depends(get_current_subject)
 ) -> CurrentDatePromptResponse:
@@ -3127,13 +4882,103 @@ def update_current_date_prompt(
     return CurrentDatePromptResponse(enabled = enabled)
 
 
-def _require_ui_session_for_keyless(via_api_key: bool = Depends(authenticated_via_api_key)) -> None:
-    """Only a signed-in UI session may change who needs a key.
+@_owner_settings_router.get("/trusted-tool-folders", response_model = TrustedToolFoldersResponse)
+def get_trusted_tool_folders_setting(
+    current_subject: str = Depends(get_current_subject),
+    # Host paths: the settings page reads them, an API-key integration has no need to.
+    _ui_session: None = Depends(_require_ui_session),
+) -> TrustedToolFoldersResponse:
+    try:
+        folders = get_trusted_tool_folders()
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            "Could not read the trusted folders.",
+            event = "settings.trusted_tool_folders_read_failed",
+            log = logger,
+        ) from exc
+    return TrustedToolFoldersResponse(folders = folders)
 
-    An sk-unsloth key must not be able to switch authentication off for the whole
-    install, and a keyless caller must not be able to widen its own scope; both are
-    ``authenticated_via_api_key``, so one check covers them.
-    """
+
+@_owner_settings_router.put("/trusted-tool-folders", response_model = TrustedToolFoldersResponse)
+def update_trusted_tool_folders_setting(
+    payload: TrustedToolFoldersPayload,
+    current_subject: str = Depends(get_current_subject),
+    # Widens what tool calls run without asking: set at the console, never by an API key.
+    _ui_session: None = Depends(_require_ui_session),
+) -> TrustedToolFoldersResponse:
+    """Folders whose files the owner's Python and Terminal calls may read and run without a prompt."""
+    try:
+        folders = set_trusted_tool_folders(payload.folders)
+    except ValueError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_curated_detail(exc, fallback = "Invalid trusted folders."),
+            event = "settings.update_trusted_tool_folders_failed",
+            log = logger,
+        ) from exc
+    logger.info(
+        "settings.trusted_tool_folders_updated subject=%s count=%s", current_subject, len(folders)
+    )
+    return TrustedToolFoldersResponse(folders = folders)
+
+
+def _chat_memory_response() -> ChatMemoryResponse:
+    from core import agents_md
+    return ChatMemoryResponse(
+        enabled = agents_md.memory_enabled(),
+        text = agents_md.read_memory(),
+        path = agents_md._label(agents_md.global_agents_md_path()),
+        max_bytes = agents_md.MAX_AGENTS_MD_BYTES,
+        locked_by_environment = not agents_md.agents_md_enabled(),
+    )
+
+
+@_account_settings_router.get("/chat-memory", response_model = ChatMemoryResponse)
+def get_chat_memory(current_subject: str = Depends(get_current_subject)) -> ChatMemoryResponse:
+    return _chat_memory_response()
+
+
+@_account_settings_router.put("/chat-memory", response_model = ChatMemoryResponse)
+def update_chat_memory(
+    payload: ChatMemoryPayload,
+    current_subject: str = Depends(get_current_subject),
+    # Text here reaches every chat's system prompt: a remote key must not be able to plant it.
+    _ui_session: None = Depends(_require_ui_session),
+) -> ChatMemoryResponse:
+    """Edit the notes every chat reads (the account's global AGENTS.md) and whether chats read them."""
+    from core import agents_md
+    from utils.paths.storage_roots import RetiredAccountError
+
+    try:
+        if payload.text is not None:
+            agents_md.write_memory(payload.text)
+        if payload.enabled is not None:
+            agents_md.set_memory_enabled(payload.enabled)
+    except (ValueError, OSError, RetiredAccountError) as exc:
+        raise log_and_http_error(
+            exc,
+            400 if isinstance(exc, ValueError) else 500,
+            # Our own ValueError messages name what to change; the rest may carry a host path.
+            str(exc) if isinstance(exc, ValueError) else "Could not save memory.",
+            event = "settings.update_chat_memory_failed",
+            log = logger,
+        ) from exc
+    logger.info(
+        "settings.chat_memory_updated subject=%s text=%s enabled=%s",
+        current_subject,
+        payload.text is not None,
+        payload.enabled,
+    )
+    return _chat_memory_response()
+
+
+def _require_ui_session_for_keyless(via_api_key: bool = Depends(authenticated_via_api_key)) -> None:
+    """Only a signed-in UI session may change who needs a key. An sk-unsloth key must not be able to switch
+    authentication off for the whole install, and a keyless caller must not be able to widen its own scope;
+    both are ``authenticated_via_api_key``, so one check covers them."""
     if via_api_key:
         raise HTTPException(
             status_code = 403,
@@ -3147,10 +4992,11 @@ def _keyless_api_access_response(request: Request) -> KeylessApiAccessResponse:
         scope = scope,
         tools = tools,
         exposure = access_exposure(request.app.state),
+        suspended_by_accounts = policy.installation_has_managed_accounts(),
     )
 
 
-@router.get("/keyless-api-access", response_model = KeylessApiAccessResponse)
+@_owner_settings_router.get("/keyless-api-access", response_model = KeylessApiAccessResponse)
 def get_keyless_api_access(
     request: Request,
     current_subject: str = Depends(get_current_subject),
@@ -3159,7 +5005,7 @@ def get_keyless_api_access(
     return _keyless_api_access_response(request)
 
 
-@router.put("/keyless-api-access", response_model = KeylessApiAccessResponse)
+@_owner_settings_router.put("/keyless-api-access", response_model = KeylessApiAccessResponse)
 def update_keyless_api_access(
     request: Request,
     payload: KeylessApiAccessPayload,
@@ -3178,6 +5024,77 @@ def update_keyless_api_access(
     return _keyless_api_access_response(request)
 
 
+def _require_ui_session_for_mcp(via_api_key: bool = Depends(authenticated_via_api_key)) -> None:
+    """MCP admits API keys, so a key (or a keyless caller) must not be the thing that opens it."""
+    if via_api_key:
+        raise HTTPException(
+            status_code = 403, detail = "Agent access (MCP) can only be changed from the Unsloth UI."
+        )
+
+
+def _mcp_access_response(request: Request) -> McpAccessResponse:
+    from mcp_server import tool_catalog, withheld
+
+    from_chat = withheld()
+
+    record = mcp_owner_record()
+    tools = None
+    if record is not None:
+        disabled = record[1]
+        tools = [
+            McpToolSetting(
+                **entry,
+                enabled = disabled is not None and entry["name"] not in disabled,
+                chat = entry["name"] not in from_chat,
+            )
+            for entry in tool_catalog()
+        ]
+    return McpAccessResponse(
+        enabled = forced_by_env() or (record is not None and record[0]),
+        forced_by_env = forced_by_env(),
+        url = str(request.base_url).rstrip("/") + "/mcp/",
+        tools = tools,
+    )
+
+
+@_owner_settings_router.get("/mcp-access", response_model = McpAccessResponse)
+def get_mcp_access(
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session_for_mcp),
+) -> McpAccessResponse:
+    return _mcp_access_response(request)
+
+
+@_owner_settings_router.put("/mcp-access", response_model = McpAccessResponse)
+def update_mcp_access(
+    request: Request,
+    payload: McpAccessPayload,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session_for_mcp),
+) -> McpAccessResponse:
+    """Turn agent access over MCP on or off for the whole installation, and choose which tools agents get."""
+    # The env var forces only the switch; the owner still picks tools.
+    if payload.enabled is not None and forced_by_env():
+        raise HTTPException(status_code = 409, detail = "Set by UNSLOTH_STUDIO_ENABLE_MCP.")
+    try:
+        set_mcp_settings(
+            enabled = payload.enabled,
+            disabled_tools = payload.disabled_tools,
+            tool_states = payload.tool_states,
+        )
+    except UnknownMcpToolError as exc:
+        raise HTTPException(status_code = 422, detail = str(exc))
+    response = _mcp_access_response(request)
+    logger.info(
+        "settings.mcp_access_updated subject=%s enabled=%s disabled=%s",
+        current_subject,
+        response.enabled,
+        None if response.tools is None else sum(not tool.enabled for tool in response.tools),
+    )
+    return response
+
+
 def _is_bundled_avatar_url(value: str) -> bool:
     parsed = urlsplit(value)
     if parsed.scheme or parsed.netloc:
@@ -3191,6 +5108,11 @@ def _is_bundled_avatar_url(value: str) -> bool:
     return path[path.index(marker) :].lower().endswith(".png")
 
 
+_GREETING_DATA_URL_PATTERN = r"^data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$"
+MAX_GREETING_ICON_DATA_URL_LENGTH = 96 * 1024
+MAX_GREETING_IMAGE_DATA_URL_LENGTH = MAX_AVATAR_DATA_URL_BYTES
+
+
 class PersonalizationProfile(BaseModel):
     model_config = ConfigDict(extra = "ignore")
 
@@ -3199,6 +5121,25 @@ class PersonalizationProfile(BaseModel):
     avatarDataUrl: Optional[str] = Field(None, max_length = MAX_AVATAR_DATA_URL_BYTES)
     avatarShape: Literal["circle", "rounded"] = "circle"
     showGreetingSloth: bool = True
+    greetingStyle: Literal["text", "image"] = "text"
+    greetingIcon: Literal["sloth", "custom", "none"] = "sloth"
+    greetingIconDataUrl: Optional[str] = Field(
+        None,
+        max_length = MAX_GREETING_ICON_DATA_URL_LENGTH,
+        pattern = _GREETING_DATA_URL_PATTERN,
+    )
+    greetingText: str = Field("", max_length = 100)
+    greetingImageDataUrl: Optional[str] = Field(
+        None,
+        max_length = MAX_GREETING_IMAGE_DATA_URL_LENGTH,
+        pattern = _GREETING_DATA_URL_PATTERN,
+    )
+
+    @field_validator("greetingStyle", "greetingIcon", mode = "before")
+    @classmethod
+    def _known_greeting_choice(cls, value: object, info) -> object:
+        allowed = get_args(cls.model_fields[info.field_name].annotation)
+        return value if value in allowed else cls.model_fields[info.field_name].default
 
     @field_validator("avatarDataUrl")
     @classmethod
@@ -3226,18 +5167,12 @@ class PersonalizationCustomColorModes(BaseModel):
 
 
 MAX_IMPORTED_FONTS = 3
-# ~1.5 MB font file as base64; matches MAX_IMPORTED_FONT_DATA_URL_LENGTH in
-# the frontend appearance-custom-store.
+# ~1.5 MB font file as base64; matches MAX_IMPORTED_FONT_DATA_URL_LENGTH in the frontend.
 MAX_FONT_DATA_URL_LENGTH = 2_200_000
-# Aggregate cap across all imported fonts; matches
-# MAX_TOTAL_IMPORTED_FONT_DATA_URL_LENGTH in the frontend so a synced payload
-# always fits the browser's localStorage quota.
+# Matches MAX_TOTAL_IMPORTED_FONT_DATA_URL_LENGTH in the frontend (localStorage quota).
 MAX_TOTAL_FONT_DATA_URL_LENGTH = 4_400_000
 
-# Characters that could terminate a CSS declaration, escape the quoted
-# font-family value (backslash), or smuggle extra fallbacks/comments (comma,
-# slash) if a stored name ever reached a stylesheet. The server is the
-# authoritative gate; the frontend strips the same set before use.
+# Server is the authoritative gate against CSS injection; the frontend strips the same set.
 _FONT_NAME_FORBIDDEN = set(";{}()<>\"'\\/,`")
 
 
@@ -3268,52 +5203,44 @@ class PersonalizationImportedFont(BaseModel):
     @field_validator("dataUrl")
     @classmethod
     def _validate_font_data_url(cls, value: str) -> str:
-        # fullmatch, not match: re's ``$`` also matches just before a trailing
-        # newline, so ``match`` would accept "data:font/woff2;base64,AAAA\n",
-        # which the frontend's JS pattern (``$`` = end of string) rejects.
+        # fullmatch: re's $ also matches before a trailing newline, unlike JS.
         if not _FONT_DATA_URL_PATTERN.fullmatch(value):
             raise ValueError("dataUrl must be a base64 font data URL.")
         return value
 
 
-# Optional user-menu items; the boolean is each id's default visibility.
-# Settings-tab shortcuts ship hidden.
+# Boolean is each optional user-menu item's default visibility; Settings-tab shortcuts except Appearance ship hidden.
 SIDEBAR_MENU_ITEM_DEFAULTS = {
     "api": True,
     "darkMode": True,
     "guidedTour": True,
     "profile": False,
-    "appearance": False,
+    "appearance": True,
     "resources": False,
     "chat": False,
     "connections": False,
 }
 
-# Navigable sidebar rows the user can pin/reorder; the boolean is each id's default pin state.
-# Order and pin state MUST match the frontend's shipped layout (SIDEBAR_NAV_ITEM_IDS /
-# SIDEBAR_NAV_DEFAULT_PINNED in features/settings/stores/appearance-custom-store.ts): the client
-# sends every id on each save, so a missing id 422s the whole personalization PUT, and a legacy
-# record that predates sidebarNav is served this default as if it were an explicit remote choice.
+# Must match SIDEBAR_NAV_ITEM_IDS / SIDEBAR_NAV_DEFAULT_PINNED in appearance-custom-store.ts.
+# The client sends every id, so a missing one 422s the PUT.
 SIDEBAR_NAV_ITEM_DEFAULTS = {
     "hub": True,
     "projects": True,
+    "library": True,
     "images": True,
-    "video": True,
+    "video": False,
     "audio": False,
     "train": True,
     "recipes": False,
     "export": False,
     "api": False,
+    "tasks": False,
+    "translate": False,
 }
 
 MAX_SIDEBAR_NAV_INPUT_ITEMS = 4 * len(SIDEBAR_NAV_ITEM_DEFAULTS)
 
-# The sidebarMenu validator below dedupes ids and re-fills any missing ones, so
-# the stored list is always exactly one entry per id. Cap the *incoming* list at
-# a generous multiple rather than len(defaults): a stale or duplicated payload
-# (more items than distinct ids) must reach the validator so it can normalize,
-# instead of being rejected by the length constraint before dedupe runs. A
-# pathologically long list is still refused.
+# The sidebarMenu validator below dedupes ids and re-fills any missing ones
 MAX_SIDEBAR_MENU_INPUT_ITEMS = 4 * len(SIDEBAR_MENU_ITEM_DEFAULTS)
 
 
@@ -3340,20 +5267,26 @@ def _default_sidebar_menu() -> "list[PersonalizationSidebarMenuItem]":
     ]
 
 
+SidebarNavItemId = Literal[
+    "hub",
+    "projects",
+    "library",
+    "images",
+    "video",
+    "audio",
+    "train",
+    "recipes",
+    "export",
+    "api",
+    "tasks",
+    "translate",
+]
+
+
 class PersonalizationSidebarNavItem(BaseModel):
     model_config = ConfigDict(extra = "ignore")
 
-    id: Literal[
-        "hub",
-        "projects",
-        "images",
-        "video",
-        "audio",
-        "train",
-        "recipes",
-        "export",
-        "api",
-    ]
+    id: SidebarNavItemId
     pinned: bool = True
 
 
@@ -3393,10 +5326,17 @@ class PersonalizationCustomization(BaseModel):
 
     uiFontSize: Optional[int] = Field(None, ge = 12, le = 20)
     codeFontSize: Optional[int] = Field(None, ge = 10, le = 20)
+    chatWidth: Literal["standard", "wide", "full"] = "standard"
+    sentAttachments: Literal["auto", "list", "chips"] = "auto"
     contrast: int = Field(50, ge = 0, le = 100)
+    composerOutline: Optional[int] = Field(None, ge = 0, le = 100)
+    elementOutline: Optional[int] = Field(None, ge = 0, le = 100)
     pointerCursors: bool = False
-    reduceMotion: Literal["system", "on", "off"] = "system"
+    reduceMotion: Literal["system", "on", "off"] = "on"
     fontSmoothing: bool = True
+    codeLineNumbers: bool = False
+    codeWordWrap: bool = False
+    codeLigatures: bool = True
     sidebarMenu: list[PersonalizationSidebarMenuItem] = Field(
         default_factory = _default_sidebar_menu,
         max_length = MAX_SIDEBAR_MENU_INPUT_ITEMS,
@@ -3406,14 +5346,25 @@ class PersonalizationCustomization(BaseModel):
         default_factory = _default_sidebar_nav,
         max_length = MAX_SIDEBAR_NAV_INPUT_ITEMS,
     )
+    # None means the record predates the field; do not server-fill a default here.
+    sidebarNavAuto: Optional[list[SidebarNavItemId]] = Field(
+        None, max_length = MAX_SIDEBAR_NAV_INPUT_ITEMS
+    )
+
+    @field_validator("sidebarNavAuto")
+    @classmethod
+    def _validate_sidebar_nav_auto(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        seen: set[str] = set()
+        return [item for item in value if not (item in seen or seen.add(item))]
 
     @field_validator("sidebarMenu")
     @classmethod
     def _validate_sidebar_menu(
         cls, value: list[PersonalizationSidebarMenuItem]
     ) -> list[PersonalizationSidebarMenuItem]:
-        # Drop duplicate ids (keep the first) and re-append any missing ids so
-        # the stored list always covers every optional menu item exactly once.
+        # Dedupe ids (keep the first) and re-append missing ones, so each optional menu item appears once.
         seen: set[str] = set()
         items = [item for item in value if not (item.id in seen or seen.add(item.id))]
         for item_id, visible in SIDEBAR_MENU_ITEM_DEFAULTS.items():
@@ -3439,11 +5390,39 @@ class PersonalizationAppearance(BaseModel):
     model_config = ConfigDict(extra = "ignore")
 
     theme: Literal["light", "dark", "system"] = "system"
-    palette: Literal["standard", "classic", "minimal"] = "standard"
+    palette: Literal[
+        "standard",
+        "blueberry",
+        "butterfly-pea",
+        "cherry",
+        "cinnamon",
+        "cotton-candy",
+        "dragon-fruit",
+        "earl-grey",
+        "espresso",
+        "honey",
+        "licorice",
+        "macaron",
+        "matcha",
+        "mint",
+        "neon-cyberpunk",
+        "oat-milk",
+        "peach",
+        "pina-paraiso",
+        "plum",
+        "tangerine",
+        "taro",
+        "wasabi",
+        "yuzu",
+        "trick-or-treat",
+    ] = "standard"
     language: Optional[str] = Field(None, max_length = 20)
     customization: PersonalizationCustomization = Field(
         default_factory = PersonalizationCustomization
     )
+
+
+_PALETTE_IDS = frozenset(get_args(PersonalizationAppearance.model_fields["palette"].annotation))
 
 
 class PersonalizationPayload(BaseModel):
@@ -3456,32 +5435,38 @@ class PersonalizationPayload(BaseModel):
 
 class PersonalizationResponse(PersonalizationPayload):
     saved: bool = False
-    # False when the stored record predates a field, so the client keeps local
-    # overrides instead of treating a server-filled default as an explicit value.
+    # False when the stored record predates the field; clients keep local overrides, not server defaults.
     customizationSaved: bool = False
+    chatWidthSaved: bool = False
+    sentAttachmentsSaved: bool = False
     paletteSaved: bool = False
     greetingSlothSaved: bool = False
+    greetingCustomSaved: bool = False
 
 
-@router.get("/personalization", response_model = PersonalizationResponse)
+@_account_settings_router.get("/personalization", response_model = PersonalizationResponse)
 def get_personalization_settings(
     current_subject: str = Depends(get_current_subject),
 ) -> PersonalizationResponse:
-    stored = get_personalization()
+    stored = drop_unknown_palette(get_personalization(), _PALETTE_IDS)
     response = PersonalizationResponse.model_validate(stored or {})
     response.saved = bool(stored)
     appearance = stored.get("appearance") if isinstance(stored, dict) else None
+    customization = appearance.get("customization") if isinstance(appearance, dict) else None
     profile = stored.get("profile") if isinstance(stored, dict) else None
     response.customizationSaved = isinstance(appearance, dict) and "customization" in appearance
+    response.chatWidthSaved = isinstance(customization, dict) and "chatWidth" in customization
+    response.sentAttachmentsSaved = (
+        isinstance(customization, dict) and "sentAttachments" in customization
+    )
     response.paletteSaved = isinstance(appearance, dict) and "palette" in appearance
     response.greetingSlothSaved = isinstance(profile, dict) and "showGreetingSloth" in profile
+    response.greetingCustomSaved = isinstance(profile, dict) and "greetingStyle" in profile
     return response
 
 
 def _merge_personalization(base: dict, overlay: dict) -> dict:
-    # Recursively overlay only the request's set fields onto the stored record,
-    # so a stale client that omits newer keys (palette, customization) does not
-    # materialize their defaults and defeat the *Saved legacy detection.
+    # Overlay only set fields so stale clients do not defeat the *Saved legacy detection.
     merged = dict(base)
     for key, value in overlay.items():
         existing = merged.get(key)
@@ -3492,13 +5477,12 @@ def _merge_personalization(base: dict, overlay: dict) -> dict:
     return merged
 
 
-@router.put("/personalization", response_model = PersonalizationPayload)
+@_account_settings_router.put("/personalization", response_model = PersonalizationPayload)
 def update_personalization_settings(
     payload: PersonalizationPayload, current_subject: str = Depends(get_current_subject)
 ) -> PersonalizationPayload:
     try:
-        # exclude_unset so absent fields are not persisted as defaults; merge so
-        # fields the request omits keep whatever the record already stored.
+        # exclude_unset so absent fields aren't stored as defaults; merge keeps fields the request omits.
         incoming = payload.model_dump(exclude_unset = True)
         merged = _merge_personalization(get_personalization(), incoming)
         set_personalization(merged)
@@ -3510,16 +5494,360 @@ def update_personalization_settings(
             event = "settings.update_personalization_failed",
             log = logger,
         ) from exc
-    # Return the stored record, not the defaults-filled request, so the response
-    # matches storage (and the next GET) for fields the client omitted.
-    return PersonalizationPayload.model_validate(merged)
+    # Return the stored record, not the defaults-filled request, so it matches the next GET.
+    return PersonalizationPayload.model_validate(drop_unknown_palette(merged, _PALETTE_IDS))
 
 
-# ── Logs: read the log files from inside the app ─────────────────────────────
-# Backs the Settings > Logs tab. The session log always existed, but its
-# path was only printed to a console the desktop user never sees.
+class BrowserPrefsPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    openLinksInBrowser: Optional[bool] = None
+    openFilesInBrowser: Optional[bool] = None
+    searchEngine: Optional[Literal["duckduckgo", "google", "bing", "brave"]] = None
+    showFullUrl: Optional[bool] = None
+    bookmarksToolbar: Optional[Literal["always", "newtab", "never"]] = None
+    showBookmarkEditor: Optional[bool] = None
+    hiddenSuggestions: Optional[list[Annotated[str, Field(max_length = 253)]]] = Field(
+        None, max_length = 500
+    )
+    switchToNewTabs: Optional[bool] = None
+    defaultZoom: Optional[float] = Field(None, ge = 0.25, le = 5)
+    showSuggestedSites: Optional[bool] = None
+    showRecentPages: Optional[bool] = None
+    saveHistory: Optional[bool] = None
+    historyRetentionDays: Optional[int] = Field(None, ge = 0, le = 3650)
+    saveDownloadHistory: Optional[bool] = None
+    askWhereToSave: Optional[bool] = None
+    askBeforeDownloading: Optional[bool] = None
+    askBeforeProgramDownloads: Optional[bool] = None
+    annotationScreenshots: Optional[Literal["always", "never"]] = None
 
 
+_DisplayVisibility = Literal["collapsed", "auto", "expanded"]
+
+
+class ChatPrefsPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    shareComposerDraft: Optional[bool] = None
+    plainTextComposer: Optional[bool] = None
+    showContextWindowUsage: Optional[bool] = None
+    sendShortcut: Optional[Literal["enter", "mod-enter-multiline", "mod-enter"]] = None
+    followUpBehavior: Optional[Literal["queue", "steer"]] = None
+    confirmDeleteChats: Optional[bool] = None
+    alwaysDeleteChatFiles: Optional[bool] = None
+    showResponseModel: Optional[bool] = None
+    showLinkPreviews: Optional[bool] = None
+    showReplyTimes: Optional[bool] = None
+    showGenerationDetails: Optional[bool] = None
+    showInlineEditResponse: Optional[bool] = None
+    thinkingVisibility: Optional[_DisplayVisibility] = None
+    toolVisibility: Optional[_DisplayVisibility] = None
+    foldToolActivityIntoThinking: Optional[bool] = None
+    pastedTextMinChars: Optional[Literal[0, 2000, 4000, 8000, 16000]] = None
+    autoScrollWhileGenerating: Optional[bool] = None
+    newChatComposerPosition: Optional[int] = Field(None, ge = 0, le = 100)
+    showTurnNavigation: Optional[bool] = None
+    richTextPaste: Optional[bool] = None
+    generationStatsUpdates: Optional[Literal["settled", "realtime"]] = None
+
+
+_PlusMenuId = Annotated[str, Field(max_length = 64)]
+_PinnedId = Annotated[str, Field(max_length = 256)]
+
+
+class PlusMenuPrefsPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    pins: Optional[dict[_PlusMenuId, bool]] = Field(None, max_length = 64)
+    order: Optional[list[_PlusMenuId]] = Field(None, max_length = 64)
+    pinnedPromptIds: Optional[list[_PinnedId]] = Field(None, max_length = 500)
+    pinnedListIds: Optional[list[_PinnedId]] = Field(None, max_length = 500)
+
+
+_GlassMaterial = Literal["transparent", "frosted", "blurred", "liquid", "liquid-3d", "macos"]
+_GlassStrength = Annotated[int, Field(ge = 0, le = 100)]
+
+
+class GlassStrengthPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    light: Optional[_GlassStrength] = None
+    dark: Optional[_GlassStrength] = None
+
+
+class MaterialPrefsPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    material: Optional[Literal["solid", _GlassMaterial]] = None
+    style: Optional[_GlassMaterial] = None
+    menus: Optional[bool] = None
+    strength: Optional[GlassStrengthPayload] = None
+    lens: Optional[Literal["off", "magnify", "shrink"]] = None
+    scope: Optional[Literal["newChat", "chats", "all"]] = None
+
+
+class TranslateCustomModelPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    id: Annotated[str, Field(min_length = 1, max_length = 4096)]
+    name: Annotated[str, Field(max_length = 4096)]
+    variant: Optional[Annotated[str, Field(max_length = 256)]] = None
+    sizeBytes: Optional[int] = Field(None, ge = 0)
+
+
+class TranslatePrefsPayload(BaseModel):
+    model_config = ConfigDict(extra = "ignore")
+
+    modelId: Annotated[str, Field(min_length = 1, max_length = 64)]
+    customModel: Optional[TranslateCustomModelPayload] = None
+
+
+class ClientPreferencesPayload(BaseModel):
+    interfaceScale: Optional[int] = Field(None, ge = 50, le = 200)
+    browser: Optional[BrowserPrefsPayload] = None
+    chat: Optional[ChatPrefsPayload] = None
+    plusMenu: Optional[PlusMenuPrefsPayload] = None
+    material: Optional[MaterialPrefsPayload] = None
+    timeFormat: Optional[Literal["system", "12h", "24h"]] = None
+    spellcheck: Optional[bool] = None
+    translate: Optional[TranslatePrefsPayload] = None
+
+
+class ClientPreferencesResponse(ClientPreferencesPayload):
+    saved: bool = False
+    updatedAt: Optional[int] = None
+
+
+def _client_preferences_response(stored: dict) -> ClientPreferencesResponse:
+    response = ClientPreferencesResponse.model_validate(
+        {k: stored.get(k) for k in (*ClientPreferencesPayload.model_fields, "updatedAt")}
+    )
+    response.saved = bool(stored)
+    return response
+
+
+@_account_settings_router.get("/client-preferences", response_model = ClientPreferencesResponse)
+def get_client_preferences_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> ClientPreferencesResponse:
+    return _client_preferences_response(get_client_preferences())
+
+
+@_account_settings_router.put("/client-preferences", response_model = ClientPreferencesResponse)
+def update_client_preferences_settings(
+    payload: ClientPreferencesPayload, current_subject: str = Depends(get_current_subject)
+) -> ClientPreferencesResponse:
+    changes = payload.model_dump(exclude_none = True)
+    return _client_preferences_response(update_client_preferences(changes))
+
+
+_OnboardingPageId = Annotated[str, Field(pattern = r"^[a-z0-9-]{1,40}$")]
+
+
+class OnboardingPayload(BaseModel):
+    pages: list[_OnboardingPageId] = Field(default_factory = list, max_length = 32)
+    completed: bool = False
+
+
+class OnboardingResponse(BaseModel):
+    saved: bool = False
+    pages: list[str] = Field(default_factory = list)
+    completedAt: Optional[int] = None
+    hasHistory: bool = False
+
+
+def _onboarding_response(stored: dict, *, history: bool = False) -> OnboardingResponse:
+    pages = stored.get("pages")
+    completed_at = stored.get("completedAt")
+    return OnboardingResponse(
+        saved = bool(stored),
+        pages = [p for p in pages if isinstance(p, str)] if isinstance(pages, list) else [],
+        completedAt = completed_at if isinstance(completed_at, int) else None,
+        hasHistory = history,
+    )
+
+
+@_account_settings_router.get("/onboarding", response_model = OnboardingResponse)
+def get_onboarding_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> OnboardingResponse:
+    stored = get_onboarding()
+    return _onboarding_response(stored, history = not stored and account_has_history())
+
+
+@_account_settings_router.put("/onboarding", response_model = OnboardingResponse)
+def update_onboarding_settings(
+    payload: OnboardingPayload, current_subject: str = Depends(get_current_subject)
+) -> OnboardingResponse:
+    return _onboarding_response(update_onboarding(payload.pages, payload.completed))
+
+
+class ChatBackgroundImageMeta(BaseModel):
+    sha256: str
+    type: str
+    size: int
+
+
+class ChatBackgroundAdjustmentsPayload(BaseModel):
+    adjustments: dict[str, Union[str, int, float, bool, None]] = Field(max_length = 32)
+
+
+class ChatBackgroundResponse(BaseModel):
+    saved: bool = False
+    adjustments: Optional[dict[str, Union[str, int, float, bool, None]]] = None
+    image: Optional[ChatBackgroundImageMeta] = None
+    updatedAt: Optional[int] = None
+
+
+def _chat_background_response(stored: dict) -> ChatBackgroundResponse:
+    response = ChatBackgroundResponse.model_validate(
+        {k: stored.get(k) for k in ("adjustments", "image", "updatedAt")}
+    )
+    response.saved = bool(stored)
+    return response
+
+
+@_account_settings_router.get("/chat-background", response_model = ChatBackgroundResponse)
+def get_chat_background_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> ChatBackgroundResponse:
+    return _chat_background_response(get_chat_background())
+
+
+@_account_settings_router.get("/chat-background/image")
+def get_chat_background_image(current_subject: str = Depends(get_current_subject)) -> Response:
+    with background_lock():
+        image = get_chat_background().get("image")
+        path = background_image_path()
+        if not isinstance(image, dict) or not path.is_file():
+            raise HTTPException(status_code = 404, detail = "No background image is saved.")
+        return Response(
+            content = path.read_bytes(),
+            media_type = image.get("type", "application/octet-stream"),
+            headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+
+@_account_settings_router.put("/chat-background/image", response_model = ChatBackgroundResponse)
+async def update_chat_background_image(
+    request: Request, current_subject: str = Depends(get_current_subject)
+) -> ChatBackgroundResponse:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_BACKGROUND_IMAGE_BYTES:
+        raise HTTPException(status_code = 413, detail = "Background image is too large.")
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_BACKGROUND_IMAGE_BYTES:
+            raise HTTPException(status_code = 413, detail = "Background image is too large.")
+    try:
+        stored = await asyncio.to_thread(save_background_image, bytes(data))
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    return _chat_background_response(stored)
+
+
+@_account_settings_router.put("/chat-background", response_model = ChatBackgroundResponse)
+def update_chat_background_settings(
+    payload: ChatBackgroundAdjustmentsPayload, current_subject: str = Depends(get_current_subject)
+) -> ChatBackgroundResponse:
+    try:
+        return _chat_background_response(save_background_adjustments(payload.adjustments))
+    except LookupError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+
+
+@_account_settings_router.delete("/chat-background", response_model = ChatBackgroundResponse)
+def delete_chat_background_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> ChatBackgroundResponse:
+    return _chat_background_response(clear_background())
+
+
+_TranslateText = Annotated[str, Field(max_length = MAX_TRANSLATE_HISTORY_CHARS)]
+_TranslateCode = Annotated[str, Field(max_length = 64)]
+
+
+class TranslateHistoryEntryPayload(BaseModel):
+    id: Annotated[str, Field(min_length = 1, max_length = 64)]
+    at: int = Field(ge = 0)
+    source: _TranslateText
+    output: _TranslateText
+    target: _TranslateCode
+    from_: Optional[_TranslateCode] = Field(None, alias = "from")
+    model: Optional[Annotated[str, Field(max_length = 512)]] = None
+    # The page's dedupe key: dropping it would keep every retranslation as a new row.
+    settings: Optional[_TranslateText] = None
+
+    model_config = ConfigDict(populate_by_name = True)
+
+
+class TranslateHistoryAddPayload(BaseModel):
+    entry: TranslateHistoryEntryPayload
+    removes: list[Annotated[str, Field(max_length = 64)]] = Field(
+        default_factory = list, max_length = MAX_TRANSLATE_HISTORY_ENTRIES
+    )
+
+
+class TranslateHistoryImportPayload(BaseModel):
+    entries: list[TranslateHistoryEntryPayload] = Field(max_length = MAX_TRANSLATE_HISTORY_ENTRIES)
+
+
+class TranslateHistoryResponse(BaseModel):
+    entries: list[TranslateHistoryEntryPayload]
+
+
+def _translate_history_response(entries: list[dict]) -> TranslateHistoryResponse:
+    return TranslateHistoryResponse.model_validate({"entries": entries})
+
+
+def _translate_history_entry(entry: TranslateHistoryEntryPayload) -> dict:
+    return entry.model_dump(by_alias = True)
+
+
+@_account_settings_router.get("/translate-history", response_model = TranslateHistoryResponse)
+def get_translate_history_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> TranslateHistoryResponse:
+    return _translate_history_response(get_translate_history())
+
+
+@_account_settings_router.post("/translate-history", response_model = TranslateHistoryResponse)
+def add_translate_history_settings(
+    payload: TranslateHistoryAddPayload, current_subject: str = Depends(get_current_subject)
+) -> TranslateHistoryResponse:
+    return _translate_history_response(
+        add_translate_history(_translate_history_entry(payload.entry), payload.removes)
+    )
+
+
+@_account_settings_router.post("/translate-history/import", response_model = TranslateHistoryResponse)
+def import_translate_history_settings(
+    payload: TranslateHistoryImportPayload, current_subject: str = Depends(get_current_subject)
+) -> TranslateHistoryResponse:
+    return _translate_history_response(
+        import_translate_history([_translate_history_entry(entry) for entry in payload.entries])
+    )
+
+
+@_account_settings_router.delete(
+    "/translate-history/{entry_id}", response_model = TranslateHistoryResponse
+)
+def delete_translate_history_entry_settings(
+    entry_id: str, current_subject: str = Depends(get_current_subject)
+) -> TranslateHistoryResponse:
+    return _translate_history_response(remove_translate_history(entry_id))
+
+
+@_account_settings_router.delete("/translate-history", response_model = TranslateHistoryResponse)
+def clear_translate_history_settings(
+    current_subject: str = Depends(get_current_subject),
+) -> TranslateHistoryResponse:
+    return _translate_history_response(clear_translate_history())
+
+
+# Backs Settings > Logs: the session log existed, but its path went only to an unseen console.
 class DebugLogSourceModel(BaseModel):
     id: str
     family: str
@@ -3533,7 +5861,10 @@ class DebugLogSourceModel(BaseModel):
 class DebugLogSourcesResponse(BaseModel):
     sources: list[DebugLogSourceModel]
     default_source_id: Optional[str] = None
+    matched_source_id: Optional[str] = None
     file_logging_disabled: bool = False
+    # Honors UNSLOTH_STUDIO_HOME / STUDIO_HOME instead of a hard-coded path.
+    log_root: Optional[str] = None
 
 
 class DebugLogResponse(BaseModel):
@@ -3547,19 +5878,16 @@ class DebugLogResponse(BaseModel):
     reset_reason: Optional[str] = None
     dropped_bytes: int = 0
     truncated_head: bool = False
-    # The reader stopped at the response cap and the rest arrives on the next
-    # poll. Without this the caller cannot tell a complete answer from a partial
-    # one, which is invisible in manual mode because no next poll is coming.
+    # Reader stops at the response cap; without a flag a partial answer looks complete in manual mode.
     more_pending: bool = False
-    # File logging is off, so anything readable here is a PREVIOUS session and
-    # will never grow. The status stays "ok" because the content is real and
-    # worth reading; saying nothing made a stale log look live.
+    # File logging is off, so readable logs are a previous session that will never grow; status stays ok.
     file_logging_disabled: bool = False
     size_bytes: int = 0
 
 
-@router.get("/debug/logs/sources", response_model = DebugLogSourcesResponse)
+@_owner_settings_router.get("/debug/logs/sources", response_model = DebugLogSourcesResponse)
 def get_debug_log_sources(
+    diagnostic_path: Optional[str] = None,
     current_subject: str = Depends(get_current_subject),
     _ui_session: None = Depends(_require_ui_session),
 ) -> DebugLogSourcesResponse:
@@ -3571,14 +5899,22 @@ def get_debug_log_sources(
     from utils import debug_log_sources
 
     sources = debug_log_sources.list_sources()
+    # File logging may be off before logs/ exists, so reveal the home.
+    roots = debug_log_sources.candidate_roots()
+    log_root = None
+    if roots:
+        logs_dir = roots[0] / "logs"
+        log_root = str(logs_dir if logs_dir.is_dir() else roots[0])
     return DebugLogSourcesResponse(
         sources = [DebugLogSourceModel(**vars(source)) for source in sources],
         default_source_id = debug_log_sources.default_source_id(),
+        matched_source_id = debug_log_sources.source_id_for_path(diagnostic_path, sources),
         file_logging_disabled = debug_log_sources.file_logging_disabled(),
+        log_root = log_root,
     )
 
 
-@router.get("/debug/logs", response_model = DebugLogResponse)
+@_owner_settings_router.get("/debug/logs", response_model = DebugLogResponse)
 def get_debug_log(
     source: Optional[str] = None,
     cursor: Optional[str] = None,
@@ -3608,8 +5944,7 @@ def get_debug_log(
 
     path = debug_log_sources.resolve_source_id(source_id)
     if path is None:
-        # An id the enumeration no longer produces. 404 here (unlike the content
-        # states above) so a stale picker refetches its sources.
+        # 404 so a stale picker refetches its sources.
         raise HTTPException(status_code = 404, detail = "Unknown log source.")
 
     try:
@@ -3643,3 +5978,755 @@ def get_debug_log(
         file_logging_disabled = debug_log_sources.source_is_frozen(source_id),
         size_bytes = result.size_bytes,
     )
+
+
+# One export at a time: it runs in the shared anyio pool and cannot be cancelled.
+_DEBUG_LOG_EXPORT_LOCK = threading.Semaphore(1)
+
+
+@_owner_settings_router.get("/debug/logs/export")
+def export_debug_logs(
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+) -> StreamingResponse:
+    """Every log the picker lists, redacted, as one ZIP.
+
+    Same two dependencies as the routes above: a bundle of logs and the paths
+    they came from is UI-operator material, so an API-key or keyless caller is
+    refused. On `_owner_settings_router` for the same reason they are, since
+    that router carries `_require_installation_owner`: on the bare `router` the
+    BUNDLE would be reachable by an account refused each log individually.
+
+    Built before the response exists rather than inside the generator, so a
+    failure is a 500 instead of a truncated download.
+    """
+    from utils import debug_log_export
+
+    if not _DEBUG_LOG_EXPORT_LOCK.acquire(blocking = False):
+        raise HTTPException(
+            status_code = 429,
+            detail = "A log export is already running. Wait for it to finish and try again.",
+        )
+    try:
+        archive = debug_log_export.build_log_archive()
+    finally:
+        _DEBUG_LOG_EXPORT_LOCK.release()
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    def _chunks():
+        try:
+            while True:
+                chunk = archive.read(debug_log_export.STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            archive.close()
+
+    return StreamingResponse(
+        _chunks(),
+        media_type = "application/zip",
+        headers = {
+            # Shipping callers name the file themselves (browser, Rust desktop); this name serves curl users.
+            "Content-Disposition": f'attachment; filename="unsloth-logs-{stamp}.zip"',
+            # no-store: the archive must never be written to the on-disk cache.
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            "Pragma": "no-cache",
+        },
+        # On client abort Starlette skips GeneratorExit, so the finally waits for GC.
+        background = BackgroundTask(archive.close),
+    )
+
+
+class SandboxToolStatus(BaseModel):
+    backend: str
+    available: bool
+    reason: str
+    protection_state: str = "unavailable"
+    limitations: list[str] = Field(default_factory = list)
+    remediation: str = ""
+
+
+class SandboxWindowsStatus(BaseModel):
+    runtime_installed: bool
+    # None: this Windows can run MXC; "arch" (not x64 or ARM64) or "build" (older than 26100) otherwise.
+    runtime_unsupported: Optional[Literal["arch", "build"]] = None
+    allow_dacl_fallback: bool
+    allow_dacl_fallback_saved: bool
+    dacl_locked_by_environment: bool
+    persistent_read_grants: bool
+    persistent_read_grants_saved: bool
+    grants_locked_by_environment: bool
+    # None: MXC could not tell; [] prepared; otherwise the wxc-host-prep verbs still missing.
+    host_prep_missing: Optional[list[str]] = None
+    prepare_repeats_after_restart: bool = True
+    # True: MXC runs in Windows' built-in container (BaseContainer); False: this Windows has none; None: unknown.
+    builtin_container: Optional[bool] = None
+    # Set only when a Windows update adds the built-in container: this PC's build and the first one with it.
+    windows_build: Optional[str] = None
+    builtin_container_build: Optional[str] = None
+
+
+class SandboxSetupStatus(BaseModel):
+    action: Optional[str] = None
+    # sudo | pkexec | uac, or None.
+    elevation: Optional[str] = None
+    manual_command: str = ""
+    reason: str = ""
+    needs_consent: bool = False
+    can_run: bool = False
+
+
+class SandboxMemoryStatus(BaseModel):
+    # GiB the next sandboxed run is capped at; None = no cap.
+    limit_gb: Optional[int] = None
+    saved_gb: int
+    default_gb: int
+    # True: no saved value, so the limit follows half of this machine's RAM.
+    auto: bool = True
+    min_gb: int
+    max_gb: int
+    locked_by_environment: bool
+
+
+class SandboxFileSizeStatus(BaseModel):
+    # MB one file a sandboxed run writes can reach (RLIMIT_FSIZE; macOS and Linux only).
+    limit_mb: int
+    saved_mb: int
+    default_mb: int
+    min_mb: int
+    max_mb: int
+    locked_by_environment: bool
+
+
+class SandboxStatusResponse(BaseModel):
+    platform: str
+    python: SandboxToolStatus
+    terminal: SandboxToolStatus
+    terminal_shell: Optional[str] = None
+    windows: Optional[SandboxWindowsStatus] = None
+    # None only if the status could not be built.
+    memory: Optional[SandboxMemoryStatus] = None
+    # None on Windows, which has no per-file size limit.
+    file_size: Optional[SandboxFileSizeStatus] = None
+    setup: Optional[SandboxSetupStatus] = None
+    checked_at: float
+    grants_restored: Optional[int] = None
+
+
+class SandboxSettingsPayload(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+
+    allow_dacl_fallback: Optional[StrictBool] = None
+    persistent_read_grants: Optional[StrictBool] = None
+    memory_limit_gb: Optional[StrictInt] = Field(
+        default = None,
+        ge = sandbox_memory_limit.MIN_MEMORY_LIMIT_GB,
+        le = sandbox_memory_limit.MAX_MEMORY_LIMIT_GB,
+    )
+    memory_limit_auto: Optional[Literal[True]] = None
+    file_size_limit_mb: Optional[StrictInt] = Field(
+        default = None,
+        ge = sandbox_file_size_limit.MIN_FILE_SIZE_LIMIT_MB,
+        le = sandbox_file_size_limit.MAX_FILE_SIZE_LIMIT_MB,
+    )
+
+
+class SandboxSetupPayload(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+
+    operation: Literal["linux-install", "windows-setup", "windows-runtime"]
+    consent_dacl_fallback: StrictBool = False
+
+
+class SandboxSetupJob(BaseModel):
+    state: Literal["idle", "running", "succeeded", "declined", "failed"]
+    id: Optional[str] = None
+    operation: Optional[str] = None
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    exit_code: Optional[int] = None
+    output_tail: list[str] = Field(default_factory = list)
+    steps: list[str] = Field(default_factory = list)
+    manual_command: str = ""
+    note: str = ""
+
+
+class SandboxPrepareJob(BaseModel):
+    state: Literal["idle", "running", "succeeded", "declined", "failed"]
+    id: Optional[str] = None
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    exit_code: Optional[int] = None
+    output_tail: list[str] = Field(default_factory = list)
+    steps: list[str] = Field(default_factory = list)
+
+
+_SANDBOX_STATUS_TTL_SECONDS = 30.0
+_sandbox_status_lock = threading.Lock()
+_sandbox_status_cache: Optional[tuple[float, SandboxStatusResponse]] = None
+# Bumped by every change: a status built before a save must not be cached after it.
+_sandbox_status_generation = 0
+
+
+def _forget_sandbox_status() -> None:
+    global _sandbox_status_cache, _sandbox_status_generation
+    with _sandbox_status_lock:
+        _sandbox_status_cache = None
+        _sandbox_status_generation += 1
+
+
+def _sandbox_tool_status(capability) -> SandboxToolStatus:
+    return SandboxToolStatus(
+        backend = capability.backend,
+        available = capability.available,
+        reason = capability.reason,
+        protection_state = capability.protection_state,
+        limitations = list(capability.limitations),
+        remediation = capability.remediation,
+    )
+
+
+def _sandbox_terminal_target() -> tuple[str, Optional[str]]:
+    import shutil
+    import sys
+
+    from core.inference import tools
+
+    if sys.platform != "win32":
+        return shutil.which("bash") or "bash", None
+    profile = tools._terminal_profile(False)
+    if profile == "cmd_isolated":
+        return tools._windows_system_cmd(), profile
+    return tools._windows_bash() or tools._windows_system_cmd(), profile
+
+
+def _sandbox_windows_status() -> SandboxWindowsStatus:
+    from core.inference import (
+        mxc_adapter,
+        mxc_policy,
+        mxc_read_grants,
+        mxc_runtime,
+        sandbox_setup_plan,
+    )
+    from utils import mxc_isolation_settings as saved
+
+    try:
+        mxc_runtime.verified_installation_identity()
+        installed = True
+    except Exception:
+        installed = False
+    missing: Optional[list[str]] = None
+    if installed:
+        steps = mxc_runtime.probe_host_prep_steps(env = mxc_adapter._control_environment())
+        missing = None if steps is None else list(steps)
+    update = sandbox_setup_plan.windows_builtin_container_update()
+    return SandboxWindowsStatus(
+        runtime_installed = installed,
+        runtime_unsupported = sandbox_setup_plan.windows_runtime_unsupported(),
+        allow_dacl_fallback = mxc_policy.dacl_fallback_enabled(),
+        allow_dacl_fallback_saved = saved.dacl_fallback_setting(),
+        dacl_locked_by_environment = saved.locked_by_environment(mxc_policy.DACL_FALLBACK_ENV),
+        persistent_read_grants = mxc_read_grants.enabled(),
+        persistent_read_grants_saved = saved.persistent_grants_setting(),
+        grants_locked_by_environment = saved.locked_by_environment(
+            mxc_read_grants.PERSISTENT_GRANTS_ENV
+        ),
+        host_prep_missing = missing,
+        windows_build = update[0] if update else None,
+        builtin_container_build = update[1] if update else None,
+    )
+
+
+def _sandbox_windows_block(python, dacl_at_probe: bool) -> SandboxWindowsStatus:
+    """wxc-exec does not name its tier, but with the fallback off it runs only in BaseContainer."""
+    from core.inference import mxc_probe
+
+    windows = _sandbox_windows_status()
+    builtin = None
+    # A save between the probe and this read would pair one setting's verdict with the other.
+    if windows.runtime_installed and not (windows.allow_dacl_fallback or dacl_at_probe):
+        if python.available and python.backend == "mxc-processcontainer":
+            builtin = True
+        elif python.reason == mxc_probe.NO_BUILTIN_CONTAINER_REASON:
+            builtin = False
+    return windows.model_copy(update = {"builtin_container": builtin})
+
+
+def _build_sandbox_status(force: bool) -> SandboxStatusResponse:
+    """Blocking (live probes); run off the event loop. Never elevates: probes only."""
+    import sys
+
+    from core.inference import os_sandbox
+
+    windows_refresh = force and sys.platform == "win32"
+    if windows_refresh:
+        # The Terminal's bash-or-cmd choice reads cached verdicts; a Refresh must choose from fresh ones.
+        from core.inference import mxc_probe, sandbox_probe, tools
+
+        sandbox_probe.reset_probe_cache()
+        mxc_probe.invalidate_cache()
+        tools.reset_terminal_profile_cache()
+    # After the resets above: they raise the floor an earlier generation is dropped under.
+    generation = os_sandbox.tool_isolation_generation()
+    dacl_at_probe = False
+    if sys.platform == "win32":
+        from core.inference import mxc_policy
+        dacl_at_probe = mxc_policy.dacl_fallback_enabled()
+    python = os_sandbox.capability_snapshot(
+        force = force, execution_kind = "python", selected_executable = sys.executable
+    )
+    terminal_exe, shell = _sandbox_terminal_target()
+    # On Windows the choice above just probed this executable.
+    terminal_force = force and not windows_refresh
+    if sys.platform in ("linux", "darwin") and python.available:
+        # Reuse a successful POSIX probe; an undecided check can leave an older cached pass.
+        terminal_force = False
+    terminal = os_sandbox.capability_snapshot(
+        force = terminal_force,
+        execution_kind = "terminal",
+        selected_executable = terminal_exe,
+    )
+    for tool, capability in (("python", python), ("terminal", terminal)):
+        os_sandbox.note_tool_isolation(
+            tool,
+            capability.available,
+            backend = capability.backend,
+            reason = capability.reason,
+            generation = generation,
+        )
+    return SandboxStatusResponse(
+        platform = sys.platform,
+        python = _sandbox_tool_status(python),
+        terminal = _sandbox_tool_status(terminal),
+        terminal_shell = shell,
+        windows = _sandbox_windows_block(python, dacl_at_probe) if sys.platform == "win32" else None,
+        setup = _sandbox_setup_status(python.available and terminal.available),
+        checked_at = time.time(),
+    )
+
+
+def _sandbox_setup_status(available: bool) -> Optional[SandboxSetupStatus]:
+    from core.inference import sandbox_setup_plan
+    try:
+        plan = sandbox_setup_plan.detect(available)
+    except Exception as exc:  # noqa: BLE001 - the status stays useful without the setup hint
+        logger.warning("settings.sandbox_setup_plan_failed: %s", exc)
+        return None
+    return SandboxSetupStatus(
+        action = plan.action,
+        elevation = plan.elevation,
+        manual_command = plan.manual_command,
+        reason = plan.reason,
+        needs_consent = plan.needs_consent,
+    )
+
+
+def _sandbox_memory_status() -> Optional[SandboxMemoryStatus]:
+    return SandboxMemoryStatus(
+        limit_gb = sandbox_memory_limit.effective_memory_limit_gb(),
+        saved_gb = sandbox_memory_limit.saved_memory_limit_gb(),
+        default_gb = sandbox_memory_limit.default_memory_limit_gb(),
+        auto = sandbox_memory_limit.is_auto(),
+        min_gb = sandbox_memory_limit.MIN_MEMORY_LIMIT_GB,
+        max_gb = sandbox_memory_limit.MAX_MEMORY_LIMIT_GB,
+        locked_by_environment = sandbox_memory_limit.locked_by_environment(),
+    )
+
+
+def _sandbox_file_size_status() -> Optional[SandboxFileSizeStatus]:
+    import sys
+    if sys.platform == "win32":
+        return None
+    return SandboxFileSizeStatus(
+        limit_mb = sandbox_file_size_limit.effective_file_size_limit_mb(),
+        saved_mb = sandbox_file_size_limit.saved_file_size_limit_mb(),
+        default_mb = sandbox_file_size_limit.DEFAULT_FILE_SIZE_LIMIT_MB,
+        min_mb = sandbox_file_size_limit.MIN_FILE_SIZE_LIMIT_MB,
+        max_mb = sandbox_file_size_limit.MAX_FILE_SIZE_LIMIT_MB,
+        locked_by_environment = sandbox_file_size_limit.locked_by_environment(),
+    )
+
+
+def _for_request(status: SandboxStatusResponse, request: Request) -> SandboxStatusResponse:
+    """Blocking. The setup button: a direct local request, or a Linux install that prompts nobody here."""
+    from core.inference import sandbox_setup_plan
+    from utils.client_ip import is_direct_local_request
+
+    # Read per request, not from the probe cache: a save must show at once.
+    status = status.model_copy(
+        update = {"memory": _sandbox_memory_status(), "file_size": _sandbox_file_size_status()}
+    )
+    setup = status.setup
+    if setup is None:
+        return status
+    local = bool(setup.action) and is_direct_local_request(request)
+    update: dict = {"can_run": False}
+    if setup.action == sandbox_setup_plan.LINUX_INSTALL:
+        can_run, elevation = sandbox_setup_plan.linux_install_allowed(local = local)
+        update = {"can_run": can_run, "elevation": elevation}
+    elif local:
+        update = {"can_run": True}
+    return status.model_copy(update = {"setup": setup.model_copy(update = update)})
+
+
+def _sandbox_status(refresh: bool = False) -> SandboxStatusResponse:
+    global _sandbox_status_cache
+    with _sandbox_status_lock:
+        cached, generation = _sandbox_status_cache, _sandbox_status_generation
+    if not refresh and cached is not None and time.monotonic() < cached[0]:
+        return cached[1]
+    status = _build_sandbox_status(force = refresh)
+    with _sandbox_status_lock:
+        if generation == _sandbox_status_generation:
+            _sandbox_status_cache = (time.monotonic() + _SANDBOX_STATUS_TTL_SECONDS, status)
+    return status
+
+
+def _sandbox_invalidate() -> None:
+    from core.inference import mxc_probe, tools
+
+    mxc_probe.invalidate_cache()
+    tools.reset_terminal_profile_cache()
+    _forget_sandbox_status()
+
+
+def _sandbox_apply(payload: SandboxSettingsPayload) -> Optional[int]:
+    """Blocking: save, reset every cached verdict, and take the read grants back once they are off."""
+    from core.inference import mxc_policy, mxc_read_grants
+    from utils import mxc_isolation_settings as saved
+
+    if payload.memory_limit_auto:
+        sandbox_memory_limit.use_auto_memory_limit()
+        return None
+    if payload.memory_limit_gb is not None:
+        sandbox_memory_limit.set_memory_limit_gb(payload.memory_limit_gb)
+        # The route refuses it beside the Windows switches, so the MXC state below is untouched.
+        return None
+    if payload.file_size_limit_mb is not None:
+        sandbox_file_size_limit.set_file_size_limit_mb(payload.file_size_limit_mb)
+        return None
+    if payload.allow_dacl_fallback is not None:
+        saved.set_dacl_fallback_setting(payload.allow_dacl_fallback)
+    if payload.persistent_read_grants is not None:
+        saved.set_persistent_grants_setting(payload.persistent_read_grants)
+    saved.forget_cached_setting()
+    _sandbox_invalidate()
+    if not (mxc_policy.dacl_fallback_enabled() and mxc_read_grants.enabled()):
+        return len(mxc_read_grants.revoke_recorded())
+    return None
+
+
+def _sandbox_job_response(job) -> SandboxPrepareJob:
+    return (
+        SandboxPrepareJob(**job.as_dict()) if job is not None else SandboxPrepareJob(state = "idle")
+    )
+
+
+@_owner_settings_router.get("/sandbox", response_model = SandboxStatusResponse)
+async def get_sandbox_status(
+    request: Request,
+    refresh: bool = False,
+    current_subject: str = Depends(get_current_subject),
+) -> SandboxStatusResponse:
+    """What Python and the Terminal get from the OS sandbox on this machine, plus the Windows opt-in."""
+    try:
+        status = await asyncio.to_thread(_sandbox_status, refresh)
+        return await asyncio.to_thread(_for_request, status, request)
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            "Could not read the sandbox status.",
+            event = "settings.sandbox_status_failed",
+            log = logger,
+        ) from exc
+
+
+@_owner_settings_router.put("/sandbox", response_model = SandboxStatusResponse)
+async def update_sandbox_settings(
+    payload: SandboxSettingsPayload,
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+    # Host policy: changed at the console, never by an API key the owner happens to hold.
+    _ui_session: None = Depends(_require_ui_session),
+) -> SandboxStatusResponse:
+    """Save the Windows MXC opt-in, the persistent read grant choice, the memory limit or the file size limit.
+    Applies to the next launch."""
+    import sys
+
+    from core.inference import mxc_policy, mxc_read_grants
+    from utils import mxc_isolation_settings as saved
+
+    windows_fields = (
+        payload.allow_dacl_fallback is not None or payload.persistent_read_grants is not None
+    )
+    memory_fields = payload.memory_limit_gb is not None or payload.memory_limit_auto is not None
+    if payload.memory_limit_gb is not None and payload.memory_limit_auto:
+        raise HTTPException(status_code = 422, detail = "Send a memory limit or auto, not both.")
+    if memory_fields and windows_fields:
+        raise HTTPException(status_code = 422, detail = "Save the memory limit on its own.")
+    file_size_fields = payload.file_size_limit_mb is not None
+    if file_size_fields and (memory_fields or windows_fields):
+        raise HTTPException(status_code = 422, detail = "Save the file size limit on its own.")
+    if memory_fields and sandbox_memory_limit.locked_by_environment():
+        raise HTTPException(
+            status_code = 409,
+            detail = f"{sandbox_memory_limit.MEMORY_LIMIT_ENV} is set in the environment Unsloth runs in, which decides this.",
+        )
+    if file_size_fields and sys.platform == "win32":
+        raise HTTPException(
+            status_code = 409, detail = "The file size limit only applies on macOS and Linux."
+        )
+    if file_size_fields and sandbox_file_size_limit.locked_by_environment():
+        raise HTTPException(
+            status_code = 409,
+            detail = f"{sandbox_file_size_limit.FILE_SIZE_LIMIT_ENV} is set in the environment Unsloth runs in, which decides this.",
+        )
+    if sys.platform != "win32" and not (memory_fields or file_size_fields):
+        raise HTTPException(status_code = 409, detail = "These settings only apply on Windows.")
+    locks = (
+        (payload.allow_dacl_fallback, mxc_policy.DACL_FALLBACK_ENV),
+        (payload.persistent_read_grants, mxc_read_grants.PERSISTENT_GRANTS_ENV),
+    )
+    for value, env in locks:
+        if value is not None and saved.locked_by_environment(env):
+            raise HTTPException(
+                status_code = 409,
+                detail = f"{env} is set in the environment Unsloth runs in, which decides this.",
+            )
+    try:
+        restored = await asyncio.to_thread(_sandbox_apply, payload)
+        status = await asyncio.to_thread(_sandbox_status, False)
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            "Could not save the sandbox settings.",
+            event = "settings.sandbox_update_failed",
+            log = logger,
+        ) from exc
+    logger.info(
+        "settings.sandbox_updated subject=%s dacl=%s grants=%s memory_gb=%s memory_auto=%s file_size_mb=%s",
+        current_subject,
+        payload.allow_dacl_fallback,
+        payload.persistent_read_grants,
+        payload.memory_limit_gb,
+        payload.memory_limit_auto,
+        payload.file_size_limit_mb,
+    )
+    status = await asyncio.to_thread(_for_request, status, request)
+    return status.model_copy(update = {"grants_restored": restored})
+
+
+@_owner_settings_router.get("/sandbox/prepare", response_model = SandboxPrepareJob)
+def get_sandbox_prepare(current_subject: str = Depends(get_current_subject)) -> SandboxPrepareJob:
+    return _sandbox_job_response(_newest_host_job(prepares_host = True))
+
+
+@_owner_settings_router.post("/sandbox/prepare", response_model = SandboxPrepareJob)
+async def start_sandbox_prepare(
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+) -> SandboxPrepareJob:
+    """Run MXC's elevated host preparation; Windows shows its administrator prompt on this computer."""
+    import sys
+
+    from core.inference import mxc_host_prep_job, mxc_runtime, sandbox_setup_job
+    from utils.client_ip import is_direct_local_request
+
+    # Stricter than client_ip(): a loopback peer carrying proxy headers is a remote browser relayed here.
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            status_code = 403,
+            detail = (
+                "Prepare this PC from the computer running Unsloth: the Windows administrator "
+                "prompt appears there, not in this browser."
+            ),
+        )
+    if sys.platform != "win32":
+        raise HTTPException(status_code = 409, detail = "Host preparation is Windows-only.")
+    try:
+        await asyncio.to_thread(mxc_runtime.verified_installation_identity)
+    except Exception as exc:
+        raise HTTPException(
+            status_code = 409,
+            detail = "The MXC runtime is not installed; install it from Settings > Sandbox first.",
+        ) from exc
+    mxc_host_prep_job.add_finish_hook(_forget_sandbox_status)
+    try:
+        job = await asyncio.to_thread(mxc_host_prep_job.start)
+    except sandbox_setup_job.SetupUnavailable as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    logger.info("settings.sandbox_prepare_started subject=%s job=%s", current_subject, job.id)
+    return _sandbox_job_response(job)
+
+
+def _sandbox_setup_response(job) -> SandboxSetupJob:
+    if job is None:
+        return SandboxSetupJob(state = "idle")
+    data = job.as_dict()
+    data.setdefault("operation", "windows-setup")
+    return SandboxSetupJob(**data)
+
+
+@_owner_settings_router.get("/sandbox/setup", response_model = SandboxSetupJob)
+def get_sandbox_setup(current_subject: str = Depends(get_current_subject)) -> SandboxSetupJob:
+    return _sandbox_setup_response(_newest_host_job())
+
+
+def _newest_host_job(prepares_host: bool = False):
+    """``prepares_host``: the prepare row reads this, so a runtime-only install is not its result."""
+    from core.inference import mxc_host_prep_job, sandbox_setup_job, sandbox_setup_plan
+
+    job = sandbox_setup_job.current()
+    if prepares_host and job is not None and job.operation != sandbox_setup_plan.WINDOWS_SETUP:
+        job = None
+    prep = mxc_host_prep_job.current()
+    if prep is not None and (job is None or prep.started_at > job.started_at):
+        return prep
+    return job
+
+
+@_owner_settings_router.post("/sandbox/setup", response_model = SandboxSetupJob)
+async def start_sandbox_setup(
+    payload: SandboxSetupPayload,
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+) -> SandboxSetupJob:
+    """Install or prepare the OS sandbox here; the password or administrator prompt appears on this computer.
+
+    Steps that need no prompt (the Windows runtime-only install, a Linux install as root or with
+    passwordless sudo) also work from a remote browser.
+    """
+    import sys
+
+    from core.inference import mxc_policy, mxc_runtime, sandbox_setup_job, sandbox_setup_plan
+    from utils import mxc_isolation_settings as saved
+    from utils.client_ip import is_direct_local_request
+
+    # Stricter than client_ip(): a loopback peer carrying proxy headers is a remote browser relayed here.
+    local = is_direct_local_request(request)
+    if not local and not await asyncio.to_thread(
+        sandbox_setup_plan.remote_start_allowed, payload.operation
+    ):
+        raise HTTPException(
+            status_code = 403,
+            detail = (
+                "Set up the sandbox from the computer running Unsloth: the password or administrator "
+                "prompt appears there, not in this browser."
+            ),
+        )
+    platform_operations = (
+        (sandbox_setup_plan.WINDOWS_SETUP, sandbox_setup_plan.WINDOWS_RUNTIME)
+        if sys.platform == "win32"
+        else (sandbox_setup_plan.LINUX_INSTALL,)
+        if sys.platform.startswith("linux")
+        else ()
+    )
+    if payload.operation not in platform_operations:
+        raise HTTPException(
+            status_code = 409, detail = f"{payload.operation} does not apply to this computer."
+        )
+    consent = (
+        payload.operation == sandbox_setup_plan.WINDOWS_SETUP
+        and payload.consent_dacl_fallback
+        and mxc_runtime.selected_pin().has_host_prep
+        and not mxc_policy.dacl_fallback_enabled()
+    )
+    if consent and saved.locked_by_environment(mxc_policy.DACL_FALLBACK_ENV):
+        raise HTTPException(
+            status_code = 409,
+            detail = (
+                f"{mxc_policy.DACL_FALLBACK_ENV} is set in the environment Unsloth runs in, "
+                "which decides this."
+            ),
+        )
+    sandbox_setup_job.add_finish_hook(_forget_sandbox_status)
+    try:
+        job = await asyncio.to_thread(sandbox_setup_job.start, payload.operation, interactive = local)
+    except sandbox_setup_job.SetupUnavailable as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    if consent:
+        # Only once accepted: turned on first, the plan reads "already works" and never prepares.
+        await asyncio.to_thread(_sandbox_apply, SandboxSettingsPayload(allow_dacl_fallback = True))
+        sandbox_setup_plan.invalidate()
+    _forget_sandbox_status()
+    logger.info(
+        "settings.sandbox_setup_started subject=%s operation=%s job=%s",
+        current_subject,
+        payload.operation,
+        job.id,
+    )
+    return _sandbox_setup_response(job)
+
+
+class LearnedMemoryPatch(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+    enabled: Optional[StrictBool] = None
+    thread_enabled: Optional[StrictBool] = None
+    key: Optional[str] = None
+    value: Optional[str] = None
+    revision: Optional[StrictInt] = None
+    clear: StrictBool = False
+
+
+@_account_settings_router.get("/learned-memory")
+def get_learned_memory(
+    project_id: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    current_subject: str = Depends(get_current_subject),
+):
+    from core import chat_memory
+    from storage import studio_db
+    return {
+        **chat_memory.read(project_id),
+        "enabled": chat_memory.enabled(),
+        "thread_enabled": not studio_db.get_app_setting("memory_disabled:" + thread_id, False)
+        if thread_id
+        else True,
+    }
+
+
+@_account_settings_router.put("/learned-memory")
+def put_learned_memory(
+    payload: LearnedMemoryPatch,
+    project_id: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(_require_ui_session),
+):
+    from core import chat_memory
+    from storage import studio_db
+
+    try:
+        if payload.key is not None or payload.clear:
+            if payload.revision is None:
+                raise ValueError("Read memory before editing it.")
+            if payload.clear:
+                chat_memory.clear(project_id, payload.revision)
+            else:
+                if "value" not in payload.model_fields_set:
+                    raise ValueError("Provide a fact, or null to forget it.")
+                chat_memory.update(project_id, payload.key, payload.value, payload.revision)
+        if payload.enabled is not None:
+            studio_db.upsert_app_settings(
+                {"learned_memory_enabled": payload.enabled}, read_back = False
+            )
+        if payload.thread_enabled is not None:
+            if not thread_id or not studio_db.get_chat_thread(thread_id):
+                raise ValueError("A saved chat is required.")
+            studio_db.upsert_app_settings(
+                {"memory_disabled:" + thread_id: not payload.thread_enabled}, read_back = False
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc))
+    return get_learned_memory(project_id, thread_id, current_subject)
+
+
+router.include_router(_account_settings_router)
+router.include_router(_shared_settings_router)
+router.include_router(_owner_settings_router)

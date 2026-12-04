@@ -5,29 +5,58 @@
 
 from __future__ import annotations
 
+from utils.account_context import (
+    OWNER,
+    AccountContext,
+    bind_account,
+    current_account,
+    reset_account,
+)
+from core.training.account_jobs import account_event_stream, managed_account
 import copy
+import hashlib
+import hmac
+import secrets
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Annotated, Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
 from auth.authentication import (
+    allow_ambient_hf_token,
     authenticated_via_api_key,
     get_current_credential,
+    request_admitted_without_credential,
     require_ui_session_for_local_commands,
+    subject_for_header_or_query_token,
 )
 from auth.storage import CredentialRotated
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
+from core.data_recipe.export import (
+    ExportFormat,
+    RecipeDatasetExportError,
+    build_dataset_download,
+    download_filename,
+    safe_filename_stem,
+    write_jsonl_rows,
+)
 from core.data_recipe.huggingface import (
     RecipeDatasetPublishError,
     publish_recipe_dataset,
 )
 from core.data_recipe.jobs import get_job_manager
-from core.data_recipe.service import recipe_has_stdio_mcp
+from core.data_recipe.service import (
+    recipe_has_stdio_mcp,
+    require_ui_session_for_host_env_credentials,
+    validate_recipe_names,
+)
 from loggers import get_logger
 from models.data_recipe import (
     JobCreateResponse,
@@ -35,30 +64,128 @@ from models.data_recipe import (
     PublishDatasetResponse,
     RecipePayload,
 )
+from utils.client_ip import client_ip
+from utils.hf_endpoint import client_reachable_endpoint, get_hf_endpoint
+from utils.host_policy import dial_host, self_request_host
+from utils.temporary_file_response import TemporaryFileResponse
 from utils.utils import safe_error_detail, safe_curated_detail, log_and_http_error
 
 logger = get_logger(__name__)
 router = APIRouter()
 
+# Fetched without auth, so the link carries an HMAC capability, not the session token (download history keeps it); TTL outlasts save dialog.
+_DOWNLOAD_LINK_TTL = 30 * 60
+_DOWNLOAD_LINK_SECRET = secrets.token_bytes(32)
+
+
+def _download_link_payload(
+    *,
+    job_id: str,
+    export_format: str,
+    artifact_path: str | None,
+    filename: str | None,
+    account_id: str,
+) -> str:
+    # Sign every export param so a holder cannot swap artifact_path, and the account (selects roots); length-prefix: a separator join is not injective.
+    parts = [account_id, job_id, export_format, artifact_path or "", filename or ""]
+    return "\x1f".join(f"{len(part)}:{part}" for part in parts)
+
+
+def _sign_download_link(**parts: Any) -> str:
+    account = current_account()
+    account_id = "" if account.is_owner else account.account_id
+    expires_at = int(time.time()) + _DOWNLOAD_LINK_TTL
+    payload = f"{_download_link_payload(account_id = account_id, **parts)}\x1f{expires_at}"
+    signature = hmac.new(_DOWNLOAD_LINK_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    return f"{expires_at}.{account_id}.{signature}"
+
+
+def _download_link_account(token: str, **parts: Any) -> AccountContext | None:
+    """Empty account id in the link means the owner; None once it is invalid or deactivated."""
+    try:
+        expires_at, account_id, signature = token.split(".", 2)
+    except ValueError:
+        return None
+    if "." in signature:
+        return None
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str (500 instead of 401).
+    try:
+        provided = signature.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    payload = f"{_download_link_payload(account_id = account_id, **parts)}\x1f{expires_at}"
+    expected = hmac.new(_DOWNLOAD_LINK_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided, expected.encode("ascii")):
+        return None
+    try:
+        if int(expires_at) < int(time.time()):
+            return None
+    except ValueError:
+        return None
+    if not account_id:
+        return OWNER
+    from auth.storage import get_account_by_id
+
+    # None once the account is deactivated or deleted: the link dies with it.
+    account = get_account_by_id(account_id)
+    return None if account is None or account.is_owner else account
+
+
+async def _authorize_dataset_download(
+    request: Request,
+    job_id: str,
+    export_format: ExportFormat = Query(default = "jsonl", alias = "format"),
+    artifact_path: str | None = Query(default = None),
+    filename: str | None = Query(default = None),
+    token: str | None = Query(default = None),
+):
+    """A signed link for exactly this export, or the ordinary Authorization header for an API
+    client. The session bearer is deliberately not read from the query."""
+    # Threadpool: sync SQLite with 5s busy timeout would stall the event loop.
+    account = (
+        await run_in_threadpool(
+            _download_link_account,
+            token,
+            job_id = job_id,
+            export_format = export_format,
+            artifact_path = artifact_path,
+            filename = filename,
+        )
+        if token
+        else None
+    )
+    if account is not None:
+        # No auth dependency here, so bind the account or reads resolve under the wrong root.
+        marker = bind_account(account)
+        try:
+            yield
+        finally:
+            reset_account(marker)
+        return
+    await subject_for_header_or_query_token(request, None)
+    yield
+
+
+download_router = APIRouter(dependencies = [Depends(_authorize_dataset_download)])
+
 # Keepalive cadence, well inside the ~100s a quick tunnel allows between body bytes.
 _KEEPALIVE_EVERY_S = 15.0
 
-# A stdio provider is a command this host would run, so only a UI session may
-# supply one. Annotated, not a Depends default, so a direct call gets False.
+# Only UI sessions may supply stdio commands, since this host would run them; Annotated so direct calls get False.
 ViaApiKey = Annotated[bool, Depends(authenticated_via_api_key)]
 
 
 def _resolve_local_v1_endpoint(request: Request) -> str:
-    """Return the loopback /v1 URL for the actual backend listen port.
+    """The /v1 URL of this process's own backend, at the address it is bound to. Port order:
+    ``server_port`` (survives proxies/tunnels), the request scope, ``base_url``."""
+    from utils.studio_tls import loopback_http_port
 
-    Resolution order:
-      1. ``app.state.server_port`` (run.py, post-bind) - survives proxies/tunnels.
-      2. ``request.scope["server"]`` - when Unsloth starts outside ``run_server``.
-      3. parsed ``request.base_url`` - last resort for test fixtures.
-    """
+    loopback_port = loopback_http_port(request.app.state)
+    if loopback_port is not None:
+        return f"http://127.0.0.1:{loopback_port}/v1"
+    server = request.scope.get("server")
     port: Any = getattr(request.app.state, "server_port", None)
     if not isinstance(port, int) or port <= 0:
-        server = request.scope.get("server")
         if (
             isinstance(server, tuple)
             and len(server) >= 2
@@ -69,30 +196,14 @@ def _resolve_local_v1_endpoint(request: Request) -> str:
         else:
             parsed = urlparse(str(request.base_url))
             port = parsed.port if parsed.port is not None else 8888
-    return f"http://127.0.0.1:{int(port)}/v1"
-
-
-def _request_has_desktop_access_token(request: Request) -> bool:
-    auth_header = request.headers.get("authorization")
-    if not auth_header:
-        return False
-
-    parts = auth_header.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return False
-
-    from auth.authentication import is_desktop_access_token
-
-    return is_desktop_access_token(parts[1])
+    host = dial_host(self_request_host(request.app.state, server))
+    return f"http://{host}:{int(port)}/v1"
 
 
 def _used_llm_model_aliases(recipe: dict[str, Any]) -> set[str]:
-    """Return model_aliases actually referenced by an LLM column.
-
-    Narrows the "Chat model loaded" gate so orphan model_config nodes don't
-    block unrelated runs. The ``llm-`` prefix matches
-    ``service.py::_recipe_has_llm_columns`` and covers all LLM column types.
-    """
+    """Return model_aliases actually referenced by an LLM column. Narrows the "Chat model loaded" gate
+    so orphan model_config nodes don't block unrelated runs. The ``llm-`` prefix matches
+    ``service.py::_recipe_has_llm_columns`` and covers all LLM column types."""
     aliases: set[str] = set()
     for column in recipe.get("columns", []):
         if not isinstance(column, dict):
@@ -145,6 +256,11 @@ def _single_used_local_model_selection(
     return next(iter(selections))
 
 
+def _local_chat_serves_gguf() -> bool:
+    from routes.inference import get_llama_cpp_backend
+    return bool(get_llama_cpp_backend().is_loaded)
+
+
 def _loaded_local_model_identity() -> tuple[bool, str, str]:
     from routes.inference import get_llama_cpp_backend
     from core.inference import get_inference_backend
@@ -162,20 +278,36 @@ def _loaded_local_model_identity() -> tuple[bool, str, str]:
     return False, "", ""
 
 
+def _names_quant(variant: str) -> bool:
+    from core.inference.openai_auto_download import looks_like_quant
+    return looks_like_quant(variant)
+
+
 def _ensure_selected_local_model_loaded(
     recipe: dict[str, Any], local_provider_names: set[str]
-) -> None:
+) -> tuple[Optional[str], Any]:
+    from core.inference import model_slots
+
     model_loaded, active_model, active_variant = _loaded_local_model_identity()
-    if not model_loaded:
+    copies = [
+        (slot, model, variant)
+        for slot in model_slots.visible()
+        for loaded, model, variant in [model_slots.in_slot(slot, _loaded_local_model_identity)]
+        if loaded
+    ]
+    if model_loaded:
+        copies.insert(0, (None, active_model, active_variant))
+    if not copies:
         raise ValueError("No model loaded in Chat. Load a model first, then run the recipe.")
 
     selection = _single_used_local_model_selection(recipe, local_provider_names)
     if selection is None:
-        return
+        return None, None
 
     target, gguf_variant = selection
-    variant_matches = not gguf_variant or active_variant == gguf_variant
-    if active_model.lower() != target.lower() or not variant_matches:
+    same_repo = [(slot, v) for slot, model, v in copies if model.lower() == target.lower()]
+    match = [slot for slot, v in same_repo if not gguf_variant or v == gguf_variant]
+    if not match:
         selected = f"{target} ({gguf_variant})" if gguf_variant else target
         active = f"{active_model} ({active_variant})" if active_variant else active_model
         raise ValueError(
@@ -183,19 +315,16 @@ def _ensure_selected_local_model_loaded(
             f"Selected {selected}; active {active or 'none'}. "
             "Load the selected model again, then run the recipe."
         )
+    # Named for the job's lifetime: a sibling quant loaded later would take a bare repo id.
+    pin = gguf_variant and (len(same_repo) > 1 or _names_quant(gguf_variant))
+    served = f"{target}:{gguf_variant}" if pin else None
+    return served, match[0]
 
 
 def _inject_local_structured_response_format(
     recipe: dict[str, Any], local_provider_names: set[str]
 ) -> None:
-    """Inject an OpenAI ``response_format`` for each local llm-structured column.
-
-    Clones the model_config and repoints the column at the clone so llm-text /
-    llm-judge columns sharing the alias keep free-form sampling. Without this,
-    data_designer only adds a prompt-level "return JSON" hint, which small GGUFs
-    often break. Forwarding ``response_format`` lets llama-server apply
-    grammar-constrained sampling, guaranteeing parseable output.
-    """
+    """Clone each llm-structured column model config so llama-server grammar-constrains only it; prompt-only JSON breaks small GGUFs."""
     columns = recipe.get("columns")
     model_configs = recipe.get("model_configs")
     if not isinstance(columns, list) or not isinstance(model_configs, list):
@@ -212,9 +341,7 @@ def _inject_local_structured_response_format(
     if not alias_to_local_mc:
         return
 
-    # Clone per (alias, column) so each llm-structured column gets its own
-    # schema without leaking response_format onto other columns sharing the
-    # base alias.
+    # Clone per (alias, column) so response_format doesn't leak to other columns.
     seen_clone_aliases: set[str] = {
         mc.get("alias") for mc in model_configs if isinstance(mc.get("alias"), str)
     }
@@ -246,12 +373,7 @@ def _inject_local_structured_response_format(
         if not isinstance(params, dict):
             params = {}
             clone["inference_parameters"] = params
-        # BaseInferenceParams is extra="forbid", so response_format can't sit at
-        # the top level. Its `extra_body` passthrough is spread into the request
-        # body top level by the OpenAI client, where llama-server reads
-        # response_format. Per tools/server/README.md the schema sits directly
-        # under response_format (not nested in a json_schema object as OpenAI
-        # expects) and is converted to a GBNF grammar for sampling.
+        # BaseInferenceParams forbids extras, so response_format rides extra_body; llama-server reads the schema directly under it, not in json_schema.
         extra_body = params.get("extra_body")
         if not isinstance(extra_body, dict):
             extra_body = {}
@@ -259,11 +381,7 @@ def _inject_local_structured_response_format(
             "type": "json_schema",
             "schema": output_format,
         }
-        # The OpenAI chat endpoint now returns raw JSON by default for
-        # response_format requests (spec compliance for public clients). This
-        # internal opt-in flag rides through the OpenAI SDK's extra_body
-        # passthrough alongside response_format and re-enables the ```json
-        # markdown fence that data_designer's structured-output parser expects.
+        # Re-enables the ```json fence data_designer's structured-output parser expects.
         extra_body["_unsloth_guided_fence"] = True
         params["extra_body"] = extra_body
         new_configs.append(clone)
@@ -273,23 +391,54 @@ def _inject_local_structured_response_format(
         model_configs.extend(new_configs)
 
 
+# Generation settings a recipe may send to the loaded model. Every other field Studio's own /v1 chat
+# request declares (tools, permission / sandbox level, provider rerouting, MCP) is control, not sampling:
+# a shared recipe must not set it behind a "Local model" label, nor a keyless caller reach it this way.
+_LOCAL_EXTRA_BODY_GENERATION_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "logit_bias",
+        "stop",
+        "seed",
+        "n",
+        "logprobs",
+        "top_logprobs",
+        "response_format",
+        "enable_thinking",
+        "reasoning_effort",
+        "preserve_thinking",
+        "thinking",
+        "continue_final_message",
+        "use_adapter",
+    }
+)
+
+
+def _local_extra_body_control_keys() -> frozenset[str]:
+    from models.inference import ChatCompletionRequest
+    return frozenset(ChatCompletionRequest.model_fields) - _LOCAL_EXTRA_BODY_GENERATION_KEYS
+
+
 def _inject_local_providers(
     recipe: dict[str, Any],
     request: Request,
     expect_gen: Optional[str] = None,
 ) -> Optional[int]:
-    """Mutate recipe in-place: point is_local providers at this server and mint
-    a short-lived internal sk-unsloth-* key for workflow auth.
-
-    Returns the minted key's row id (for the caller to revoke on completion), or
-    ``None`` when no local provider is reachable from an LLM column.
-    """
+    """Points is_local providers at this server and mints a short-lived sk-unsloth-* key; returns
+    its row id (caller revokes on completion) or None if no local provider."""
     providers = recipe.get("model_providers")
     if not providers:
         return None
 
-    # Collect local providers and pop is_local from ALL dicts. Strict `is True`
-    # guard so malformed payloads (1, "true") don't trigger the loopback rewrite.
+    # Strict `is True` so malformed values (1, "true") don't trigger the loopback rewrite.
     local_indices: list[int] = []
     for i, provider in enumerate(providers):
         if not isinstance(provider, dict):
@@ -303,9 +452,7 @@ def _inject_local_providers(
 
     endpoint = _resolve_local_v1_endpoint(request)
 
-    # Only gate on model-loaded if a local provider is reachable from an LLM
-    # column via a model_config. Orphan model_config nodes shouldn't block runs;
-    # the recipe never calls /v1 for them.
+    # Orphan model_config nodes never reach /v1, so they must not block runs.
     local_names = {providers[i].get("name") for i in local_indices if providers[i].get("name")}
     used_aliases = _used_llm_model_aliases(recipe)
     referenced_providers = {
@@ -316,20 +463,17 @@ def _inject_local_providers(
 
     token = ""
     internal_key_id: Optional[int] = None
+    served, slot = None, None
     if local_names & referenced_providers:
-        # Verify the selected local model is loaded before minting a key. Still
-        # a point-in-time check (TOCTOU); the /v1 endpoint returns a clear 400 if
-        # the model is unloaded or swapped before the subprocess calls it.
-        _ensure_selected_local_model_loaded(recipe, local_names)
+        # Point-in-time check; /v1 still returns a clear 400 if the model changes later.
+        served, slot = _ensure_selected_local_model_loaded(recipe, local_names)
 
-        from auth import storage  # deferred: avoids circular import
+        from auth import storage
 
-        # Mint an internal sk-unsloth-* key scoped to this run via the unified
-        # API-key path. Marked internal so it's hidden from the user's key list;
-        # the caller revokes it when the job terminates.
+        # Internal key, hidden from the user's list; revoked when the job ends.
         expires_at = (datetime.now(timezone.utc) + timedelta(hours = 24)).isoformat()
         token, row = storage.create_api_key(
-            username = "unsloth",
+            username = current_account().username,
             name = "data-recipe workflow",
             expires_at = expires_at,
             internal = True,
@@ -337,9 +481,7 @@ def _inject_local_providers(
         )
         internal_key_id = int(row["id"])
 
-    # Strip stale "external"-only fields (extra_headers/extra_body/api_key_env)
-    # the frontend may have serialized; a provider flipped from external to local
-    # could otherwise carry invalid JSON or rogue auth headers into the /v1 call.
+    # A provider flipped external -> local must not carry stale headers/auth into /v1.
     for i in local_indices:
         providers[i]["endpoint"] = endpoint
         providers[i]["api_key"] = token
@@ -348,21 +490,19 @@ def _inject_local_providers(
         providers[i].pop("extra_headers", None)
         providers[i].pop("extra_body", None)
 
-    # Force skip_health_check on local model_configs. llama-server's /v1/models
-    # response can differ from the selected id (cache aliases, GGUF variants),
-    # and we already gated on a loaded backend, so the health check would be
-    # redundant and could reject valid local selections.
+    # Data Designer sends a provider-less model config to the first provider, which can be local.
+    first = providers[0] if isinstance(providers[0], dict) else {}
+    default_name = first.get("name")
+
+    # llama-server's /v1/models ids can differ from the selection, so skip the health check.
     for mc in recipe.get("model_configs", []):
         if not isinstance(mc, dict):
             continue
-        if mc.get("provider") in local_names:
+        if (mc.get("provider") or default_name) in local_names:
             mc["skip_health_check"] = True
-            # Disable thinking for local data-recipe inference. The
-            # <think>...</think> preamble roughly doubles tokens per row and
-            # pushes answers past data_designer's json-fence regex. Forward
-            # chat_template_kwargs={enable_thinking: False} via extra_body so
-            # llama-server renders the template without it: llm-text columns get
-            # the latency cut, structured columns stop leaking think tags.
+            if served:
+                mc["model"] = served
+            # Disable thinking: <think> doubles tokens and breaks data_designer's json-fence regex.
             params = mc.get("inference_parameters")
             if not isinstance(params, dict):
                 params = {}
@@ -370,6 +510,8 @@ def _inject_local_providers(
             extra_body = params.get("extra_body")
             if not isinstance(extra_body, dict):
                 extra_body = {}
+            control = _local_extra_body_control_keys()
+            extra_body = {key: value for key, value in extra_body.items() if key not in control}
             tpl_kwargs = extra_body.get("chat_template_kwargs")
             if not isinstance(tpl_kwargs, dict):
                 tpl_kwargs = {}
@@ -377,9 +519,11 @@ def _inject_local_providers(
             extra_body["chat_template_kwargs"] = tpl_kwargs
             params["extra_body"] = extra_body
 
-    # Forward each llm-structured column's output_format as a response_format so
-    # llama-server uses grammar-constrained sampling instead of broken JSON.
-    _inject_local_structured_response_format(recipe, local_names)
+    # Only llama.cpp has a grammar engine; other backends refuse response_format.
+    from core.inference import model_slots
+
+    if model_slots.in_slot(slot, _local_chat_serves_gguf):
+        _inject_local_structured_response_format(recipe, local_names)
 
     return internal_key_id
 
@@ -395,6 +539,26 @@ def _normalize_run_name(value: Any) -> str | None:
     return trimmed[:120]
 
 
+def _resolve_seed_endpoint(recipe: dict[str, Any]) -> None:
+    """Seed fetch runs in this process: no client endpoint means HF_ENDPOINT here; typed endpoints
+    stay, but managed accounts may only use this server endpoint, since redirects could reach
+    loopback, LAN or metadata."""
+    seed_config = recipe.get("seed_config")
+    if not isinstance(seed_config, dict):
+        return
+    source = seed_config.get("source")
+    if not isinstance(source, dict) or source.get("seed_type") != "hf":
+        return
+    typed = str(source.get("endpoint") or "").strip()
+    if not typed:
+        source["endpoint"] = get_hf_endpoint()
+    elif typed.rstrip("/") != get_hf_endpoint().rstrip("/") and managed_account():
+        raise HTTPException(
+            status_code = 403,
+            detail = "Managed accounts use this server's Hugging Face endpoint; leave the seed endpoint blank.",
+        )
+
+
 @router.post("/jobs", response_class = JSONResponse, response_model = JobCreateResponse)
 def create_job(
     payload: RecipePayload,
@@ -405,8 +569,13 @@ def create_job(
     recipe = payload.recipe
     if not recipe.get("columns"):
         raise HTTPException(status_code = 400, detail = "Recipe must include columns.")
+    try:
+        validate_recipe_names(recipe)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
     if recipe_has_stdio_mcp(recipe):
         require_ui_session_for_local_commands(via_api_key)
+    require_ui_session_for_host_env_credentials(recipe, via_api_key)
 
     run: dict[str, Any] = payload.run or {}
     run.pop("artifact_path", None)
@@ -433,11 +602,12 @@ def create_job(
                 log = logger,
             ) from exc
 
+    _resolve_seed_endpoint(recipe)
+
     try:
         internal_api_key_id = _inject_local_providers(recipe, request, credential[1])
     except CredentialRotated as exc:
-        # A reset-password landed after this request authenticated; the workflow key
-        # is refused, so answer like any other revoked credential rather than 500.
+        # A password reset revoked the workflow key; answer 401, not 500.
         raise HTTPException(status_code = 401, detail = "Invalid or expired token") from exc
     except ValueError as exc:
         raise log_and_http_error(
@@ -448,9 +618,7 @@ def create_job(
             log = logger,
         ) from exc
 
-    # Single try over get_job_manager() AND mgr.start() so a minted key never
-    # outlives the request on an unexpected exception; without the bare except it
-    # would live until its 24h TTL.
+    # One try over both so a failure can't leave a 24h key alive.
     try:
         mgr = get_job_manager()
         job_id = mgr.start(
@@ -489,7 +657,7 @@ def create_job(
 def _revoke_internal_api_key_safe(key_id: int) -> None:
     """Best-effort revoke of a workflow-minted key; never mask the caller's error."""
     try:
-        from auth import storage  # deferred: avoids circular import
+        from auth import storage
         storage.revoke_internal_api_key(key_id)
     except Exception:
         pass
@@ -551,15 +719,229 @@ def job_dataset(
     }
 
 
+def _content_disposition_attachment(filename: str) -> str:
+    ascii_name = "".join(
+        ch if 32 <= ord(ch) < 127 and ch not in {'"', "\\"} else "_" for ch in filename
+    )
+    if not ascii_name.strip("_"):
+        ascii_name = "dataset.jsonl"
+    from urllib.parse import quote
+
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+
+
+_IN_MEMORY_DOWNLOAD_PAGE_SIZE = 10_000
+
+
+def _build_in_memory_job_dataset_download(
+    mgr, job_id: str, *, filename_stem: str
+) -> tuple[Path, str, str]:
+    tmp = tempfile.NamedTemporaryFile(delete = False, suffix = ".jsonl")
+    tmp.close()
+    jsonl_path = Path(tmp.name)
+    offset = 0
+    total: int | None = None
+    # Nothing has registered the temp file for cleanup yet, so an early return has to unlink it.
+    try:
+        with jsonl_path.open("w", encoding = "utf-8") as handle:
+            while True:
+                result = mgr.get_dataset(
+                    job_id,
+                    limit = _IN_MEMORY_DOWNLOAD_PAGE_SIZE,
+                    offset = offset,
+                )
+                if result is None:
+                    raise HTTPException(status_code = 404, detail = "dataset not ready")
+                if "error" in result:
+                    raise HTTPException(status_code = 422, detail = result["error"])
+                rows = result.get("dataset")
+                if not isinstance(rows, list):
+                    raise HTTPException(status_code = 404, detail = "dataset not ready")
+                if total is None:
+                    total_value = result.get("total")
+                    total = int(total_value) if isinstance(total_value, int) else len(rows)
+                if not rows:
+                    break
+                write_jsonl_rows(handle, rows)
+                offset += len(rows)
+                if offset >= total:
+                    break
+        if offset == 0:
+            raise HTTPException(status_code = 404, detail = "dataset not ready")
+    except BaseException:
+        jsonl_path.unlink(missing_ok = True)
+        raise
+    stem = safe_filename_stem(filename_stem.strip() or job_id)
+    return jsonl_path, "application/x-ndjson", f"{stem}.jsonl"
+
+
+def _resolve_download_artifact_path(*, job_id: str, artifact_path: str | None) -> str | None:
+    resolved = (
+        artifact_path.strip() if isinstance(artifact_path, str) and artifact_path.strip() else None
+    )
+    mgr = get_job_manager()
+    status = mgr.get_status(job_id)
+    if status is not None:
+        if status.get("status") != "completed":
+            raise HTTPException(
+                status_code = 409,
+                detail = "Only completed runs can be downloaded.",
+            )
+        status_artifact = status.get("artifact_path")
+        if isinstance(status_artifact, str) and status_artifact.strip():
+            resolved = status_artifact.strip()
+    return resolved
+
+
+@router.get("/jobs/{job_id}/download-url")
+def create_job_dataset_download_url(
+    job_id: str,
+    export_format: ExportFormat = Query(default = "jsonl", alias = "format"),
+    artifact_path: str | None = Query(default = None),
+    filename: str | None = Query(default = None),
+    no_credential: Annotated[bool, Depends(request_admitted_without_credential)] = False,
+):
+    """Mint the signed link the browser or the native downloader then fetches.
+
+    Bearer-gated like the rest of the package. It settles here whether the run can be exported at
+    all, and under what name, so a failure lands in the UI instead of after the save dialog has
+    opened. The URL is relative, so it survives whatever proxy the page itself came through."""
+    if no_credential:
+        # The capability outlives the setting that admitted this caller. As the video links do.
+        raise HTTPException(
+            status_code = 403,
+            detail = "Dataset download links can only be created from the Unsloth UI or with an API key.",
+        )
+    resolved = _resolve_download_artifact_path(job_id = job_id, artifact_path = artifact_path)
+    stem = safe_filename_stem(
+        filename.strip() if isinstance(filename, str) and filename.strip() else job_id
+    )
+    if resolved:
+        try:
+            name = download_filename(artifact_path = resolved, export_format = export_format, stem = stem)
+        except RecipeDatasetExportError as exc:
+            raise log_and_http_error(
+                exc,
+                400,
+                safe_curated_detail(exc),
+                event = "data_recipe.jobs.download_url_failed",
+                log = logger,
+            ) from exc
+    else:
+        if export_format == "parquet":
+            raise HTTPException(
+                status_code = 400,
+                detail = "Parquet download requires persisted recipe artifacts.",
+            )
+        # An in-memory preview lives only while its job is current: ask before the chooser opens.
+        if get_job_manager().get_dataset(job_id, limit = 1, offset = 0) is None:
+            raise HTTPException(status_code = 404, detail = "dataset not ready")
+        name = f"{stem}.jsonl"
+
+    token = _sign_download_link(
+        job_id = job_id,
+        export_format = export_format,
+        artifact_path = artifact_path,
+        filename = filename,
+    )
+    query = {"format": export_format, "token": token}
+    if artifact_path:
+        query["artifact_path"] = artifact_path
+    if filename:
+        query["filename"] = filename
+    # Relative to this router: the frontend's data-recipe base is configurable.
+    return {"path": f"/jobs/{job_id}/download?{urlencode(query)}", "filename": name}
+
+
+@download_router.get("/jobs/{job_id}/download")
+def download_job_dataset(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    export_format: ExportFormat = Query(default = "jsonl", alias = "format"),
+    artifact_path: str | None = Query(default = None),
+    filename: str | None = Query(default = None),
+):
+    resolved_artifact = _resolve_download_artifact_path(
+        job_id = job_id,
+        artifact_path = artifact_path,
+    )
+    filename_stem = filename.strip() if isinstance(filename, str) and filename.strip() else job_id
+
+    try:
+        if resolved_artifact:
+            if export_format == "parquet":
+                file_path, media_type, download_name = build_dataset_download(
+                    artifact_path = resolved_artifact,
+                    export_format = "parquet",
+                    filename_stem = filename_stem,
+                )
+            else:
+                file_path, media_type, download_name = build_dataset_download(
+                    artifact_path = resolved_artifact,
+                    export_format = "jsonl",
+                    filename_stem = filename_stem,
+                )
+        else:
+            if export_format == "parquet":
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Parquet download requires persisted recipe artifacts.",
+                )
+            mgr = get_job_manager()
+            file_path, media_type, download_name = _build_in_memory_job_dataset_download(
+                mgr,
+                job_id,
+                filename_stem = filename_stem,
+            )
+    except RecipeDatasetExportError as exc:
+        raise log_and_http_error(
+            exc,
+            400,
+            safe_curated_detail(exc),
+            event = "data_recipe.jobs.download_failed",
+            log = logger,
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            safe_error_detail(exc),
+            event = "data_recipe.jobs.download_error",
+            log = logger,
+        ) from exc
+
+    return TemporaryFileResponse(
+        file_path,
+        media_type = media_type,
+        filename = download_name,
+        headers = {"Content-Disposition": _content_disposition_attachment(download_name)},
+        background = background_tasks,
+    )
+
+
 @router.post(
     "/jobs/{job_id}/publish",
     response_class = JSONResponse,
     response_model = PublishDatasetResponse,
 )
-def publish_job_dataset(job_id: str, payload: PublishDatasetRequest):
+def publish_job_dataset(
+    request: Request,
+    job_id: str,
+    payload: PublishDatasetRequest,
+    allow_ambient: bool = Depends(allow_ambient_hf_token),
+):
     repo_id = payload.repo_id.strip()
     description = payload.description.strip()
     hf_token = payload.hf_token.strip() if isinstance(payload.hf_token, str) else None
+    hf_token = hf_token or None
+    # publish_recipe_dataset hands this to the Hub client, so None publishes as the host.
+    if hf_token is None and not allow_ambient:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Hugging Face token is required to publish datasets when authenticated via API key.",
+        )
     artifact_path = (
         payload.artifact_path.strip() if isinstance(payload.artifact_path, str) else None
     )
@@ -594,6 +976,8 @@ def publish_job_dataset(job_id: str, payload: PublishDatasetRequest):
             description = description,
             hf_token = hf_token or None,
             private = payload.private,
+            # client_ip: behind the tunnel the socket peer is cloudflared.
+            link_endpoint = client_reachable_endpoint(client_ip(request)),
         )
     except RecipeDatasetPublishError as exc:
         raise log_and_http_error(
@@ -665,7 +1049,7 @@ async def job_events(request: Request, job_id: str):
             mgr.unsubscribe(sub)
 
     return StreamingResponse(
-        gen(),
+        account_event_stream(mgr, gen()),
         media_type = "text/event-stream",
         headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

@@ -13,6 +13,7 @@ from typing import List, Literal, Optional
 from urllib.parse import quote
 
 from hub.schemas.inventory import (
+    LocalArtifactKind,
     LocalModelCapabilities,
     LocalModelInfo,
     ModelFormat,
@@ -30,12 +31,13 @@ from utils.audio_tokens import detect_local_tts_audio_type
 from utils.paths.path_utils import drop_appledouble_metadata, is_appledouble_metadata
 
 ModelType = Literal["text", "vision", "audio", "embeddings"]
-LocalModelSource = Literal["models_dir", "hf_cache", "lmstudio", "ollama", "custom"]
+LocalModelSource = Literal[
+    "models_dir", "hf_cache", "lmstudio", "omlx", "ollama", "hermes", "custom", "unsloth"
+]
 
 
 def _safe_is_dir(path) -> bool:
-    # Py >= 3.12 propagates PermissionError (EACCES) from is_dir(); folder scans
-    # probe root-owned system dirs, so treat un-stat-able paths as not-a-dir.
+    # Py >= 3.12 propagates PermissionError (EACCES) from is_dir(), and folder scans probe root-owned system dirs, so treat un-stat-able paths as not-a-dir.
     try:
         return Path(path).is_dir()
     except OSError:
@@ -102,7 +104,22 @@ def _is_model_directory(d: Path) -> bool:
         return False
 
 
+def _diffusers_pipeline_artifact_kind(path: Optional[Path]) -> Optional[LocalArtifactKind]:
+    if path is None:
+        return None
+    from core.inference.diffusion_families import local_pipeline_components_are_complete
+
+    index, modular = (
+        local_pipeline_components_are_complete(path, name)
+        for name in ("model_index.json", "modular_model_index.json")
+    )
+    if index:
+        return "diffusers_dual_pipeline" if modular else "diffusers_pipeline"
+    return "diffusers_modular_pipeline" if modular else None
+
+
 def _is_diffusers_pipeline_dir(path: Path) -> bool:
+    # An interrupted copy is still one pipeline; completeness gates only artifact_kind.
     try:
         return (path / "model_index.json").is_file() or (
             path / "modular_model_index.json"
@@ -165,8 +182,7 @@ _NON_GENERATIVE_ARCHITECTURE_SUFFIXES = (
     "ForVideoClassification",
     "ForZeroShotImageClassification",
 )
-# Generative, but not of a chat reply: they match a generative suffix below yet
-# cannot answer a text turn, and they are small enough to be tried first.
+# Generative, but not of a chat reply: they match a generative suffix below yet cannot answer a text turn.
 _NON_CHAT_GENERATIVE_MODEL_TYPES = frozenset(
     {
         "blip",
@@ -250,8 +266,7 @@ _ENCODER_ONLY_MODEL_TYPES = frozenset(
         "squeezebert",
         "vision-text-dual-encoder",
         "xlm-roberta",
-        # Vision and audio backbones: their bare ``*Model`` names carry no task
-        # suffix, so only the model type identifies them.
+        # Vision and audio backbones: their bare *Model names carry no task suffix, so only the model type identifies them.
         "beit",
         "convnext",
         "convnextv2",
@@ -284,39 +299,41 @@ _MAX_LOCAL_JSON_BYTES = 1 << 20
 
 
 def _read_local_json_object(path: Path) -> dict:
-    """Config metadata, or ``{}``. Never raises: one unreadable file must not
-    fail the whole scan."""
+    """Config metadata, or ``{}``. Never raises: one unreadable file must not fail the whole scan."""
     try:
         # is_file() also skips a FIFO, whose read would block the scan forever.
         if not path.is_file() or path.stat().st_size > _MAX_LOCAL_JSON_BYTES:
             return {}
         data = json.loads(path.read_text(encoding = "utf-8"))
         return data if isinstance(data, dict) else {}
-    # ValueError covers JSONDecodeError and UnicodeDecodeError; deeply nested
-    # JSON raises RecursionError, which is neither.
+    # ValueError covers JSONDecodeError and UnicodeDecodeError; deeply nested JSON raises RecursionError, which is neither.
     except (ValueError, OSError, RecursionError):
         return {}
 
 
-def _local_transformers_can_chat(path: Path) -> Optional[bool]:
-    """False for a locally identifiable non-generative Transformers row.
+def _is_decision_folder(path: str | Path, hf_token: Optional[str] = None) -> bool:
+    """A Clef or Laya model by its files (folder or cached repo snapshot). Never raises."""
+    from utils.models.model_config import is_decision_model
+    try:
+        # The d1 marker test reads config.json, which blocks forever on a FIFO.
+        config = Path(path) / "config.json"
+        if config.exists() and not config.is_file():
+            return False
+        return is_decision_model(str(path), hf_token, local_files_only = True)
+    except Exception:  # noqa: BLE001 -- a load never fails on its own bookkeeping
+        return False
 
-    ``None`` means inconclusive and the format capability stands, so a custom
-    architecture is never hidden. Without this, an embedding export is
-    chat-capable on file format alone, and those are small enough that chat
-    auto-load spends its whole attempt budget on them.
-    """
+
+def _local_transformers_can_chat(path: Path) -> Optional[bool]:
+    """False for a locally identifiable non-generative Transformers row. ``None`` means inconclusive and the format capability stands, so a custom architecture is never hidden. Without this, an embedding export is chat-capable on file format alone, and those are small enough that chat auto-load spends its whole attempt budget on them."""
     if not _safe_is_dir(path):
         return None
 
-    # Before every architecture test below: a TTS model is an ordinary causal LM wearing
-    # a codec vocabulary (Orpheus is LlamaForCausalLM), so the suffix rules answer True
-    # and auto-load, which prefers the smallest, then picks it.
+    # Before every architecture test below: a TTS model is an ordinary causal LM wearing a codec vocabulary (Orpheus is LlamaForCausalLM), so the suffix rules answer True and auto-load picks it.
     if detect_local_tts_audio_type(path) is not None:
         return False
 
-    # SentenceTransformers exports carry this even when the config names a
-    # broadly reusable encoder class.
+    # SentenceTransformers exports carry this even when the config names a broadly reusable encoder class.
     try:
         if (path / "modules.json").is_file():
             return False
@@ -326,6 +343,10 @@ def _local_transformers_can_chat(path: Path) -> Optional[bool]:
     config = _read_local_json_object(path / "config.json")
     if not config:
         return None
+
+    # A Clef model is a causal LM plus a decision head, which the rules below would call chat.
+    if _is_decision_folder(path):
+        return False
 
     auto_map = config.get("auto_map")
     if isinstance(auto_map, dict) and any(
@@ -341,8 +362,7 @@ def _local_transformers_can_chat(path: Path) -> Optional[bool]:
     )
     model_type_raw = config.get("model_type")
     normalized_type = model_type_raw.strip().lower() if isinstance(model_type_raw, str) else ""
-    # Before the generative suffix: Whisper and friends end in
-    # ForConditionalGeneration but cannot answer a text turn.
+    # Before the generative suffix: Whisper and friends end in ForConditionalGeneration but cannot answer a text turn.
     if normalized_type in _NON_CHAT_GENERATIVE_MODEL_TYPES or any(
         name in _NON_CHAT_GENERATIVE_ARCHITECTURES for name in names
     ):
@@ -351,16 +371,11 @@ def _local_transformers_can_chat(path: Path) -> Optional[bool]:
         return True
     if names and all(name.endswith(_NON_GENERATIVE_ARCHITECTURE_SUFFIXES) for name in names):
         return False
-    # AutoModel.save_pretrained on a chat family writes the backbone name, and a
-    # backbone has no LM head. Listed explicitly, not shape-matched, so an
-    # unfamiliar FooModel still fails open.
+    # AutoModel.save_pretrained on a chat family writes the backbone name, which has no LM head. Listed explicitly, not shape-matched, so an unfamiliar FooModel still fails open.
     if names and all(name in _BARE_TEXT_BACKBONE_ARCHITECTURES for name in names):
         return False
 
-    # The type alone decides: requiring the name shape too kept rows chat-capable
-    # when it did not fit, e.g. google/siglip2-* omits architectures entirely and
-    # CLIPTextModelWithProjection ends in neither Model nor a known suffix.
-    # Anything generative returned True above, so no chat row reaches here.
+    # The type alone decides; requiring the name shape too kept non-fitting rows chat-capable.
     if normalized_type in _ENCODER_ONLY_MODEL_TYPES:
         return False
     return None
@@ -386,6 +401,11 @@ def _base_transformers_can_chat(
     adapter_path: Optional[Path] = None,
 ) -> Optional[bool]:
     """Classify an exact local or cached base without a network lookup."""
+    from utils.datasets.remote_images import is_network_share
+
+    # A cached adapter's publisher picked this base; probing a share signs Windows in to its host (NTLM).
+    if is_network_share(base_model):
+        return None
     try:
         local_path = Path(base_model).expanduser()
         if local_path.is_dir():
@@ -393,18 +413,13 @@ def _base_transformers_can_chat(
     except (OSError, RuntimeError, ValueError):
         return None
 
-    # The adapter's own root first, then the active root, then the configured ones. The scan
-    # covers legacy and previously configured roots, so an adapter can be listed from an
-    # inactive root with its base cached beside it; the active root alone answered None there,
-    # and None is inconclusive, which left a Whisper or encoder LoRA in the chat picker.
+    # The scan covers legacy and previously configured roots, so an adapter can be listed from an inactive root with its base cached beside it; the active root alone answered None, which is inconclusive and left encoder LoRAs in the chat picker.
     try:
         from huggingface_hub import try_to_load_from_cache
     except Exception:
         return None
 
-    # Each source collected independently: under one try, a failure enumerating the OPTIONAL
-    # extra roots discarded the adapter's own root too and answered None, the same fail-open
-    # this function exists to close.
+    # Each source collected independently: under one try, a failure enumerating the OPTIONAL extra roots discarded the adapter's own root too and answered None.
     roots: list[Path] = []
 
     def _add(root: Optional[Path]) -> None:
@@ -437,8 +452,7 @@ def _base_transformers_can_chat(
             )
         except Exception:
             continue
-        # A non-str is _CACHED_NO_EXIST ("we know it is absent here") or None ("unknown"),
-        # and neither rules the base out of a different root.
+        # A non-str is _CACHED_NO_EXIST ("we know it is absent here") or None ("unknown"), and neither rules the base out of a different root.
         if isinstance(found, str):
             config_path = found
             break
@@ -461,6 +475,36 @@ def _local_path_can_chat(path: str | Path, base_model: Optional[str] = None) -> 
     return _base_transformers_can_chat(base, revision, model_path) if base else None
 
 
+LOCAL_DELETE_SOURCES = frozenset({"models_dir", "lmstudio", "custom", "ollama", "hermes", "omlx"})
+
+
+def _nested_training_gguf(folder: Path) -> Optional[str]:
+    from utils.models.model_config import _main_gguf_rel_files, _pick_best_gguf, detect_gguf_model
+    best = _pick_best_gguf(_main_gguf_rel_files(folder))
+    return detect_gguf_model(str(folder / best), model_root = str(folder)) if best else None
+
+
+def _gguf_train_block_reason(gguf_path: str | Path) -> Optional[str]:
+    from utils.models.gguf_training import gguf_training_block_reason
+    from utils.models.model_config import detect_gguf_model
+    from utils.paths.path_utils import file_contents_available_locally
+
+    try:
+        path = Path(gguf_path)
+        # The row's own folder is the root: no custom-folder registry lookup while listing.
+        found = str(path) if path.is_file() else detect_gguf_model(str(path), model_root = str(path))
+        if not found and path.is_dir():
+            found = _nested_training_gguf(path)
+        # Never open a cloud placeholder: reading its header recalls the whole file.
+        if not found or not file_contents_available_locally(found):
+            return "This GGUF could not be read."
+        return gguf_training_block_reason(found)
+    except Exception as error:
+        from loggers import get_logger
+        get_logger(__name__).debug("GGUF trainability check failed for %s: %s", gguf_path, error)
+        return "This GGUF could not be read."
+
+
 def _capabilities_for_format(
     model_format: ModelFormat,
     source: str,
@@ -468,16 +512,22 @@ def _capabilities_for_format(
     partial: bool = False,
     requires_variant: bool = False,
     can_chat_override: Optional[bool] = None,
+    gguf_path: Optional[str | Path] = None,
 ) -> LocalModelCapabilities:
     is_complete = not partial
     can_chat = model_format in {"gguf", "safetensors", "adapter", "checkpoint"}
     if can_chat_override is not None:
         can_chat = can_chat and can_chat_override
     can_train = model_format in {"safetensors", "checkpoint"} and is_complete
+    train_block_reason = None
+    if model_format == "gguf" and is_complete and gguf_path is not None:
+        train_block_reason = _gguf_train_block_reason(gguf_path)
+        can_train = train_block_reason is None
     return LocalModelCapabilities(
         can_train = can_train,
+        train_block_reason = train_block_reason,
         can_chat = can_chat and is_complete,
-        can_delete = source == "hf_cache",
+        can_delete = source == "hf_cache" or source in LOCAL_DELETE_SOURCES,
         can_download = False,
         requires_variant = requires_variant,
         supports_lora = model_format in {"safetensors", "checkpoint"} and is_complete,
@@ -553,8 +603,7 @@ def _apply_format_aware_partial(
         if not target:
             rewritten.append(row)
             continue
-        # GGUF row-level transport is ambiguous (variants may differ); per-variant
-        # detail lives on GgufVariantDetail.partial_transport via the variants endpoint.
+        # GGUF row-level transport is ambiguous, since variants may differ; per-variant detail lives on GgufVariantDetail.partial_transport.
         partial_transport = None if row.model_format == "gguf" else snapshot_partial_transport
         rewritten.append(
             row.model_copy(
@@ -750,11 +799,33 @@ def _sum_file_sizes(paths) -> int:
 
 
 def _main_gguf_files(path: Path, *, include_symlinks: bool = False) -> list[Path]:
+    from core.inference.diffusion_lora import is_image_lora_file
     return [
         entry
         for entry in _iter_immediate_files(path, include_symlinks = include_symlinks)
-        if _is_main_gguf_filename(entry.name) and not is_appledouble_metadata(entry)
+        if _is_main_gguf_filename(entry.name)
+        and not is_appledouble_metadata(entry)
+        and not is_image_lora_file(entry)
     ]
+
+
+def _quant_folder_gguf_files(snapshot: Path, files: list[Path]) -> list[Path]:
+    """Main GGUFs one folder below an HF snapshot, where big repos keep each quant (UD-Q2_K_XL/, distilled/)."""
+    from core.inference.diffusion_lora import is_image_lora_file
+
+    found = []
+    for path in files:
+        try:
+            relative = path.relative_to(snapshot)
+        except ValueError:
+            continue
+        if (
+            len(relative.parts) == 2
+            and _is_main_gguf_filename(relative.as_posix())
+            and not is_image_lora_file(path)
+        ):
+            found.append(path)
+    return found
 
 
 def _format_label(model_format: ModelFormat) -> str:
@@ -798,8 +869,13 @@ def _base_model_looks_local(value: str) -> bool:
 def _base_model_source(value: Optional[str], adapter_dir: Path) -> Optional[str]:
     if not value:
         return None
+    from utils.datasets.remote_images import is_network_share
+
     candidates = [value, value.replace("\\", "/")]
     for candidate in candidates:
+        # The adapter's publisher picked this value; probing a share signs Windows in to its host (NTLM).
+        if is_network_share(candidate):
+            continue
         try:
             expanded = Path(os.path.expanduser(candidate))
             if expanded.exists() or (adapter_dir / candidate).exists():
@@ -819,6 +895,7 @@ def _local_model_info(
     load_path: Path,
     source: LocalModelSource,
     model_format: ModelFormat,
+    artifact_kind: Optional[LocalArtifactKind] = None,
     display_name: Optional[str] = None,
     model_id: Optional[str] = None,
     updated_at: Optional[float] = None,
@@ -839,6 +916,10 @@ def _local_model_info(
         else str(load_path)
     )
     semantic_id = model_id or str(load_path)
+    if artifact_kind is None and model_format in {"safetensors", "checkpoint"}:
+        artifact_kind = "single_file_checkpoint" if scan_path.is_file() else "transformers_model"
+    elif artifact_kind is None:
+        artifact_kind = model_format if model_format in {"gguf", "adapter"} else "unknown"
     return LocalModelInfo(
         id = load_id,
         inventory_id = _local_inventory_id(
@@ -861,6 +942,7 @@ def _local_model_info(
         updated_at = updated_at,
         partial = partial,
         model_format = model_format,
+        artifact_kind = artifact_kind,
         runtime = _runtime_for_format(model_format),
         format_variant = format_variant,
         capabilities = _capabilities_for_format(
@@ -869,6 +951,7 @@ def _local_model_info(
             partial = partial,
             requires_variant = requires_variant,
             can_chat_override = can_chat_override,
+            gguf_path = load_path if model_format == "gguf" else None,
         ),
     )
 
@@ -884,6 +967,14 @@ def _classify_local_path(
     partial: bool = False,
     active_cache: Optional[bool] = None,
 ) -> list[LocalModelInfo]:
+    # A loose mmproj, MTP drafter or imatrix pairs with weights; it is not a model of its own.
+    if (
+        _is_gguf_filename(scan_path.name)
+        and not _is_main_gguf_filename(scan_path.name)
+        and scan_path.is_file()
+    ):
+        return []
+
     load_path = load_path or scan_path
     files = (
         _iter_hf_cache_model_files(scan_path)
@@ -900,6 +991,8 @@ def _classify_local_path(
         scan_path,
         include_symlinks = include_broken_snapshot_symlinks,
     )
+    if not gguf_files and source == "hf_cache" and scan_path.is_dir():
+        gguf_files = _quant_folder_gguf_files(scan_path, files)
     if gguf_files:
         gguf_size_bytes = _sum_file_sizes(gguf_files)
         variant = (
@@ -924,6 +1017,13 @@ def _classify_local_path(
             )
         )
 
+    if source != "hf_cache":
+        from core.inference.diffusion_lora import is_image_lora_file
+
+        # An image LoRA beside a config is an Images-page add-on, not this folder's weights.
+        files = [
+            f for f in files if f.suffix.lower() != ".safetensors" or not is_image_lora_file(f)
+        ]
     has_config = (scan_path / "config.json").is_file() if scan_path.is_dir() else False
     has_adapter_config = (
         (scan_path / "adapter_config.json").is_file() if scan_path.is_dir() else False
@@ -1002,6 +1102,9 @@ def _classify_local_path(
                 load_path = load_path,
                 source = source,
                 model_format = fallback_format,
+                artifact_kind = (
+                    _diffusers_pipeline_artifact_kind(scan_path) if scan_path.is_dir() else None
+                ),
                 display_name = display_name,
                 model_id = model_id,
                 updated_at = updated_at,

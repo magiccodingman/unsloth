@@ -53,18 +53,12 @@ from pathlib import Path
 DRIVER_SENTINEL = "KAGGLE_STUDIO_CI_DRIVER"
 PAYLOAD_SENTINEL = "KAGGLE_STUDIO_CI_PAYLOAD"
 
-# Shared with the notebook leg's launcher, which scrapes this prefix out of
-# the executed notebook and the kernel log. Keeping it identical is what lets
-# .github/scripts/kaggle_t4_ci/launch.py transport this payload's result
-# without a line of change.
+# Must match kaggle_t4_ci/launch.py's RESULT_PREFIX, which scrapes it.
 RESULT_PREFIX = "T4_SMOKE_REPORT "
 
 PAYLOAD_NOTEBOOK = "studio_gpu.ipynb"
 OUTPUT_NOTEBOOK = "studio_gpu_output.ipynb"
 
-# Files the payload directory has to contain. Checked at build time so a
-# rename that breaks the kernel fails on the runner, in seconds, rather than
-# forty minutes into a GPU session.
 PAYLOAD_FILES = (
     "run_studio_gpu.py",
     "gpu_assert.py",
@@ -73,10 +67,6 @@ PAYLOAD_FILES = (
 )
 
 
-# Runs under the Unsloth venv's interpreter and reports what is actually
-# importable there. Kept as a plain constant rather than spliced into a
-# generated f-string cell: the notebook leg lost a whole GPU session to a
-# cell that had been assembled out of nested quoting and did not parse.
 _PROBE_SCRIPT = """
 import importlib, json
 out = {"versions": {}, "missing": []}
@@ -115,8 +105,86 @@ def _code_cell(source: str) -> dict:
     }
 
 
-def build_payload_notebook(*, unsloth_ref: str, repo_url: str, payload_args: str) -> dict:
-    """The notebook that installs Unsloth and runs the payload against it."""
+def _prefetch_builder():
+    """Load ``kaggle_prefetch.py`` by PATH. See the note in
+    ``kaggle_t4_ci/build_kernel.py``: two sibling script directories both ship
+    a ``build_kernel`` and a ``report``, so a plain import here resolves by
+    whichever landed in ``sys.modules`` first.
+    """
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "kaggle_prefetch.py"
+    spec = importlib.util.spec_from_file_location("kaggle_ci__prefetch", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load the prefetch builder from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _models_from(payload_args: str) -> list[str]:
+    """Reads repos from the payload argv, not a second copy of the defaults: --chat-model and
+    --train-model are dispatch inputs, so a wrong prefetch looks like success."""
+    tokens = payload_args.split()
+    picked = {}
+    for flag, default in (
+        # Must track run_studio_gpu.py's defaults (tests/kaggle/test_t4_ci_transport.py checks).
+        ("--chat-model", "unsloth/Qwen3.5-2B-MTP-GGUF"),
+        ("--train-model", "unsloth/Qwen3.5-2B"),
+        # Studio loads one quant; an unfiltered snapshot would pull every quant in the repo.
+        ("--chat-variant", "UD-Q4_K_XL"),
+    ):
+        value = default
+        for i, token in enumerate(tokens):
+            if token == flag and i + 1 < len(tokens):
+                value = tokens[i + 1]
+            elif token.startswith(flag + "="):
+                value = token.split("=", 1)[1]
+        picked[flag] = value
+    # Glob is loose on both ends so split GGUF shards (`-00001-of-00002`) also match.
+    variant = picked["--chat-variant"]
+    chat = (picked["--chat-model"], [f"*{variant}*"]) if variant else picked["--chat-model"]
+    return [chat, picked["--train-model"]]
+
+
+def build_payload_notebook(
+    *,
+    unsloth_ref: str,
+    repo_url: str,
+    payload_args: str,
+    phase: str | None = None,
+) -> dict:
+    """The notebook that installs Unsloth and runs the payload against it.
+
+    ``phase`` splits that notebook in two, for the merged kernel that runs this
+    payload beside the T4 notebook legs (see ``kaggle_t4_ci/build_kernel.py``).
+    The split point is not arbitrary: everything up to and including the
+    Playwright install is checkout, download and compile, none of which touches
+    a GPU, and the ``verify`` cell is the first thing that requires one -- it
+    refuses with "no CUDA device in the Studio venv" when
+    ``torch.cuda.is_available()`` is False. So
+
+    * ``"install"`` is the GPU-free prefix and can run while both cards are
+      busy training,
+    * ``"test"`` is everything that needs a card, and runs once they are free.
+
+    ``None`` builds the whole thing as one notebook, which is what the
+    standalone Studio workflow still does.
+
+    The two halves communicate through the DISK, not through the interpreter:
+    ``setup`` recomputes the same paths in both (``_pick_work_root`` is
+    deterministic within a session) and the test half re-derives ``VENV_PY``
+    from ``STUDIO_HOME`` rather than inheriting it.
+
+    One trap that is easy to walk into here: the install half must still SEE
+    both GPUs. ``install.sh --local`` resolves torch, and a CPU-only torch
+    resolved by an installer that could not find a device is precisely the
+    regression the verify cell exists to catch. So the caller leaves
+    ``CUDA_VISIBLE_DEVICES`` unset on that lane rather than blanking it; the
+    install reads device capability and never allocates.
+    """
+    if phase not in (None, "install", "test"):
+        raise ValueError(f"phase must be None, 'install' or 'test', not {phase!r}")
 
     setup = f"""# Where everything lives.
 #
@@ -338,15 +406,37 @@ print("{PAYLOAD_SENTINEL} complete rc=" + str(proc.returncode), flush=True)
 # aborting here would lose the cells below it.
 """
 
+    # hf_home=None inherits the HF_HOME the earlier setup cell set; do not pass the path again.
+    prefetch = _prefetch_builder().prefetch_cell(
+        _models_from(payload_args),
+        hf_home = None,
+        attempt_timeout = 600,
+        total_timeout = 1200,
+    )
+
+    installed = f"""print("{PAYLOAD_SENTINEL} INSTALLED " + json.dumps({{
+    "studio_home": str(STUDIO_HOME), "venv": str(VENV_PY),
+}}), flush=True)
+"""
+
+    # VENV_PY lives in the install cell, which the test half does not carry.
+    bridge = f"""VENV_PY = STUDIO_HOME / "unsloth_studio" / "bin" / "python"
+if not VENV_PY.is_file():
+    fail_report(f"the install phase left no interpreter at {{VENV_PY}}; it either "
+                f"did not run or did not land in the directory this half looks in")
+    raise SystemExit(f"no interpreter at {{VENV_PY}}")
+print("{PAYLOAD_SENTINEL} venv " + str(VENV_PY), flush=True)
+"""
+
+    if phase == "install":
+        cells = [setup, clone, install, browser, prefetch, installed]
+    elif phase == "test":
+        cells = [setup, bridge, verify, run]
+    else:
+        cells = [setup, clone, install, browser, prefetch, verify, run]
+
     return {
-        "cells": [
-            _code_cell(setup),
-            _code_cell(clone),
-            _code_cell(install),
-            _code_cell(browser),
-            _code_cell(verify),
-            _code_cell(run),
-        ],
+        "cells": [_code_cell(source) for source in cells],
         "metadata": {
             "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
             "language_info": {"name": "python"},

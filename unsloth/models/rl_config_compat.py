@@ -1,11 +1,8 @@
 # Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-#
 #     http://www.apache.org/licenses/LICENSE-2.0
-#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -23,7 +20,8 @@ cache file can import it behind a try/except without pulling in torch.
 Three outcomes per unrecognised argument: TRL documented a rename and the new
 name exists, so the value is moved across; TRL removed the field, so it is
 dropped and reported by name with TRL's advice; anything else is dropped with
-a warning.
+a warning, except a newer-TRL field whose value is the installed TRL's behaviour
+(`SFTConfig(loss_type = "nll")` on TRL < 0.23.0), which is dropped quietly.
 
 That last case means `GRPOConfig(learnign_rate = 3e-4)` now warns instead of
 raising `TypeError`. The trade is accepted: a typo is still surfaced loudly,
@@ -35,15 +33,17 @@ import dataclasses
 import inspect
 
 __all__ = [
+    "classify_config_kwarg",
     "filter_config_init_kwargs",
+    "TRANSFORMERS_CONFIG_RENAMES",
+    "TRANSFORMERS_REMOVED_FIELD_ADVICE",
+    "TRL_ADDED_FIELDS",
     "TRL_CONFIG_RENAMES",
     "TRL_REMOVED_FIELD_ADVICE",
 ]
 
 
-# Straight renames from TRL's own deprecation warnings. Only entries where the
-# old value can be handed to the new name unchanged belong here, so anything
-# needing a different value or setting goes in the advice table below.
+# Straight renames only: anything needing a different value goes in the advice table.
 TRL_CONFIG_RENAMES = {
     # Deprecated in TRL 0.26.0 (DPO) / 0.27.0 (GRPO), removed in 0.28.0.
     "use_liger_loss": "use_liger_kernel",
@@ -54,10 +54,7 @@ TRL_CONFIG_RENAMES = {
 }
 
 
-# What TRL tells users to do instead, keyed on the retired argument name. Only
-# consulted for arguments the installed config rejects, so an entry is harmless
-# for a config that still accepts the field (`max_completion_length` is retired
-# on `DPOConfig` but current on `GRPOConfig`).
+# Only consulted for arguments the installed config rejects.
 TRL_REMOVED_FIELD_ADVICE = {
     # GRPOConfig, removed in TRL 0.28.0.
     "max_prompt_length": ("filter overlong prompts out of your dataset before training instead"),
@@ -78,16 +75,65 @@ TRL_REMOVED_FIELD_ADVICE = {
 }
 
 
+# (config, field) -> (first TRL with the field, values an older TRL already behaves as).
+TRL_ADDED_FIELDS = {
+    ("SFTConfig", "loss_type"): ("0.23.0", ("nll",)),
+}
+
+
+def _added_field(config_class, key):
+    config_name = getattr(config_class, "__name__", None)
+    return TRL_ADDED_FIELDS.get((config_name, key))
+
+
+# transformers 5 removals (MIGRATION_GUIDE_V5.md; its `warmup_step` is a typo for warmup_steps).
+TRANSFORMERS_CONFIG_RENAMES = {
+    "warmup_ratio": "warmup_steps",
+    "push_to_hub_token": "hub_token",
+    "per_gpu_train_batch_size": "per_device_train_batch_size",
+    "per_gpu_eval_batch_size": "per_device_eval_batch_size",
+}
+
+
+# transformers 5 removals whose value cannot be carried across.
+TRANSFORMERS_REMOVED_FIELD_ADVICE = {
+    # Not a rename: a migrated bool False would read as truthy (normalised only in __post_init__).
+    "include_tokens_per_second": ('set `include_num_input_tokens_seen = "all"` instead'),
+    # Not a rename: __post_init__ already settled `device`, so use_cpu afterwards is a no-op.
+    "no_cuda": "set `use_cpu = True` on the config you construct instead",
+    "group_by_length": 'set `train_sampling_strategy = "group_by_length"` instead',
+    "include_inputs_for_metrics": 'add "inputs" to the `include_for_metrics` list instead',
+    "tpu_metrics_debug": "use `debug` instead",
+    "push_to_hub_model_id": "set the full repository name in `hub_model_id` instead",
+    "push_to_hub_organization": "set the full repository name in `hub_model_id` instead",
+    "jit_mode_eval": "use `torch_compile` instead, torchscript is no longer recommended",
+    "torchdynamo": "use `torch_compile_backend` instead",
+    "fsdp_min_num_params": "use `fsdp_config` instead",
+    "fsdp_transformer_layer_cls_to_wrap": "use `fsdp_config` instead",
+    "fp16_backend": "transformers relies on torch.amp now, so this is no longer configurable",
+    "half_precision_backend": (
+        "transformers relies on torch.amp now, so this is no longer configurable"
+    ),
+    "fp16_opt_level": "the apex backend is gone, torch.amp is used instead",
+    "adafactor": 'pass `optim = "adafactor"` instead',
+    "save_safetensors": "safetensors is the only checkpoint format now",
+    "overwrite_output_dir": "use `resume_from_checkpoint` to control this instead",
+    "logging_dir": "set the TENSORBOARD_LOGGING_DIR environment variable instead",
+    "tpu_num_cores": "set the TPU_NUM_CORES environment variable instead",
+    "ray_scope": "set the RAY_SCOPE environment variable instead",
+    "use_mps_device": "mps is used automatically when it is detected",
+    "use_legacy_prediction_loop": "only `evaluation_loop` is used now",
+    "past_index": "this was only ever used by a few special architectures",
+    "mp_parameters": "this was a legacy SageMaker-only argument",
+}
+
+
 # Memoised on the class object, which is module level and outlives the process.
 _ACCEPTED_CACHE = {}
 
 
 def _accepted_parameters(config_class):
-    """Names `config_class.__init__` accepts, and whether it takes `**kwargs`.
-
-    A config with its own `**kwargs` may forward anywhere, so it is reported as
-    accepting everything and the caller forwards unfiltered.
-    """
+    """Names `config_class.__init__` accepts; a `**kwargs` config is reported as accepting everything."""
     try:
         cached = _ACCEPTED_CACHE.get(config_class)
     except TypeError:  # unhashable, so uncacheable; fall through and recompute
@@ -148,9 +194,37 @@ def _field_default(config_class, name):
     return _MISSING
 
 
-def _is_untouched(config_class, name, value):
-    """True if `value` is indistinguishable from `name`'s declared default."""
-    default = _field_default(config_class, name)
+def _init_default(config_class, name):
+    """The default `config_class.__init__` gives `name`, ignoring the field list.
+
+    `Unsloth<X>Config` inherits its dataclass fields but overrides some defaults
+    in its own `__init__` signature (`rl.py` sets `per_device_train_batch_size`
+    to 4, and `warmup_steps`/`warmup_ratio` to 0.1). Reading `dataclasses.fields`
+    there returns TRL's default instead of the one the caller actually got.
+    """
+    try:
+        parameter = inspect.signature(config_class.__init__).parameters.get(name)
+    except (TypeError, ValueError):
+        return _MISSING
+    if parameter is None or parameter.default is inspect.Parameter.empty:
+        return _MISSING
+    return parameter.default
+
+
+def _is_untouched(
+    config_class,
+    name,
+    value,
+    mirrored_from = None,
+):
+    """True if value equals name's declared default, read from mirrored_from's __init__ when given,
+    since a generated config may mirror a base parameter under another default; the wrong one
+    would read an Unsloth-injected default as a caller choice and block the rename."""
+    default = _MISSING
+    if mirrored_from is not None:
+        default = _init_default(mirrored_from, name)
+    if default is _MISSING:
+        default = _field_default(config_class, name)
     if default is _MISSING:
         return False
     try:
@@ -159,21 +233,57 @@ def _is_untouched(config_class, name, value):
         return default is value
 
 
+def rename_value_is_unset(config_class, renamed, value):
+    """True if `value` is an unset None that must not overwrite `renamed`'s non-None default."""
+    if value is not None:
+        return False
+    default = _field_default(config_class, renamed)
+    return default is not _MISSING and default is not None
+
+
 def _default_notifier(message):
     print(message)
+
+
+def rename_source(key):
+    """Which project renamed `key`, so the message names the right changelog."""
+    return "transformers" if key in TRANSFORMERS_CONFIG_RENAMES else "TRL"
+
+
+def removal_source(key):
+    return "transformers" if key in TRANSFORMERS_REMOVED_FIELD_ADVICE else "TRL"
+
+
+def classify_config_kwarg(config_class, key):
+    """Verdict: accepted, rename, retired, unknown or opaque; a trailing **kwargs is not acceptance
+    since generated Unsloth configs have one, so trusting it would swallow retired fields."""
+    accepted, takes_var_keyword = _accepted_parameters(config_class)
+    if key in accepted:
+        return "accepted", key
+    if takes_var_keyword and not accepted:
+        return "opaque", None
+
+    # trl first: it can retire a name transformers still has.
+    for renames in (TRL_CONFIG_RENAMES, TRANSFORMERS_CONFIG_RENAMES):
+        renamed = renames.get(key)
+        if renamed is not None and renamed in accepted:
+            return "rename", renamed
+
+    for table in (TRL_REMOVED_FIELD_ADVICE, TRANSFORMERS_REMOVED_FIELD_ADVICE):
+        advice = table.get(key)
+        if advice is not None:
+            return "retired", advice
+
+    return "unknown", None
 
 
 def filter_config_init_kwargs(
     config_class,
     kwargs,
     notify = None,
+    mirrored_from = None,
 ):
-    """Return `kwargs` reduced to what `config_class.__init__` will accept.
-
-    Renames are applied where TRL documented one; everything else the config
-    rejects is dropped. Each decision is reported through `notify` (`print` by
-    default, which shows up reliably in a notebook).
-    """
+    """Reduces kwargs to what `config_class.__init__` accepts, applying documented renames."""
     if not kwargs:
         return kwargs
 
@@ -185,39 +295,61 @@ def filter_config_init_kwargs(
         notify = _default_notifier
     config_name = getattr(config_class, "__name__", str(config_class))
 
-    # Two passes so the outcome does not depend on dict ordering: take what the
-    # config accepts, then rename or drop the leftovers.
+    # Two passes so the outcome does not depend on dict ordering.
     forwarded = {key: value for key, value in kwargs.items() if key in accepted}
 
     for key, value in kwargs.items():
         if key in accepted:
             continue
 
-        renamed = TRL_CONFIG_RENAMES.get(key)
-        if renamed is not None and renamed in accepted:
-            # The new name is a mirrored parameter, so it is already in the dict
-            # carrying either the caller's value or the class default. Only
-            # overwrite the default: an explicitly set new name wins.
+        verdict, detail = classify_config_kwarg(config_class, key)
+
+        if verdict == "rename":
+            renamed = detail
+            # The new name is mirrored, so it holds the caller's value or the default; only overwrite the default.
             existing = kwargs.get(renamed, _MISSING)
-            if existing is _MISSING or _is_untouched(config_class, renamed, existing):
+            who = rename_source(key)
+            if rename_value_is_unset(config_class, renamed, value):
+                continue
+            if existing is _MISSING or _is_untouched(
+                config_class, renamed, existing, mirrored_from = mirrored_from
+            ):
                 forwarded[renamed] = value
+                # A mirrored parameter cannot tell an explicit default from unset, so report which value won.
+                ambiguous = existing is not _MISSING and mirrored_from is not None
                 notify(
-                    f"Unsloth: TRL renamed `{key}` to `{renamed}`. Forwarding your "
+                    f"Unsloth: {who} renamed `{key}` to `{renamed}`. Forwarding your "
                     f"value to `{renamed}` - update your code when convenient."
+                    + (
+                        f" If you also passed `{renamed}` as {existing!r}, that is its "
+                        f"default here and cannot be distinguished from leaving it "
+                        f"unset, so `{key}` was used; drop `{key}` to keep it."
+                        if ambiguous
+                        else ""
+                    )
                 )
             else:
                 notify(
-                    f"Unsloth: `{key}` was renamed to `{renamed}` by TRL and this "
+                    f"Unsloth: `{key}` was renamed to `{renamed}` by {who} and this "
                     f"{config_name} accepts only the new name. You set both, so "
                     f"`{key}` is ignored and your `{renamed}` is kept."
                 )
             continue
 
-        advice = TRL_REMOVED_FIELD_ADVICE.get(key)
-        if advice:
+        added = _added_field(config_class, key) if verdict == "unknown" else None
+        if verdict == "retired":
             notify(
-                f"Unsloth: `{key}` is not supported by the installed TRL's "
-                f"{config_name} and will be IGNORED - {advice}."
+                f"Unsloth: `{key}` is not supported by the installed "
+                f"{removal_source(key)}'s {config_name} and will be IGNORED - {detail}."
+            )
+        elif added is not None:
+            version, noop_values = added
+            if isinstance(value, str) and value in noop_values:
+                continue
+            notify(
+                f"Unsloth: `{key}` needs TRL >= {version} for {config_name}, and "
+                f"the installed TRL is older, so `{key} = {value!r}` will be IGNORED. "
+                f"Upgrade TRL to use it."
             )
         else:
             notify(

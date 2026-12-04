@@ -1,81 +1,67 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// Adopting the resident model into the chat runtime store from the Hub. Landing straight on /hub
-// is the one entry point where nothing has applied /api/inference/status yet, and pinning only
-// the checkpoint leaves every other useActiveModelConfig field at its default, which the settings
-// page would pass on as the live config. So adoption applies the whole status, as chat does.
+// Landing straight on /hub is the only entry point where nothing else applies inference status.
 
+import { isTranslationHeldSlot } from "../../../lib/translation-models.ts";
 import { ggufVariantsMatch, modelIdsMatch } from "./model-identity.ts";
 
-/** The parts of the chat runtime store adoption has to look at. */
 export interface ResidentAdoptionState {
   checkpoint: string | null;
-  /** Whether that checkpoint names an external provider's model. */
   checkpointIsExternal: boolean;
   activeGgufVariant: string | null;
-  /** ``modelLoading``: a load this tab started still owns the store. */
+  /** Null once evicted, undefined when not yet known. */
+  residentCheckpoint: string | null | undefined;
   modelLoading: boolean;
-  /** Whether the idle-unload loop will actually free the model. From
-   * ``/openai-auto-switch``; ``/status`` says nothing about it. */
+  /** From `/openai-auto-switch`; `/status` says nothing about it. */
   idleUnloadArmed: boolean;
 }
 
-/** What ``/api/inference/status`` says is resident, already resolved. */
 export interface ResidentStatusFacts {
-  /** ``resolveInferenceCheckpointId(status)``; null when nothing is loaded, and null
-   * for a speech model, which chat cannot adopt. ``speechOnly`` tells the two apart. */
+  /** Null when nothing is loaded and for a speech model; `speechOnly` tells them apart. */
   checkpointId: string | null;
   ggufVariant: string | null;
-  /** The slot holds a speech model rather than being empty. Chat cannot adopt one, but
-   * it is not the idle eviction the rule below is about either: an Audio load took the
-   * slot outright and no stash brings the chat model back. */
+  /** The slot holds a speech model rather than being empty. */
   speechOnly?: boolean;
 }
 
 export interface ResidentAdoptionActions {
-  /** Re-pin ``params.checkpoint`` onto the resident model. */
   setCheckpoint: (checkpointId: string, ggufVariant: string | null) => void;
-  /** Drop a checkpoint the server has genuinely unloaded. Optional, so a caller
-   * that only wants the pinning half can leave it out. */
   clearCheckpoint?: () => void;
-  /**
-   * Apply the rest of the status. Receives the store values from BEFORE ``setCheckpoint`` ran,
-   * which is how applyActiveModelStatusToStore tells a hydration from steady state.
-   */
+  /** Keeps the pick but marks it no longer loaded. */
+  markEvicted?: () => void;
+  /** Receives store values from before `setCheckpoint`, to tell hydration from steady state. */
   applyStatus: (previous: {
     checkpoint: string | null;
     ggufVariant: string | null;
   }) => void;
 }
 
-/**
- * Adopt the resident model reported by ``/api/inference/status``. Returns whether anything was
- * adopted. Never loads or unloads: it only mirrors what the server already has.
- */
+/** Never loads or unloads: only mirrors what the server has. */
 export function adoptResidentModelStatus(
   status: ResidentStatusFacts,
   state: ResidentAdoptionState,
   actions: ResidentAdoptionActions,
 ): boolean {
   const { checkpointId } = status;
-  // An external selection has no local mirror, so the resident GGUF's settings would
-  // describe a model the user is not talking to.
   if (state.checkpointIsExternal) {
     return false;
   }
-  // A load this tab started applies its own status when it settles, and owns the params
-  // meanwhile. Adopting underneath it would fight both.
+  // A load applies its own status when it settles and owns the store meanwhile.
   if (state.modelLoading) {
     return false;
   }
+  // Chat's rule for a slot Translate took: a pick that was loaded is stale, one never loaded loads on send.
+  if (isTranslationHeldSlot(checkpointId, state.checkpoint)) {
+    if (state.checkpoint && state.residentCheckpoint) {
+      actions.clearCheckpoint?.();
+      return true;
+    }
+    actions.markEvicted?.();
+    return false;
+  }
   if (!checkpointId) {
-    // An empty status means one of two things and /status cannot say which. Armed, the idle
-    // loop frees the model but keeps a stash the next request reloads, so clearing would drop
-    // a selection that is coming back. Disarmed, nothing brings it back, and leaving the row
-    // resident seeds the settings editor from a launch config nothing is running.
-    // A speech model is neither: an Audio load took the slot, not the idle loop, and no
-    // stash reloads the chat model. Holding the pick left the Hub calling it Loaded.
+    // Empty status: keep if idle unload is armed (stash reloads); speech models do not count.
     if (state.idleUnloadArmed && !status.speechOnly) {
       return false;
     }
@@ -95,8 +81,7 @@ export function adoptResidentModelStatus(
   if (!alreadyPinned) {
     actions.setCheckpoint(checkpointId, status.ggufVariant);
   }
-  // Unconditional, even when the checkpoint matched: a persisted checkpoint rehydrates
-  // from localStorage without the fields saying how the model was launched.
+  // Unconditional: a rehydrated checkpoint lacks the fields saying how the model was launched.
   actions.applyStatus(previous);
   return true;
 }

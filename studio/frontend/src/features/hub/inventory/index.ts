@@ -15,7 +15,11 @@ export {
   listCachedGguf,
   listCachedModels,
   deleteCachedDataset,
+  DELETABLE_LOCAL_SOURCES,
   deleteCachedModel,
+  deleteLocalModel,
+  deleteUploadedDataset,
+  revealLocalModel,
   fetchDeleteImpact,
   fetchOrphanCompanions,
   invalidateGgufVariantsCache,
@@ -30,6 +34,7 @@ export {
   type BaseModelSource,
   type CompanionAssetInfo,
   type DeleteImpact,
+  type EngramTableDetail,
   type GgufVariantDetail,
   type GgufVariantsResponse,
   type LocalDatasetInfo,
@@ -48,7 +53,6 @@ export {
   localSourceLabel,
   normalizeCapabilities,
   normalizeModelFormat,
-  normalizeRuntime,
 } from "./view-models";
 export {
   epochMillisecondsToSeconds,
@@ -62,6 +66,7 @@ export {
 export {
   dedupeSameSourceHubCacheRows,
   findCompleteHfCacheLocalRow,
+  partialSetFromRows,
 } from "./inventory-dedupe";
 export {
   fetchInventorySource,

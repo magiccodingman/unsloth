@@ -22,6 +22,7 @@ from routes.inference import _validate_native_mtp_drafter
 from routes.inference import _loaded_is_local_model
 from routes.inference import _mtp_draft_for_path
 from routes.inference import _native_gguf_companion_usable
+from routes.inference import _native_mmproj_accept
 from utils.models.model_config import (
     _local_gguf_companion_search_root,
     detect_dflash_file,
@@ -81,6 +82,91 @@ def _write_pair(tmp_path: Path, folder: str | None = None) -> tuple[Path, Path]:
 def test_native_companion_allows_model_directory(tmp_path):
     weight, companion = _write_pair(tmp_path)
     _validate_native_gguf_companion(str(companion), str(weight), "vision companion")
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("root_projector", [False, True])
+def test_projector_discovery_admits_before_reading(tmp_path, monkeypatch, native, root_projector):
+    from utils.models import model_config as mc
+
+    weight = tmp_path / "Qwen3.8-27B-Q4_K_M.gguf"
+    weight.write_bytes(b"\0" * 32)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    outside = assets / "mmproj-Qwen3.8-27B-BF16.gguf"
+    outside.write_bytes(b"\0" * 32)
+    sibling = tmp_path / "mmproj-F16.gguf"
+    if root_projector:
+        sibling.write_bytes(b"\0" * 32)
+
+    reads = []
+    original = mc.read_gguf_general_metadata
+
+    def read(path):
+        reads.append(Path(path).resolve())
+        if native:
+            assert Path(path).resolve() != outside.resolve()
+        return original(path)
+
+    monkeypatch.setattr(mc, "read_gguf_general_metadata", read)
+    config = mc.ModelConfig.from_identifier(
+        str(weight),
+        mmproj_accept = _native_mmproj_accept if native else None,
+    )
+    expected = sibling if native and root_projector else None if native else outside
+    assert config.gguf_mmproj_file == (str(expected.resolve()) if expected else None)
+    assert config.is_vision is (expected is not None)
+    if native:
+        assert outside.resolve() not in reads
+        intent = _resolve_gguf_load_intent(
+            config,
+            LoadRequest(model_path = str(weight)),
+            native_grant_backed = True,
+            chat_template_override = None,
+            extra_args = None,
+            placement = SimpleNamespace(resolved_gpu_ids = None, gpu_ids_are_vulkan_ordinals = False),
+            n_parallel = 1,
+        )
+        assert intent.mmproj_path == config.gguf_mmproj_file
+    else:
+        assert outside.resolve() in reads
+
+
+@pytest.mark.parametrize("directory_link", [False, True])
+def test_native_projector_symlink_rejected_before_header_read(
+    tmp_path, monkeypatch, directory_link
+):
+    from utils.models import model_config as mc
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    weight = model_dir / "model.gguf"
+    weight.write_bytes(b"\0" * 32)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    projector = outside / "mmproj-F16.gguf"
+    projector.write_bytes(b"\0" * 32)
+    try:
+        if directory_link:
+            (model_dir / "assets").symlink_to(outside, target_is_directory = True)
+        else:
+            (model_dir / projector.name).symlink_to(projector)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    original = mc.read_gguf_general_metadata
+
+    def read(path):
+        assert Path(path).resolve() != projector.resolve()
+        return original(path)
+
+    monkeypatch.setattr(mc, "read_gguf_general_metadata", read)
+    assert (
+        mc.detect_mmproj_file(
+            str(weight), accept = lambda candidate: _native_mmproj_accept(candidate, str(weight))
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("folder", ["MTP", "mtp", "MtP"])
@@ -260,8 +346,7 @@ def test_native_companion_none_is_noop():
 
 
 def test_reload_dedup_accepts_native_subdir_fallback(tmp_path, monkeypatch):
-    """A native load whose root drafter was out of bounds launches the MTP/
-    copy, so root-first detection never matches it. Dedup must still hold."""
+    """Out-of-bounds root drafter: native load launches MTP/ copy, so dedup must still hold."""
     quant_dir = tmp_path / "Q4_0"
     quant_dir.mkdir()
     weight = quant_dir / "model.gguf"
@@ -303,8 +388,7 @@ def test_reload_dedup_still_reloads_when_drafter_disappears(tmp_path, monkeypatc
 
 
 def test_reload_dedup_reloads_for_ordinary_load_when_root_drafter_appears(tmp_path, monkeypatch):
-    """The native fallback exception must not swallow a newly added root
-    drafter on an ordinary local load, which can reach it."""
+    """Native fallback must not swallow a newly added root drafter on an ordinary local load."""
     quant_dir = tmp_path / "Q4_0"
     quant_dir.mkdir()
     weight = quant_dir / "model.gguf"
@@ -320,7 +404,6 @@ def test_reload_dedup_reloads_for_ordinary_load_when_root_drafter_appears(tmp_pa
     backend._mtp_draft_path = str(companion)
 
     request = LoadRequest(model_path = str(weight))
-    # No root drafter yet: both routes dedupe.
     assert _request_matches_loaded_settings(request, backend, None, native_grant_backed = True)
     assert _request_matches_loaded_settings(request, backend, None, native_grant_backed = False)
 
@@ -332,8 +415,7 @@ def test_reload_dedup_reloads_for_ordinary_load_when_root_drafter_appears(tmp_pa
 
 
 def test_reload_dedup_native_load_with_no_admissible_drafter(tmp_path, monkeypatch):
-    """Root drafter out of the grant and no MTP/ copy: the load stores no
-    drafter, so dedup must compare against None rather than the root file."""
+    """Root drafter outside the grant and no MTP/ copy: dedup must compare against None."""
     quant_dir = tmp_path / "Q4_0"
     quant_dir.mkdir()
     weight = quant_dir / "model.gguf"
@@ -384,12 +466,10 @@ def test_native_mtp_drafter_accepts_regular_shard_set(tmp_path):
 
 
 def test_status_provenance_survives_deleted_model_directory(tmp_path, monkeypatch):
-    """Provenance is a load-time fact: a directory removed underneath a running
-    server must not turn a local model into a remote one."""
+    """Provenance is fixed at load time, so a deleted model directory still counts as local."""
     monkeypatch.setattr(LlamaCppBackend, "_kill_orphaned_servers", staticmethod(lambda: 0))
     backend = LlamaCppBackend()
     backend._is_local_model = True
-    # "outputs/gemma" no longer exists, so is_local_path would call it a repo id.
     assert _loaded_is_local_model(backend, False, "outputs/gemma")
 
     stale = LlamaCppBackend()
@@ -398,8 +478,7 @@ def test_status_provenance_survives_deleted_model_directory(tmp_path, monkeypatc
 
 
 def test_native_load_skips_rejected_mtp_candidate_for_next_one(tmp_path):
-    """MTP/ can hold several compatible copies. If the size-preferred one is
-    out of the grant, the next must be tried instead of disabling MTP."""
+    """MTP/ may hold several copies; a rejected one must fall through to the next."""
     quant_dir = tmp_path / "Q4_0"
     quant_dir.mkdir()
     weight = quant_dir / "model.gguf"
@@ -409,16 +488,15 @@ def test_native_load_skips_rejected_mtp_candidate_for_next_one(tmp_path):
     companion_dir = tmp_path / "MTP"
     companion_dir.mkdir()
     try:
-        (companion_dir / "mtp-model-Q4_0.gguf").symlink_to(outside)
+        (companion_dir / "mtp-model-Q8_0.gguf").symlink_to(outside)
     except OSError as exc:
         pytest.skip(f"symlinks unavailable: {exc}")
-    larger = companion_dir / "mtp-model-Q8_0.gguf"
+    larger = companion_dir / "mtp-model-Q8_0-00001-of-00001.gguf"
     larger.write_bytes(b"d" * 5000)
 
     def _usable(candidate: str) -> bool:
         return _native_gguf_companion_usable(candidate, str(weight), mtp_search_root = str(tmp_path))
 
-    # Preferred by size, but it resolves out of the permitted directory.
     assert not _usable(detect_mtp_file(str(weight), str(tmp_path), skip_root = True))
     assert detect_mtp_file(str(weight), str(tmp_path), skip_root = True, accept = _usable) == str(
         larger.resolve()

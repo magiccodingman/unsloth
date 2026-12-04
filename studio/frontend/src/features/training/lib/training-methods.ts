@@ -37,13 +37,6 @@ export function getTrainingMethodLabel(
   return TRAINING_METHOD_LABELS.full;
 }
 
-export function isTrainingMethodSupportedOnDevice(
-  trainingMethod: TrainingMethod,
-  deviceType?: string,
-): boolean {
-  return deviceType !== "mac" || trainingMethod !== "cpt";
-}
-
 export function isTrainingModelTypeSupportedOnDevice(
   modelType: ModelType | null,
   deviceType?: string,
@@ -63,11 +56,7 @@ export function isTrainingLoraVariantSupportedOnDevice(
     trainingMethod === "qlora" ||
     trainingMethod === "lora" ||
     trainingMethod === "cpt";
-  return (
-    deviceType !== "mac" ||
-    !usesAdapter ||
-    (loraVariant !== "loftq" && loraVariant !== "dora")
-  );
+  return deviceType !== "mac" || !usesAdapter || loraVariant !== "loftq";
 }
 
 export function parseBackendTrainingMethod(

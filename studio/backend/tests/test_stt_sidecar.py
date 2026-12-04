@@ -35,6 +35,60 @@ from core.inference.stt_sidecar import (
     validate_remote_model,
 )
 
+
+def _shared_setup_1(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
+
+
+def _shared_setup_2(monkeypatch):
+    monkeypatch.setattr(
+        stt_sidecar_module,
+        "_find_complete_cached_snapshot",
+        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
+    )
+
+
+def _shared_setup_3(monkeypatch):
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
+
+    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
+    return sidecar
+
+
+def _shared_setup_4(workers):
+    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
+    sidecar.load("small")
+    sidecar.unload()
+
+    assert workers[0].closes == 1
+    return sidecar
+
+
+def _shared_setup_5(sidecar, workers):
+    with pytest.raises(SttLoadCancelledError):
+        sidecar.load("small")
+
+    assert len(workers) == 1
+
+
+def _shared_setup_6(sidecar, workers):
+    with pytest.raises(SttModelBusyError, match = "did not exit"):
+        sidecar.load("small")
+
+    assert len(workers) == 1
+
+
+@pytest.fixture(autouse = True)
+def _neutral_audio_device_env(monkeypatch):
+    """Placement is asserted with UNSLOTH_AUDIO_DEVICE unset, or a host that sets it fails these."""
+    monkeypatch.delenv("UNSLOTH_AUDIO_DEVICE", raising = False)
+
+
 _REAL_DECODE_AUDIO_BOUNDED = stt_sidecar_module._decode_audio_bounded
 _REAL_ENSURE_STT_AVAILABLE = stt_sidecar_module.ensure_stt_available
 _REAL_SNAPSHOT_IS_COMPLETE = stt_sidecar_module._snapshot_is_complete
@@ -59,12 +113,9 @@ def stub_audio_decoder(monkeypatch):
         "_find_complete_cached_snapshot",
         lambda _model: Path("/cached/model"),
     )
-    # The stubbed snapshot path holds no files; snapshot-integrity tests
-    # restore the real check.
+    # The stubbed snapshot holds no files.
     monkeypatch.setattr(stt_sidecar_module, "_snapshot_is_complete", lambda _snapshot: True)
-    # transcribe() gates on the runtime up front; treat it as present so these
-    # orchestration tests run without PyTorch/Transformers/PyAV installed.
-    # The runtime-specific tests restore the real check.
+    # transcribe() gates on the runtime up front; treat it as present.
     monkeypatch.setattr(stt_sidecar_module, "ensure_stt_available", lambda: None)
 
 
@@ -309,6 +360,37 @@ def test_english_only_model_rejects_non_english_before_decode(monkeypatch, tmp_p
         )
 
 
+def test_translation_asks_whisper_for_its_translate_task(monkeypatch):
+    sidecar = WhisperSttSidecar()
+    infer = _CaptureInference()
+    monkeypatch.setattr(sidecar, "_transcribe_decoded", infer)
+
+    sidecar.transcribe(b"encoded audio", task = "translate")
+
+    assert infer.generate_kwargs["task"] == "translate"
+    assert "language" not in infer.generate_kwargs
+
+
+def test_english_only_model_refuses_to_translate_before_decode(monkeypatch, tmp_path):
+    # Its generation config pins the transcribe task, so the request would quietly transcribe.
+    (tmp_path / "config.json").write_text('{"model_type": "whisper"}')
+    (tmp_path / "generation_config.json").write_text('{"is_multilingual": false}')
+    sidecar = WhisperSttSidecar()
+    monkeypatch.setattr(
+        stt_sidecar_module,
+        "_find_complete_cached_snapshot",
+        lambda _model: tmp_path,
+    )
+    monkeypatch.setattr(
+        stt_sidecar_module,
+        "_decode_audio_bounded",
+        lambda *_: pytest.fail("an English-only translation must be refused before decode"),
+    )
+
+    with pytest.raises(SttLanguageError, match = "cannot translate"):
+        sidecar.transcribe(b"encoded audio", model = "owner/whisper-small.en", task = "translate")
+
+
 def test_english_only_model_omits_forbidden_generation_controls(monkeypatch):
     calls = []
 
@@ -322,7 +404,7 @@ def test_english_only_model_omits_forbidden_generation_controls(monkeypatch):
             _cancel_event = None,
         ):
             calls.append(generate_kwargs)
-            return "hello"
+            return "hello", 160
 
     sidecar = WhisperSttSidecar()
     monkeypatch.setattr(sidecar, "load", lambda _model: FakeWorker())
@@ -340,6 +422,141 @@ def test_english_only_model_omits_forbidden_generation_controls(monkeypatch):
 
     assert text == "hello"
     assert calls == [{"condition_on_prev_tokens": False, "num_beams": 1}]
+
+
+def test_long_audio_uses_a_quiet_boundary_without_merging_repeated_text(monkeypatch):
+    lengths = []
+    calls = []
+
+    class FakeWorker:
+        generation_config = SimpleNamespace(is_multilingual = True)
+
+        def transcribe_window(
+            self,
+            pcm,
+            generate_kwargs,
+            _cancel_event = None,
+        ):
+            window = np.frombuffer(pcm, dtype = np.float32)
+            lengths.append(len(window))
+            calls.append(generate_kwargs)
+            text = (
+                "turn left right now" if len(calls) == 1 else "turn left right now after the pause"
+            )
+            return text, len(window)
+
+    sidecar = WhisperSttSidecar()
+    monkeypatch.setattr(sidecar, "load", lambda _model: FakeWorker())
+    audio = np.ones(50 * 16000, dtype = np.float32)
+    audio[1::2] = -1
+    audio += 0.04
+    hum = 0.04 * np.sin(2 * np.pi * 60 * np.arange(len(audio)) / 16000)
+    audio += hum
+    audio[28 * 16000 : 28 * 16000 + 3200] = 0.04 + hum[28 * 16000 : 28 * 16000 + 3200]
+
+    text = sidecar._transcribe_decoded("small", audio, {"num_beams": 5})
+
+    assert text == "turn left right now turn left right now after the pause"
+    assert lengths == [448800, 351200]
+    assert calls == [{"num_beams": 5}, {"num_beams": 5}]
+
+
+def test_quiet_boundary_handles_a_long_pause_before_resumed_speech():
+    audio = np.ones(50 * 16000, dtype = np.float32)
+    audio[1::2] = -1
+    audio[27 * 16000 : 29 * 16000] = 0
+
+    assert stt_sidecar_module._stt_quiet_window_end(audio, 0, 30 * 16000) == 432800
+
+
+def test_quiet_boundary_rejects_lower_energy_speech():
+    audio = np.ones(50 * 16000, dtype = np.float32)
+    audio[1::2] = -1
+    audio[28 * 16000 : 28 * 16000 + 3200] *= 0.4
+
+    assert stt_sidecar_module._stt_quiet_window_end(audio, 0, 30 * 16000) is None
+
+
+def test_long_audio_without_a_quiet_boundary_uses_timestamp_seek(monkeypatch):
+    starts = []
+    calls = []
+
+    class FakeWorker:
+        generation_config = SimpleNamespace(is_multilingual = True)
+
+        def transcribe_window(
+            self,
+            pcm,
+            generate_kwargs,
+            _cancel_event = None,
+        ):
+            window = np.frombuffer(pcm, dtype = np.float32)
+            starts.append(int(window[0]))
+            calls.append(generate_kwargs)
+            consumed = 454400 if len(calls) == 1 else len(window)
+            return f"part {len(calls)}", consumed
+
+    sidecar = WhisperSttSidecar()
+    monkeypatch.setattr(sidecar, "load", lambda _model: FakeWorker())
+
+    text = sidecar._transcribe_decoded(
+        "small", np.arange(50 * 16000, dtype = np.float32), {"num_beams": 5}
+    )
+
+    assert text == "part 1 part 2"
+    assert starts == [0, 454400]
+    assert calls == [{"num_beams": 5, "return_timestamps": True}, {"num_beams": 5}]
+
+
+def test_short_timestamp_seek_resumes_at_the_last_finished_segment(monkeypatch):
+    starts = []
+
+    class FakeWorker:
+        generation_config = SimpleNamespace(is_multilingual = True)
+
+        def transcribe_window(
+            self,
+            pcm,
+            _generate_kwargs,
+            _cancel_event = None,
+        ):
+            window = np.frombuffer(pcm, dtype = np.float32)
+            starts.append(int(window[0]))
+            return "part", 8000 if len(starts) == 1 else len(window)
+
+    sidecar = WhisperSttSidecar()
+    monkeypatch.setattr(sidecar, "load", lambda _model: FakeWorker())
+
+    sidecar._transcribe_decoded("small", np.arange(round(30.5 * 16000), dtype = np.float32), {})
+
+    assert starts == [0, 8000]
+
+
+def test_long_audio_without_timestamp_metadata_keeps_fixed_windows(monkeypatch):
+    lengths = []
+    calls = []
+
+    class FakeWorker:
+        generation_config = SimpleNamespace(is_multilingual = True, supports_timestamps = False)
+
+        def transcribe_window(
+            self,
+            pcm,
+            generate_kwargs,
+            _cancel_event = None,
+        ):
+            window = np.frombuffer(pcm, dtype = np.float32)
+            lengths.append(len(window))
+            calls.append(generate_kwargs)
+            return "part", len(window)
+
+    sidecar = WhisperSttSidecar()
+    monkeypatch.setattr(sidecar, "load", lambda _model: FakeWorker())
+
+    sidecar._transcribe_decoded("owner/custom-whisper", np.ones(50 * 16000, dtype = np.float32), {})
+
+    assert lengths == [30 * 16000, 20 * 16000]
+    assert calls == [{}, {}]
 
 
 def test_unknown_language_is_rejected_before_decode_or_model_load(monkeypatch):
@@ -369,8 +586,6 @@ def test_unknown_language_is_not_reported_as_bad_audio(monkeypatch):
 def test_transcription_result_keeps_requested_model_id_during_switch(monkeypatch):
     sidecar = WhisperSttSidecar()
 
-    # Simulate another request changing the mutable resident-model state after
-    # this request pinned its own model id.
     infer = _CaptureInference(mutate = lambda: setattr(sidecar, "_model_id", "large-v3"))
     monkeypatch.setattr(sidecar, "_transcribe_decoded", infer)
 
@@ -475,16 +690,12 @@ def _install_fake_worker(monkeypatch, start = None):
 
 
 def test_load_hands_the_cached_snapshot_to_the_worker_process(monkeypatch):
-    # The model never enters this process: an accelerator context taken here is
-    # never given back, which is the whole reason the engine is out of process.
+    # An accelerator context taken here is never given back, so the model loads out of process.
     _install_fake_torch(monkeypatch)
     started = _install_fake_worker(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
-
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
+    sidecar = _shared_setup_3(monkeypatch)
     sidecar.load("small")
 
-    # str(Path(...)), so the separator is the platform's.
     assert started == [(str(Path("/cached/model")), "cpu", "float32")]
     assert sidecar.loaded_model == "small"
 
@@ -493,7 +704,9 @@ def test_load_sends_the_dtype_by_name_so_torch_stays_out_of_the_command(monkeypa
     fake_torch = _install_fake_torch(monkeypatch)
     fake_torch.float16 = "torch.float16"
     started = _install_fake_worker(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cuda", fake_torch.float16))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cuda", fake_torch.float16)
+    )
 
     WhisperSttSidecar(keep_alive_seconds = 0).load("small")
 
@@ -503,9 +716,7 @@ def test_load_sends_the_dtype_by_name_so_torch_stays_out_of_the_command(monkeypa
 def test_a_worker_that_died_is_not_resident_and_is_replaced_on_the_next_load(monkeypatch):
     _install_fake_torch(monkeypatch)
     started = _install_fake_worker(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
-
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
+    sidecar = _shared_setup_3(monkeypatch)
     worker = sidecar.load("small")
     worker.alive = False
 
@@ -522,9 +733,7 @@ def test_unload_stops_the_worker_process(monkeypatch):
     # empty_cache cannot return the context; ending the process is what does.
     _install_fake_torch(monkeypatch)
     _install_fake_worker(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
-
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
+    sidecar = _shared_setup_3(monkeypatch)
     worker = sidecar.load("small")
     sidecar.unload()
 
@@ -533,11 +742,8 @@ def test_unload_stops_the_worker_process(monkeypatch):
 
 
 def test_a_worker_rejected_by_a_late_cancel_is_stopped_rather_than_leaked(monkeypatch):
-    # cancel_pending_load() does not wait for the model lock, so it can land after
-    # start() came back with a live child. Nothing installed that child, and dropping
-    # the handle does not end the process holding the context training waits for.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # cancel_pending_load() skips the model lock, so it can land after start() returns a child.
+    _shared_setup_1(monkeypatch)
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
     workers = []
 
@@ -555,7 +761,6 @@ def test_a_worker_rejected_by_a_late_cancel_is_stopped_rather_than_leaked(monkey
             _dtype_name,
             _cancel_event = None,
         ):
-            # The load succeeded; the cancel arrives a moment later.
             self.device = device
             assert sidecar.cancel_pending_load() is True
 
@@ -569,21 +774,15 @@ def test_a_worker_rejected_by_a_late_cancel_is_stopped_rather_than_leaked(monkey
         "core.inference.stt_transformers_worker.WhisperWorker", LateCancelWorker, raising = True
     )
 
-    with pytest.raises(SttLoadCancelledError):
-        sidecar.load("small")
-
-    assert len(workers) == 1
+    _shared_setup_5(sidecar, workers)
     assert workers[0].closed is True
     assert sidecar.loaded_model is None
     assert sidecar.is_loading() is False
 
 
 def test_a_late_cancelled_worker_that_outlived_the_kill_stays_resident(monkeypatch):
-    # The same late cancel, against a child that answers False: it survived terminate
-    # and kill and still holds its accelerator memory, so reporting nothing resident
-    # would let training be admitted against memory that is not free.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # A child that survived terminate and kill still holds its memory, so it stays resident.
+    _shared_setup_1(monkeypatch)
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
     workers = []
 
@@ -617,12 +816,7 @@ def test_a_late_cancelled_worker_that_outlived_the_kill_stays_resident(monkeypat
         raising = True,
     )
 
-    with pytest.raises(SttLoadCancelledError):
-        sidecar.load("small")
-
-    assert len(workers) == 1
-    # Once. A second terminate-and-kill round on the way out would only spend
-    # another wait on a child that just proved it does not answer them.
+    _shared_setup_5(sidecar, workers)
     assert workers[0].closes == 1
     assert sidecar.loaded_model == "small"
     assert sidecar.device == "cpu"
@@ -663,27 +857,18 @@ def _install_unkillable_worker(monkeypatch):
 
 
 def test_a_worker_that_outlived_the_kill_stays_resident_rather_than_reported_unloaded(monkeypatch):
-    # close() answers False for a child wedged in a driver call that outlives SIGKILL. It
-    # still holds its memory, so reporting the model unloaded would let training be
-    # admitted against memory that is not free.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # close() answers False for a child wedged past SIGKILL; it still holds its memory.
+    _shared_setup_1(monkeypatch)
     workers = _install_unkillable_worker(monkeypatch)
 
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
-    sidecar.load("small")
-    sidecar.unload()
-
-    assert workers[0].closes == 1
+    sidecar = _shared_setup_4(workers)
     assert sidecar.loaded_model == "small"
     assert sidecar.device == "cpu"
 
 
 def test_a_new_load_is_refused_while_the_previous_worker_still_holds_its_memory(monkeypatch):
-    # Starting a second child over one that never exited doubles the memory the
-    # first was unloaded to release, so refuse and let the caller retry.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # Refuse a second child while the first never exited; it doubles the memory being freed.
+    _shared_setup_1(monkeypatch)
     workers = _install_unkillable_worker(monkeypatch)
 
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
@@ -698,32 +883,23 @@ def test_a_new_load_is_refused_while_the_previous_worker_still_holds_its_memory(
 
 
 def test_a_surviving_worker_is_not_handed_to_the_next_dictation(monkeypatch):
-    # It is held for its memory, not for its answers: it already had its shutdown, a
-    # terminate and a kill, so handing it to a transcription costs the caller the whole
-    # command timeout under the model lock. Refuse, and let the retry kill it again.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # The survivor answers nothing; handing it on costs the full timeout under the lock.
+    _shared_setup_1(monkeypatch)
     workers = _install_unkillable_worker(monkeypatch)
 
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
     sidecar.load("small")
     sidecar.unload()
 
-    with pytest.raises(SttModelBusyError, match = "did not exit"):
-        sidecar.load("small")
-
-    assert len(workers) == 1
+    _shared_setup_6(sidecar, workers)
     assert sidecar.loaded_model == "small"
 
 
 def test_a_worker_wedged_by_a_cancelled_transcription_is_not_handed_to_the_next_dictation(
     monkeypatch,
 ):
-    # A cancel that outruns the grace closes the worker from inside the handle, so
-    # close() answers False to nobody and the sidecar never learns the child outlived
-    # both signals. Handing it on spends the whole command timeout under the model lock.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # A cancel past the grace closes from inside the handle, so close()'s False reaches nobody.
+    _shared_setup_1(monkeypatch)
     workers = []
 
     class WedgedByCancelWorker:
@@ -751,8 +927,6 @@ def test_a_worker_wedged_by_a_cancelled_transcription_is_not_handed_to_the_next_
             _generate_kwargs,
             _cancel_event = None,
         ):
-            # What _await does once the cancel grace expires: close() terminates and
-            # kills, the child answers neither, and the cancel is raised over its False.
             self.survived_kill = True
             raise stt_sidecar_module.SttTranscriptionCancelledError("Transcription cancelled.")
 
@@ -770,26 +944,17 @@ def test_a_worker_wedged_by_a_cancelled_transcription_is_not_handed_to_the_next_
     with pytest.raises(stt_sidecar_module.SttTranscriptionCancelledError):
         sidecar.transcribe(b"audio", "small", cancel_event = cancel_event)
 
-    with pytest.raises(SttModelBusyError, match = "did not exit"):
-        sidecar.load("small")
-
-    assert len(workers) == 1
-    # Still accounted for: it holds its memory until the kill finally takes.
+    _shared_setup_6(sidecar, workers)
     assert sidecar.loaded_model == "small"
 
 
 def _install_worker_that_survives_its_own_start(monkeypatch, error):
-    """A worker whose start() fails over a child that outlived its own kill.
-
-    start() ends its child on every failure, so a handle still reporting a live
-    process is one holding memory nothing else knows about.
-    """
+    """If start() fails but the child survives kill, keep the handle: that process still holds memory."""
     workers = []
 
     class SurvivingStartWorker:
         def __init__(self) -> None:
             self.generation_config = SimpleNamespace(is_multilingual = None)
-            # start() never got as far as naming the device it loaded on.
             self.device = None
             workers.append(self)
 
@@ -817,51 +982,39 @@ def _install_worker_that_survives_its_own_start(monkeypatch, error):
 
 
 def test_a_child_that_outlived_the_kill_inside_start_stays_accounted(monkeypatch):
-    # The cancel lands while the child is inside from_pretrained, which never reads it,
-    # so the load kills the child on the way out and the child outlives it. Nothing
-    # installed that handle and it is the only one on the process: dropping it reports
-    # nothing resident while the context is taken, admitting training against it.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # The cancel lands inside from_pretrained; the child outlives the load and must stay tracked.
+    _shared_setup_1(monkeypatch)
     workers = _install_worker_that_survives_its_own_start(
         monkeypatch, SttLoadCancelledError("STT model loading was cancelled so training can start.")
     )
 
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
-    with pytest.raises(SttLoadCancelledError):
-        sidecar.load("small")
-
-    assert len(workers) == 1
+    _shared_setup_5(sidecar, workers)
     assert sidecar.loaded_model == "small"
-    # The child never named a device, so the one the attempt was made on stands in.
     assert sidecar.device == "cpu"
     assert sidecar.is_loading() is False
 
 
 def test_a_load_whose_child_outlived_the_kill_is_not_retried_onto_a_second_child(monkeypatch):
-    # The accelerator attempt failed leaving a live child, so the CPU retry would
-    # put a second child beside it and, installing that one, forget the first.
+    # A live child left by a failed accelerator load must not get a second child beside it.
     _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cuda", "float16"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cuda", "float16")
+    )
     workers = _install_worker_that_survives_its_own_start(
         monkeypatch, RuntimeError("the dictation worker stopped responding")
     )
 
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
-    with pytest.raises(SttModelBusyError, match = "did not exit"):
-        sidecar.load("small")
-
-    assert len(workers) == 1
+    _shared_setup_6(sidecar, workers)
     assert sidecar.loaded_model == "small"
     assert sidecar.device == "cuda"
     assert sidecar.is_loading() is False
 
 
 def test_an_idle_unload_retries_a_worker_that_outlived_the_kill(monkeypatch):
-    # Keeping the survivor resident must not strand it: the idle timer is rearmed
-    # so the release is tried again once the child finally goes.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # The idle timer is rearmed for a surviving child, so release is retried once it exits.
+    _shared_setup_1(monkeypatch)
     monkeypatch.setattr(stt_sidecar_module.threading, "Timer", _FakeTimer)
     workers = _install_unkillable_worker(monkeypatch)
 
@@ -914,10 +1067,8 @@ def _closed(worker):
 
 
 def test_a_worker_whose_liveness_cannot_be_read_stays_resident(monkeypatch):
-    # An unanswerable probe is not evidence that the context was released, so reporting
-    # nothing resident would let training be admitted against memory still held.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # An unanswerable liveness probe is not proof of release, so the worker stays resident.
+    _shared_setup_1(monkeypatch)
 
     def unreadable(_worker):
         raise OSError("the process handle cannot be inspected")
@@ -933,30 +1084,22 @@ def test_a_worker_whose_liveness_cannot_be_read_stays_resident(monkeypatch):
 
 
 def test_a_close_that_raises_is_a_failed_release(monkeypatch):
-    # close() raising out of join/terminate/kill confirms nothing dead, so discarding
-    # the only handle would advertise memory the child is still holding as free.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # A raising close() proves nothing dead, so discarding the only handle hides held memory.
+    _shared_setup_1(monkeypatch)
 
     def raising(_worker):
         raise OSError("the worker could not be joined")
 
     workers = _install_worker(monkeypatch, is_alive = lambda worker: True, close = raising)
 
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
-    sidecar.load("small")
-    sidecar.unload()
-
-    assert workers[0].closes == 1
+    sidecar = _shared_setup_4(workers)
     assert sidecar.loaded_model == "small"
     assert sidecar.device == "cpu"
 
 
 def test_a_close_that_raises_over_a_child_already_gone_still_releases(monkeypatch):
-    # The other direction: bookkeeping that raised over a confirmed dead child
-    # holds no memory, and keeping it would refuse every later load.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # A raise over a dead child holds no memory, and keeping it would refuse every later load.
+    _shared_setup_1(monkeypatch)
 
     def raising_after_death(worker):
         worker.alive = False
@@ -966,21 +1109,14 @@ def test_a_close_that_raises_over_a_child_already_gone_still_releases(monkeypatc
         monkeypatch, is_alive = lambda worker: worker.alive, close = raising_after_death
     )
 
-    sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
-    sidecar.load("small")
-    sidecar.unload()
-
-    assert workers[0].closes == 1
+    sidecar = _shared_setup_4(workers)
     assert sidecar.loaded_model is None
     assert sidecar.device is None
 
 
 def test_a_worker_being_reaped_stays_visible_to_training_admission(monkeypatch):
-    # loaded_model and summarize_resident_stt() read the fields without the model
-    # lock, so clearing them before the reap would report nothing resident for the
-    # whole close, and training would start into the child's accelerator memory.
-    _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    # Readers skip the model lock, so the fields stay set until the reap confirms the child is dead.
+    _shared_setup_1(monkeypatch)
     release = threading.Event()
 
     def slow_close(worker):
@@ -997,7 +1133,7 @@ def test_a_worker_being_reaped_stays_visible_to_training_admission(monkeypatch):
     unloading = threading.Thread(target = sidecar.unload, daemon = True)
     unloading.start()
     try:
-        time.sleep(0.2)  # inside the close
+        time.sleep(0.2)
         seen["model"] = sidecar.loaded_model
         seen["device"] = sidecar.device
     finally:
@@ -1006,19 +1142,18 @@ def test_a_worker_being_reaped_stays_visible_to_training_admission(monkeypatch):
 
     assert seen["model"] == "small", "the reaping worker read as gone; training would miss its VRAM"
     assert seen["device"] == "cpu"
-    # Only once the child is confirmed dead does it read as unloaded.
     assert sidecar.loaded_model is None
     assert sidecar.device is None
 
 
 def test_a_host_that_cannot_spawn_keeps_dictation_in_process_on_cpu(monkeypatch):
-    # Moving the engine out of process may not take dictation away from a host that
-    # cannot create a child. The accelerator attempt goes through the usual CPU retry
-    # first, so nobody is downgraded before that has run.
+    # A host that cannot spawn keeps dictation, but only after the usual CPU retry.
     import core.inference.stt_transformers_worker as worker_module
 
     _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cuda", "float16"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cuda", "float16")
+    )
     spawned = []
     loaded = []
 
@@ -1049,7 +1184,6 @@ def test_a_host_that_cannot_spawn_keeps_dictation_in_process_on_cpu(monkeypatch)
     engine = sidecar.load("small")
 
     assert spawned == ["cuda", "cpu"]
-    # In process only after both spawns failed, and only ever on the CPU.
     assert loaded == [(str(Path("/cached/model")), "cpu", "float32")]
     assert sidecar.device == "cpu"
     assert sidecar.loaded_model == "small"
@@ -1080,11 +1214,12 @@ def test_load_reports_model_hub_cache_miss(monkeypatch):
     _install_fake_torch(monkeypatch)
 
     def missing(*_args, **_kwargs):
-        # What the worker reports for a cache miss it hit inside from_pretrained.
         raise SttModelNotDownloadedError("The dictation model is not downloaded.")
 
     _install_fake_worker(monkeypatch, start = missing)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
 
     with pytest.raises(SttModelNotDownloadedError, match = "large-v3"):
         WhisperSttSidecar(keep_alive_seconds = 0).load("large-v3")
@@ -1109,7 +1244,7 @@ def test_unavailable_runtime_is_rejected_before_audio_decode(monkeypatch):
 def test_missing_model_is_rejected_before_audio_decode(monkeypatch):
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
 
-    def missing(_model_id):
+    def missing(_model_id, use_resident = True):
         raise SttModelNotDownloadedError("not downloaded")
 
     def should_not_decode(_audio):
@@ -1129,7 +1264,7 @@ def test_missing_model_switch_keeps_resident_model(monkeypatch):
     sidecar._model_id = "small"
     sidecar._device = "cpu"
 
-    def missing(_model_id):
+    def missing(_model_id, use_resident = True):
         raise SttModelNotDownloadedError("not downloaded")
 
     monkeypatch.setattr(sidecar, "_ensure_model_downloaded", missing, raising = False)
@@ -1184,7 +1319,9 @@ def test_loaded_model_stays_warm_until_idle_timer_fires(monkeypatch):
     monkeypatch.setattr(stt_sidecar_module, "ensure_stt_available", lambda: None)
     monkeypatch.setattr(stt_sidecar_module.threading, "Timer", make_timer)
     monkeypatch.setattr(sidecar, "_build_model", lambda *_args: (object(), object()))
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
 
     sidecar.load("small")
 
@@ -1210,7 +1347,9 @@ def test_reusing_loaded_model_refreshes_idle_timer(monkeypatch):
     monkeypatch.setattr(stt_sidecar_module, "ensure_stt_available", lambda: None)
     monkeypatch.setattr(stt_sidecar_module.threading, "Timer", make_timer)
     monkeypatch.setattr(sidecar, "_build_model", lambda *_args: (object(), object()))
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
 
     sidecar.load("small")
     first = timers[-1]
@@ -1316,7 +1455,9 @@ def test_accelerator_load_failure_retries_on_cpu(monkeypatch):
             raise RuntimeError("accelerator allocation failed")
         return object(), object()
 
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cuda", "float16"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cuda", "float16")
+    )
     monkeypatch.setattr(sidecar, "_build_model", build)
 
     sidecar.load("small")
@@ -1326,13 +1467,7 @@ def test_accelerator_load_failure_retries_on_cpu(monkeypatch):
 
 
 def test_pending_load_can_be_cancelled_without_waiting_for_model_lock(monkeypatch):
-    # The bound that carries the contract is the CANCEL thread's: it must come back while the
-    # build still holds the model lock, so two seconds against an indefinite wait is the whole
-    # question. The other waits below are liveness only -- they say "this must happen", and the
-    # assertion after each is what fails if it does not. Two seconds there was a budget on
-    # runner speed instead: after the build is released the load thread still has to be
-    # scheduled and run the cancel path's two full gc.collect()s, which a loaded two-core CI
-    # runner did not finish inside it.
+    # Only the cancel thread's 2s bound is the contract; 30s waits are liveness backstops.
     settle = 30.0
     _install_fake_torch(monkeypatch)
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
@@ -1352,7 +1487,9 @@ def test_pending_load_can_be_cancelled_without_waiting_for_model_lock(monkeypatc
             errors.append(exc)
 
     monkeypatch.setattr(stt_sidecar_module, "ensure_stt_available", lambda: None)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("cpu", "float32"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("cpu", "float32")
+    )
     monkeypatch.setattr(sidecar, "_build_model", build)
 
     load_thread = threading.Thread(target = run_load)
@@ -1429,6 +1566,46 @@ def test_bounded_decoder_rejects_malformed_audio(audio):
         _REAL_DECODE_AUDIO_BOUNDED(audio)
 
 
+def _mp3(av, rate, seconds):
+    tone = (
+        (0.3 * np.sin(np.arange(int(rate * seconds)) * 0.06) * 32767)
+        .astype(np.int16)
+        .reshape(1, -1)
+    )
+    buf = io.BytesIO()
+    with av.open(buf, mode = "w", format = "mp3") as out:
+        stream = out.add_stream("libmp3lame", rate = rate, layout = "mono")
+        for start in range(0, tone.shape[1], 882):
+            frame = av.AudioFrame.from_ndarray(
+                np.ascontiguousarray(tone[:, start : start + 882]), format = "s16", layout = "mono"
+            )
+            frame.sample_rate, frame.pts = rate, start
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode(None):
+            out.mux(packet)
+    return buf.getvalue()
+
+
+def test_a_damaged_frame_does_not_drop_the_rest_of_the_audio():
+    av = pytest.importorskip("av")
+    audio = bytearray(_mp3(av, 44100, 20))
+    middle = len(audio) // 2
+    audio[middle : middle + 2048] = bytes(range(256)) * 8
+
+    decoded = _REAL_DECODE_AUDIO_BOUNDED(bytes(audio))
+
+    assert len(decoded) / 16000 > 19
+
+
+def test_a_stream_that_cannot_continue_keeps_the_audio_before_it():
+    av = pytest.importorskip("av")
+
+    decoded = _REAL_DECODE_AUDIO_BOUNDED(_mp3(av, 44100, 10) + _mp3(av, 22050, 10))
+
+    assert len(decoded) / 16000 > 9.5
+
+
 def test_bounded_decoder_rejects_container_without_audio_stream(monkeypatch):
     class FakeFFmpegError(Exception):
         pass
@@ -1482,11 +1659,6 @@ def test_unload_releases_model_and_device():
     assert sidecar.device is None
 
 
-# ---------------------------------------------------------------------------
-# Snapshot download tracking
-# ---------------------------------------------------------------------------
-
-
 def _write_complete_snapshot(snapshot: Path, *, model_type: str = "whisper") -> None:
     snapshot.mkdir(parents = True, exist_ok = True)
     (snapshot / "config.json").write_text(json.dumps({"model_type": model_type}))
@@ -1508,11 +1680,7 @@ def test_sha_snapshot_without_main_ref_survives_restart_and_cache_relocation(mon
     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(studio_home))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setattr(stt_sidecar_module, "_snapshot_is_complete", _REAL_SNAPSHOT_IS_COMPLETE)
-    monkeypatch.setattr(
-        stt_sidecar_module,
-        "_find_complete_cached_snapshot",
-        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
-    )
+    _shared_setup_2(monkeypatch)
 
     first = first_cache / "models--openai--whisper-tiny.en" / "snapshots" / revision
     _write_complete_snapshot(first)
@@ -1530,11 +1698,7 @@ def test_corrupt_or_escaping_revision_record_is_ignored(monkeypatch, tmp_path):
     repo = "openai/whisper-tiny.en"
     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
-    monkeypatch.setattr(
-        stt_sidecar_module,
-        "_find_complete_cached_snapshot",
-        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
-    )
+    _shared_setup_2(monkeypatch)
     record = stt_sidecar_module._revision_record_path(repo)
     record.parent.mkdir(parents = True)
     record.write_text(json.dumps({"version": 1, "repo": repo, "revision": "../../outside"}))
@@ -1630,9 +1794,7 @@ def test_snapshot_selection_rejects_pickle_only_weights():
 
 
 def test_snapshot_selection_rejects_safe_index_pointing_at_pickle_shards():
-    # A safetensors index can name .bin shards; Transformers dispatches shard
-    # loading by extension, so those shards would still pickle-load. The index
-    # is attacker-controlled, so a non-safetensors shard must fail closed.
+    # An attacker-controlled index can name .bin shards, which still pickle-load.
     info = SimpleNamespace(
         siblings = [
             _sibling("config.json", 10, "config"),
@@ -1726,7 +1888,6 @@ def test_download_metadata_and_snapshot_use_the_same_revision(monkeypatch, tmp_p
         return _FakeDownloadProcess()
 
     monkeypatch.setattr("huggingface_hub.HfApi", FakeApi)
-    # The transfer runs in a worker process, so assert on its argv.
     monkeypatch.setattr("core.inference.stt_download_worker.spawn_download", fake_spawn_download)
     monkeypatch.setattr(
         "huggingface_hub.hf_hub_download",
@@ -1757,10 +1918,11 @@ def test_download_status_is_idle_before_any_download():
     assert status == {
         "downloading": False,
         "model": None,
+        "download_id": None,
+        "completed_download_ids": [],
         "error": None,
         "cancelled": False,
-        # Only set alongside cancelled: "model" goes None once the download thread stops, so
-        # this is what tells a settled cancellation from an unrelated one.
+        # Set only with cancelled: model is None once the thread ends; marks a settled cancel.
         "cancelled_model": None,
         "bytes_total": None,
         "bytes_done": None,
@@ -1778,7 +1940,6 @@ def test_download_rejects_a_second_model_while_one_is_in_flight(monkeypatch):
 
     state.start("small")
     try:
-        # Re-requesting the in-flight model is a no-op, not an error.
         state.start("small")
         with pytest.raises(SttModelIdError, match = "still"):
             state.start("tiny")
@@ -1790,7 +1951,6 @@ def test_download_rejects_a_second_model_while_one_is_in_flight(monkeypatch):
 
 def test_download_failure_is_reported_in_status(monkeypatch):
     state = stt_sidecar_module._SnapshotDownloadState()
-    # Mask huggingface_hub so the import inside _run fails fast.
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
 
     state.start("small")
@@ -1802,11 +1962,7 @@ def test_download_failure_is_reported_in_status(monkeypatch):
 
 
 def test_is_model_downloaded_is_false_for_a_cache_miss(monkeypatch):
-    monkeypatch.setattr(
-        stt_sidecar_module,
-        "_find_complete_cached_snapshot",
-        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
-    )
+    _shared_setup_2(monkeypatch)
     monkeypatch.setenv("HF_HUB_CACHE", "/nonexistent/stt-test-cache")
 
     assert stt_sidecar_module.is_model_downloaded("small") is False
@@ -1817,11 +1973,7 @@ def test_sharded_snapshot_with_missing_shard_is_not_downloaded(monkeypatch, tmp_
 
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
-    monkeypatch.setattr(
-        stt_sidecar_module,
-        "_find_complete_cached_snapshot",
-        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
-    )
+    _shared_setup_2(monkeypatch)
     monkeypatch.setattr(stt_sidecar_module, "_snapshot_is_complete", _REAL_SNAPSHOT_IS_COMPLETE)
     snap = tmp_path / "hub" / "models--unsloth--whisper-small" / "snapshots" / ("a" * 40)
     snap.mkdir(parents = True)
@@ -1839,22 +1991,15 @@ def test_sharded_snapshot_with_missing_shard_is_not_downloaded(monkeypatch, tmp_
 
     assert stt_sidecar_module.is_model_downloaded("small") is False
 
-    # Completing the second shard flips the verdict.
     (snap / "model-00002-of-00002.safetensors").write_bytes(b"w" * 8)
     assert stt_sidecar_module.is_model_downloaded("small") is True
 
 
 @pytest.mark.parametrize("model_id", ["small", "openai/whisper-medium"])
 def test_preflight_rejects_partial_snapshot(monkeypatch, tmp_path, model_id):
-    # A resolvable snapshot with metadata but no weights must fail preflight,
-    # not survive until load() after the audio has already been decoded.
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
-    monkeypatch.setattr(
-        stt_sidecar_module,
-        "_find_complete_cached_snapshot",
-        _REAL_FIND_COMPLETE_CACHED_SNAPSHOT,
-    )
+    _shared_setup_2(monkeypatch)
     monkeypatch.setattr(stt_sidecar_module, "_snapshot_is_complete", _REAL_SNAPSHOT_IS_COMPLETE)
     repo = STT_MODELS.get(model_id, model_id)
     snapshot = tmp_path / "hub" / f"models--{repo.replace('/', '--')}" / "snapshots" / ("b" * 40)
@@ -1864,7 +2009,6 @@ def test_preflight_rejects_partial_snapshot(monkeypatch, tmp_path, model_id):
     with pytest.raises(SttModelNotDownloadedError, match = "not downloaded"):
         WhisperSttSidecar(keep_alive_seconds = 0)._ensure_model_downloaded(model_id)
 
-    # Completing the snapshot clears the preflight.
     (snapshot / "preprocessor_config.json").write_text("{}")
     (snapshot / "tokenizer.json").write_text("{}")
     (snapshot / "model.safetensors").write_bytes(b"w" * 8)
@@ -1873,7 +2017,9 @@ def test_preflight_rejects_partial_snapshot(monkeypatch, tmp_path, model_id):
 
 def test_cpu_retry_releases_failed_accelerator_load(monkeypatch):
     _install_fake_torch(monkeypatch)
-    monkeypatch.setattr(stt_sidecar_module, "_pick_device", lambda: ("mps", "float16"))
+    monkeypatch.setattr(
+        stt_sidecar_module, "_pick_device", lambda _preference = None: ("mps", "float16")
+    )
 
     class Marker:
         pass
@@ -1882,8 +2028,7 @@ def test_cpu_retry_releases_failed_accelerator_load(monkeypatch):
 
     def fake_build(self, repo, device, dtype, cancel_event):
         if device != "cpu":
-            # The frame local stands in for a partly loaded accelerator model
-            # kept alive only through the raised traceback.
+            # A frame local keeps a partial accelerator model alive only via the traceback.
             marker = Marker()
             seen["ref"] = weakref.ref(marker)
             raise RuntimeError("accelerator load failed")
@@ -1895,15 +2040,13 @@ def test_cpu_retry_releases_failed_accelerator_load(monkeypatch):
     sidecar = WhisperSttSidecar(keep_alive_seconds = 0)
     sidecar.load("small")
 
-    # The failed attempt must be collectable before the CPU model loads, or
-    # its accelerator memory stays stranded for the whole retry.
+    # Collect the failed attempt before the CPU load or its accelerator memory is stranded.
     assert seen["alive_during_retry"] is False
     assert sidecar.device == "cpu"
 
 
 def test_decoding_stops_as_soon_as_the_request_is_cancelled(monkeypatch):
-    """Checking only after the decode returned let an abandoned upload run to EOF or the
-    30-minute cap, and several could do that at once."""
+    """Cancel is checked mid-decode, or abandoned uploads run to EOF or the 30-minute cap."""
     import threading
 
     monkeypatch.setattr(stt_sidecar_module, "_decode_audio_bounded", _REAL_DECODE_AUDIO_BOUNDED)
@@ -1918,3 +2061,13 @@ def test_decoding_stops_as_soon_as_the_request_is_cancelled(monkeypatch):
     cancelled.set()
     with pytest.raises(stt_sidecar_module.SttTranscriptionCancelledError):
         stt_sidecar_module._decode_audio_bounded(buf.getvalue(), cancelled)
+
+
+def test_unloading_an_empty_sidecar_skips_the_collection(monkeypatch):
+    # A full gc.collect here cost each dictation request ~130 ms.
+    collected = []
+    monkeypatch.setattr(stt_sidecar_module.gc, "collect", lambda *a: collected.append(1))
+    sidecar = stt_sidecar_module.WhisperSttSidecar()
+    sidecar.unload(wait = False)
+    sidecar.unload()
+    assert collected == []

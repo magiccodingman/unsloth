@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from pathlib import Path
@@ -18,11 +19,13 @@ class _FakeExportBackend:
     """Stand-in for ExportBackend: export_* return the 3-tuple, load_checkpoint stays a 2-tuple."""
 
     last_call: dict = {}
+    last_load: dict = {}
 
     def __init__(self) -> None:
         self.loaded: str | None = None
 
     def load_checkpoint(self, **kwargs):
+        _FakeExportBackend.last_load = dict(kwargs)
         self.loaded = kwargs.get("checkpoint_path")
         return True, f"Loaded {self.loaded}"
 
@@ -48,6 +51,12 @@ class _FakeExportBackend:
 
 def _install_fake_studio_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Inject a fake studio.backend.core.export into sys.modules so the CLI's lazy import binds to it; parent packages stubbed to skip the structlog-dependent tree."""
+    # The CLI puts studio/backend on sys.path, whose tests/ package then shadows the repo's for any
+    # process spawned later in this worker (`No module named 'tests.<file>'`): restore it afterwards.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    # Load the real CLI first: the stubs below shadow studio.backend.utils, which it imports.
+    importlib.import_module("unsloth_cli.commands.export")
+
     for name in ("studio", "studio.backend", "studio.backend.core"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
 
@@ -55,7 +64,6 @@ def _install_fake_studio_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_mod.ExportBackend = _FakeExportBackend
     monkeypatch.setitem(sys.modules, "studio.backend.core.export", fake_mod)
 
-    # Drop the cached CLI module so its deferred import re-resolves the fake.
     monkeypatch.delitem(sys.modules, "unsloth_cli.commands.export", raising = False)
 
 
@@ -63,14 +71,14 @@ def _install_fake_studio_backend(monkeypatch: pytest.MonkeyPatch) -> None:
 def cli_app(monkeypatch: pytest.MonkeyPatch) -> typer.Typer:
     """Typer app wrapping unsloth_cli.commands.export.export."""
     _FakeExportBackend.last_call = {}
+    _FakeExportBackend.last_load = {}
     _install_fake_studio_backend(monkeypatch)
     from unsloth_cli.commands import export as export_cmd
 
     app = typer.Typer()
     app.command("export")(export_cmd.export)
 
-    # Typer flattens a single-command app, making "export" look like a stray positional;
-    # a harmless second command keeps "export" a real subcommand.
+    # Typer flattens a single-command app; a second command keeps "export" a real subcommand.
     @app.command("noop")
     def _noop() -> None:  # pragma: no cover - only exists to pin routing
         pass
@@ -81,6 +89,33 @@ def cli_app(monkeypatch: pytest.MonkeyPatch) -> typer.Typer:
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()
+
+
+def test_an_export_run_leaves_sys_path_as_it_found_it(runner: CliRunner, tmp_path: Path) -> None:
+    """The run puts studio/backend first on sys.path, and studio/backend/tests is a package: left
+    there, every later `spawn` child in the worker resolves `tests.<file>` to it and dies. First in
+    the file, so the tests below cannot have leaked the path before it looks."""
+    before = list(sys.path)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    backend_dir = str(Path(__file__).resolve().parents[1] / "studio" / "backend")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _install_fake_studio_backend(monkeypatch)
+        # Another collected module may already have put it there, and the CLI skips a path it finds.
+        # In place, on the copy the helper above swapped in: only that helper's restore may undo it.
+        sys.path[:] = [p for p in sys.path if p != backend_dir]
+        clean = list(sys.path)
+        from unsloth_cli.commands import export as export_cmd
+
+        app = typer.Typer()
+        app.command("export")(export_cmd.export)
+        app.command("noop")(lambda: None)
+        result = runner.invoke(
+            app, ["export", str(ckpt), str(tmp_path / "out"), "--format", "lora"]
+        )
+        assert result.exit_code == 0, result.output
+        assert backend_dir in sys.path and backend_dir not in clean
+    assert sys.path == before
 
 
 @pytest.mark.parametrize(
@@ -115,7 +150,6 @@ def test_cli_export_unpacks_three_tuple(
         f"Output:\n{result.output}\n"
         f"Exception: {result.exception!r}"
     )
-    # Fake backend's success message should reach stdout.
     expected_prefix = format_flag.split("-")[0]
     assert f"{expected_prefix} ok" in result.output
 
@@ -161,3 +195,20 @@ def test_cli_export_forwards_private_flag(
     assert result.exit_code == 0, f"CLI error:\n{result.output}"
     assert _FakeExportBackend.last_call.get("method") == expected_method
     assert _FakeExportBackend.last_call.get("kwargs", {}).get("private") is True
+
+
+def test_cli_export_forwards_hf_token_to_checkpoint_load(
+    cli_app: typer.Typer, runner: CliRunner, tmp_path: Path
+) -> None:
+    """--hf-token reaches load_checkpoint, not just the Hub push."""
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    out = tmp_path / "out"
+
+    result = runner.invoke(
+        cli_app,
+        ["export", str(ckpt), str(out), "--hf-token", "hf_cli_token"],
+    )
+
+    assert result.exit_code == 0, f"CLI error:\n{result.output}"
+    assert _FakeExportBackend.last_load.get("hf_token") == "hf_cli_token"

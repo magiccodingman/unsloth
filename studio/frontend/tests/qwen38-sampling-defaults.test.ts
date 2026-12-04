@@ -2,17 +2,19 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import test from "node:test";
 
-import { installLocalStorageFake } from "./helpers/kit.ts";
+import { installLocalStorageFake, readSrc } from "./helpers/kit.ts";
 
 installLocalStorageFake();
 register("./store-settings-resolver.mjs", import.meta.url);
 
-const { applyQwenThinkingParams, resolveQwenThinkingParams } = await import(
+const { applyQwenThinkingParams } = await import(
   "../src/features/chat/utils/qwen-params.ts"
+);
+const { resolveQwenThinkingParams } = await import(
+  "../src/features/chat/utils/qwen-sampling-table.ts"
 );
 const { useChatRuntimeStore } = await import(
   "../src/features/chat/stores/chat-runtime-store.ts"
@@ -34,6 +36,11 @@ test("Qwen3.8 reuses the Qwen3.6 sampling table in both modes", () => {
   }
 });
 
+test("an Ollama Qwen3.5 MLX tag gets the table by its checkpoint", () => {
+  const checkpoint = "/h/.studio_links/0c918e29a9/mlx/qwen3.5-4b-mlx";
+  assert.equal(resolveQwenThinkingParams(checkpoint, true)?.presencePenalty, 1.5);
+});
+
 test("the Qwen3.8 Think toggle puts 1.5 in the live chat settings", () => {
   for (const thinkingOn of [true, false]) {
     const store = useChatRuntimeStore.getState();
@@ -53,12 +60,8 @@ test("the Qwen3.8 Think toggle puts 1.5 in the live chat settings", () => {
 });
 
 test("every status merge is wired to the active Qwen thinking table", () => {
-  const source = readFileSync(
-    new URL(
-      "../src/features/chat/lib/apply-inference-status-to-store.ts",
-      import.meta.url,
-    ),
-    "utf8",
+  const source = readSrc(
+    "features/chat/lib/apply-inference-status-to-store.ts",
   );
   assert.match(
     source,

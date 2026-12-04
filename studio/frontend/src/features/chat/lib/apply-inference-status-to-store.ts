@@ -1,15 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// Barrel import (lint rule); the model-picker cycle is fine because the call
-// happens at runtime, not module eval.
-import { resolveResidentInitialConfig } from "@/features/model-picker";
-// eslint-disable-next-line no-restricted-imports -- Avoid the hub barrel's React and download-manager exports.
-import { modelDisplayName } from "@/features/hub/lib/model-identity";
+import { loadedPlacementFrom } from "./partial-offload";
+// eslint-disable-next-line no-restricted-imports -- The model-picker index would put the pickers in the startup bundle.
+import {
+  adoptCachedRepoConfig,
+  loadedContextFields,
+  normalizeMlxKvQuant,
+  normalizeNpuPowerMode,
+  resolveResidentInitialConfig,
+  savedContextPin,
+} from "@/features/model-picker/model-config/per-model-config";
+// eslint-disable-next-line no-restricted-imports -- Leaf module; the model-picker index pulls in chat.
+import { pinnedReasoningEnabled } from "@/features/model-picker/components/model-selector/reasoning-enabled-pin";
+import {
+  modelDisplayName,
+  withoutNamedQuant,
+} from "@/features/hub/lib/model-identity";
+// eslint-disable-next-line no-restricted-imports -- Leaf module; the npu index pulls in its React views.
+import { npuDisplayNameNow } from "@/features/npu/use-npu-display-name";
 import { getInferenceStatus } from "../api/chat-api";
 import { isSpeechOnlyStatus } from "./speech-only-status";
-import { mergeBackendRecommendedInference } from "../presets/preset-policy";
-import { clampReasoningEffortToLevels } from "../provider-capabilities";
+import { isTranslationHeldSlot } from "@/lib/translation-models";
+import {
+  mergeBackendRecommendedInference,
+  recommendedValuesForPick,
+  replayMaxTokensCap,
+} from "../presets/preset-policy";
+import { reasoningEffortOnLoad } from "../provider-capabilities";
 import {
   CHAT_REASONING_ENABLED_KEY,
   type ReasoningEffort,
@@ -17,8 +35,11 @@ import {
   loadOptionalBool,
   loadedGpuMemoryFields,
   normalizeSpeculativeType,
+  noteLoadedModelReasoningMode,
+  pinHoldsLiveEffort,
   resolvePreserveThinkingOnLoad,
   resolveToolsEnabledOnLoad,
+  takeEffortDisplacedByPin,
   useChatRuntimeStore,
 } from "../stores/chat-runtime-store";
 import {
@@ -26,11 +47,15 @@ import {
   isMultimodalResponse,
 } from "../types/api";
 import type { ChatModelRow } from "../types/runtime";
-import { resolveQwenThinkingParams } from "../utils/qwen-params";
+import { showLoadWarning } from "../utils/load-warning-toast";
+import { resolveQwenThinkingParams } from "../utils/qwen-sampling-table";
 import { sameGpuSelection } from "@/hooks/gpu-selection";
 import { resolveBatchSizeSeed } from "./resolve-batch-size-seed";
 import { resolveChatTemplateSeed } from "./resolve-chat-template-seed";
 import { resolveCtxPinSeed } from "./resolve-ctx-pin-seed";
+import { engineLaunchFieldsFrom } from "./engine-launch-fields";
+import { mlxOffloadStateFrom } from "./mlx-runtime-state";
+import { resolveLlamaExtraArgsSeed } from "./resolve-llama-extra-args-seed";
 import { shouldSeedVisionSwitch } from "./resolve-vision-switch-seed";
 
 type LocalReasoningEffort = Extract<ReasoningEffort, "low" | "medium" | "high">;
@@ -39,9 +64,7 @@ function sameArray<T>(a: T[] | null, b: T[] | null): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-// Canonicalises backend / persisted speculative mode values onto the UI
-// modes. Re-exported from the store, which owns the vocabulary: a second
-// copy meant every new mode had to be added twice or the two would disagree.
+// Re-exported from the store, which owns the vocabulary.
 export { normalizeSpeculativeType } from "../stores/chat-runtime-store";
 
 export function clampLocalReasoningEffort(
@@ -53,15 +76,7 @@ export function clampLocalReasoningEffort(
   return "low";
 }
 
-/**
- * Reasoning capability fields derived from a model load/status response.
- *
- * Centralises the effort-levels + can-disable derivation so every load path
- * (main load, status sync, shared/Compare composer, first-chat auto-load) agrees:
- * a hybrid GLM-style `enable_thinking_effort` model keeps its high|max|Off
- * controls no matter which path loaded it, instead of falling back to the
- * default low|medium|high and losing Max/Off.
- */
+/** Shared so every load path keeps hybrid high|max|Off effort controls. */
 export function reasoningCapsFromLoad(resp: {
   reasoning_style?: ReasoningStyle | null;
   reasoning_effort_levels?: string[] | null;
@@ -76,8 +91,7 @@ export function reasoningCapsFromLoad(resp: {
     resp.reasoning_effort_levels && resp.reasoning_effort_levels.length > 0
       ? (resp.reasoning_effort_levels as ReasoningEffort[])
       : (["low", "medium", "high"] as const);
-  // enable_thinking and enable_thinking_effort can both be turned off; only the
-  // pure gpt-oss-style reasoning_effort is always-on.
+  // Only pure gpt-oss-style reasoning_effort is always-on.
   return {
     reasoningStyle,
     reasoningEffortLevels,
@@ -85,11 +99,18 @@ export function reasoningCapsFromLoad(resp: {
   };
 }
 
-export function resolveInferenceCheckpointId(
+export function servedInferenceCheckpointId(
   status: InferenceStatusResponse,
 ): string | null {
   if (!status.active_model) return null;
   return status.model_identifier ?? status.active_model;
+}
+
+export function resolveInferenceCheckpointId(
+  status: InferenceStatusResponse,
+): string | null {
+  const served = servedInferenceCheckpointId(status);
+  return served && withoutNamedQuant(served, status.gguf_variant);
 }
 
 function ensureActiveModelInStoreList(
@@ -98,17 +119,16 @@ function ensureActiveModelInStoreList(
 ): void {
   const store = useChatRuntimeStore.getState();
   const caps = {
-    // Adopting a model the backend already had mints a row with no catalog entry behind it.
     isMlx: status.is_mlx ?? false,
     isAudio: status.is_audio ?? false,
     audioType: status.audio_type ?? null,
     hasAudioInput: status.has_audio_input ?? false,
     hasVideoInput: status.has_video_input ?? false,
+    speaks: status.speaks ?? false,
   };
   const existing = store.models.find((model) => model.id === checkpointId);
   if (existing) {
-    // Backend capability outranks catalog metadata, and adoption has no later
-    // syncModelCapabilities call. Write only on an actual change.
+    // Backend capability outranks catalog; adoption has no later sync call.
     if (Object.entries(caps).some(([k, v]) => existing[k as keyof typeof caps] !== v)) {
       store.setModels(
         store.models.map((m) => (m.id === checkpointId ? { ...m, ...caps } : m)),
@@ -118,9 +138,9 @@ function ensureActiveModelInStoreList(
   }
   const summary: ChatModelRow = {
     id: checkpointId,
-    // active_model is already the clean public id; its leaf matches the catalog rows,
-    // and the fallback keeps a snapshot path out of the trigger.
-    name: modelDisplayName(status.active_model ?? checkpointId),
+    name:
+      npuDisplayNameNow(checkpointId) ??
+      modelDisplayName(status.active_model ?? checkpointId),
     isVision: status.is_vision ?? false,
     isLora: false,
     isGguf: status.is_gguf ?? false,
@@ -131,11 +151,28 @@ function ensureActiveModelInStoreList(
 
 export type ApplyInferenceStatusOptions = {
   previousCheckpoint?: string;
-  /** activeGgufVariant BEFORE the caller's setCheckpoint synced it to the
-   * status -- without it a variant-only switch underneath the tab reads as
-   * steady state and the hydration reseed keeps the old quant's baselines. */
+  /** Variant before setCheckpoint synced it, so a variant-only switch reseeds. */
   previousGgufVariant?: string | null;
+  seedLoadParams?: boolean;
+  adoptingExistingServerModel?: boolean;
 };
+
+/** The resident engine launch settings, in the store's params shape. */
+function residentEngineParams(status: InferenceStatusResponse) {
+  return {
+    engine: status.engine ?? "auto",
+    enginePrecision: status.engine_precision ?? "auto",
+    engineParallelism: status.engine_parallelism ?? "tensor",
+    engineKvCacheDtype: status.engine_kv_cache_dtype ?? "auto",
+    engineSeed: status.engine_seed ?? null,
+    engineGpuMemoryUtilization: status.engine_gpu_memory_utilization ?? null,
+    // As requested, so a model started with --no-load-in-4bit reloads in 16-bit too. vLLM / SGLang
+    // record false because they take engine_precision instead, so they leave the choice alone.
+    ...((status.engine ?? "auto") === "auto"
+      ? { loadIn4bit: status.load_in_4bit !== false }
+      : {}),
+  };
+}
 
 /** Mirror refresh() hydration so adopted CLI models get reasoning/tools flags. */
 export function applyActiveModelStatusToStore(
@@ -145,30 +182,44 @@ export function applyActiveModelStatusToStore(
   const checkpointId = resolveInferenceCheckpointId(status);
   if (!checkpointId) return;
 
-  // Only reached with a model actually active, so this is the one place both
-  // the status poll and the readopt path can publish residency from. Without
-  // it a load would look unloaded until the next poll, up to 10s later.
-  useChatRuntimeStore.setState({ residentCheckpoint: checkpointId });
+  // Publish residency here, or a load looks unloaded for up to 10s.
+  useChatRuntimeStore.setState({
+    residentCheckpoint: checkpointId,
+    loadedEngine: status.engine ?? "auto",
+    loadedEnginePrecision: status.engine_precision ?? "auto",
+    loadedEngineParallelism: status.engine_parallelism ?? "tensor",
+    loadedEngineLaunch: engineLaunchFieldsFrom(status),
+  });
+  adoptCachedRepoConfig(checkpointId, status.gguf_variant ?? null);
 
   const store = useChatRuntimeStore.getState();
+  const residentEngine = residentEngineParams(status);
+  if (
+    (Object.keys(residentEngine) as (keyof typeof residentEngine)[]).some(
+      (key) => (store.params[key] ?? null) !== residentEngine[key],
+    )
+  ) {
+    store.setParams({ ...store.params, ...residentEngine });
+  }
   const previousCheckpoint =
     options.previousCheckpoint ?? store.params.checkpoint;
 
   if (status.inference) {
     store.setParams(
       mergeBackendRecommendedInference({
-        current: store.params,
+        current: { ...store.params, ...residentEngine },
         response: status,
         modelId: checkpointId,
         presetSource: store.activePresetSource,
+        presetEditedKeys: store.presetEditedKeys,
+        loadedContextLength: loadedContextFields(status).loadedContextLength,
       }),
-      // The model's own remembered settings outrank the recommendation, or
-      // every poll would undo them, but not past the context it loaded with.
-      // context_length is reported for a safetensors load too, so this is not
-      // narrowed to GGUF; absent, there is nothing to cap against.
+      // Remembered settings outrank the recommendation, capped at the loaded context.
       {
         fromModelDefaults: true,
-        maxTokensCap: status.context_length ?? undefined,
+        maxTokensCap: replayMaxTokensCap(status.context_length),
+        migrateOwnedGlobalQwenDefaults:
+          options.adoptingExistingServerModel === true,
       },
     );
   }
@@ -180,11 +231,12 @@ export function applyActiveModelStatusToStore(
   const hydratingExistingModel =
     previousCheckpoint !== checkpointId ||
     previousGgufVariant !== (status.gguf_variant ?? null);
+  if (hydratingExistingModel) {
+    showLoadWarning(status.memory_warning);
+  }
   const supportsReasoning = status.supports_reasoning ?? false;
   const reasoningAlwaysOn = status.reasoning_always_on ?? false;
   const reasoningStyle = status.reasoning_style ?? "enable_thinking";
-  // GLM-5.2-style models report their own effort levels (e.g. high|max);
-  // everything else keeps the default low/medium/high.
   const reasoningEffortLevels =
     status.reasoning_effort_levels && status.reasoning_effort_levels.length > 0
       ? (status.reasoning_effort_levels as ReasoningEffort[])
@@ -193,85 +245,94 @@ export function applyActiveModelStatusToStore(
   const preserveThinkingOnLoad = resolvePreserveThinkingOnLoad(status);
   const supportsTools = status.supports_tools ?? false;
   const storedReasoningEnabled = loadOptionalBool(CHAT_REASONING_ENABLED_KEY);
-  const currentGgufContextLength = status.is_gguf
-    ? (status.context_length ?? null)
-    : null;
-  const ggufMaxContextLength = status.is_gguf
-    ? (status.max_context_length ?? null)
-    : null;
-  const ggufNativeContextLength = status.is_gguf
-    ? (status.native_context_length ?? null)
-    : null;
+  // Page-start adoption keeps the restored chat / installation value; the pin seeds loads only.
+  const pinnedThinking = options.adoptingExistingServerModel
+    ? null
+    : pinnedReasoningEnabled(checkpointId);
   const currentSpecType = normalizeSpeculativeType(status.speculative_type);
+  const incomingMlxKvQuant = normalizeMlxKvQuant(status.mlx_kv_quant_requested);
+  const incomingMlxInt8Prefill = status.mlx_int8_prefill_requested === true;
+  const incomingMlxAnePrefill = status.mlx_ane_prefill_requested === true;
+  const incomingMlxFastVerify = status.mlx_fast_verify_requested === true;
+  const incomingMlxPreserveDtype = status.mlx_preserve_dtype === true;
+  const incomingMlxOffload = mlxOffloadStateFrom(status);
   const prevState = useChatRuntimeStore.getState();
+  // A pin is one model's; clamp the chat's own level once the model is actually resident.
+  const effortToClamp =
+    (pinHoldsLiveEffort() ? takeEffortDisplacedByPin() : null) ??
+    prevState.reasoningEffort;
   const clampedReasoningEffort =
     reasoningStyle === "enable_thinking_effort" ||
     reasoningStyle === "reasoning_effort"
-      ? clampReasoningEffortToLevels(
-          prevState.reasoningEffort,
+      ? reasoningEffortOnLoad(
+          effortToClamp,
           reasoningEffortLevels,
+          status.reasoning_effort_default,
+          hydratingExistingModel && !options.adoptingExistingServerModel,
         )
-      : clampLocalReasoningEffort(prevState.reasoningEffort);
+      : clampLocalReasoningEffort(effortToClamp);
   const nextDefaultChatTemplate =
     status.chat_template === undefined
       ? prevState.defaultChatTemplate
       : status.chat_template;
-  // While a load is in flight, performLoad owns the load params. Seeding them
-  // from a stale poll here would clobber the values the load dialog just set.
-  const seedLoadParams = !prevState.modelLoading;
-  // A model/variant change underneath this tab. The controls in the store belong
-  // to the model that just left, so they are reseeded here the way every other
-  // load param at this site already is: the echo cannot stand in, since a new
-  // model can report the old count.
+  // During a load performLoad owns the params; a stale poll must not clobber them.
+  const seedLoadParams = options.seedLoadParams ?? !prevState.modelLoading;
   const slotsModelChanged = hydratingExistingModel;
-  // This model's remembered override, read only on a fresh store or a model
-  // change, so a steady poll cannot re-pin a control the user just blanked.
-  // Through the resident resolver, not the raw id: an API-driven load reports the
-  // snapshot path a cached repo loaded from, while its settings are keyed by the
-  // repo id, and the plain lookup misses that record.
+  // Read the override only on a fresh store or model change, via the resident resolver.
   const slotsUnseeded =
     prevState.loadedNParallel === null && prevState.nParallel === null;
-  // same rule for the batch-size pair
   const batchesUnseeded =
     prevState.loadedNBatch === null &&
     prevState.nBatch === null &&
     prevState.loadedNUbatch === null &&
     prevState.nUbatch === null;
   const remembered =
-    status.is_gguf && (slotsUnseeded || batchesUnseeded || slotsModelChanged)
+    (status.is_gguf
+      ? slotsUnseeded || batchesUnseeded || slotsModelChanged
+      : hydratingExistingModel)
       ? resolveResidentInitialConfig(checkpointId, status.gguf_variant ?? null)
       : null;
   const rememberedNParallel = remembered?.remembered
     ? (remembered.config.nParallel ?? null)
     : null;
-  const rememberedNBatch = remembered?.remembered
-    ? (remembered.config.nBatch ?? null)
-    : null;
-  const rememberedNUbatch = remembered?.remembered
-    ? (remembered.config.nUbatch ?? null)
-    : null;
+  const batchesEchoed = (status.is_gguf ?? true) || status.is_mlx === true;
+  const rememberedNBatch =
+    batchesEchoed && remembered?.remembered
+      ? (remembered.config.nBatch ?? null)
+      : null;
+  const rememberedNUbatch =
+    batchesEchoed && remembered?.remembered
+      ? (remembered.config.nUbatch ?? null)
+      : null;
   const nBatchSeed = resolveBatchSizeSeed({
     incoming: status.requested_n_batch,
-    isGguf: status.is_gguf ?? true,
+    isGguf: batchesEchoed,
     previous: { value: prevState.nBatch, loaded: prevState.loadedNBatch },
     seedLoadParams,
     modelChanged: slotsModelChanged,
   });
   const nUbatchSeed = resolveBatchSizeSeed({
     incoming: status.requested_n_ubatch,
-    isGguf: status.is_gguf ?? true,
+    isGguf: batchesEchoed,
     previous: { value: prevState.nUbatch, loaded: prevState.loadedNUbatch },
     seedLoadParams,
     modelChanged: slotsModelChanged,
   });
-  // The llama-server tuning group follows the same rule, and resolveBatchSizeSeed
-  // is generic in the value type for exactly this: each one is an echo of what the
-  // load REQUESTED, which is what makes the steady-poll and dirty-control cases
-  // identical to the batch pair's.
   const loadModeSeed = resolveBatchSizeSeed<string>({
     incoming: status.requested_load_mode,
     isGguf: status.is_gguf ?? true,
     previous: { value: prevState.loadMode, loaded: prevState.loadedLoadMode },
+    seedLoadParams,
+    modelChanged: slotsModelChanged,
+  });
+  // The echo is the table the load runs with; null is the quant's own.
+  const engramPrecisionSeed = resolveBatchSizeSeed<string>({
+    incoming: status.engram_precision,
+    isGguf: (status.is_gguf ?? true) && status.is_diffusion !== true,
+    previous: {
+      value: prevState.engramPrecision,
+      loaded: prevState.loadedEngramPrecision,
+    },
     seedLoadParams,
     modelChanged: slotsModelChanged,
   });
@@ -297,34 +358,58 @@ export function applyActiveModelStatusToStore(
   });
   const cacheRamSeed = resolveBatchSizeSeed({
     incoming: status.requested_cache_ram,
-    isGguf: status.is_gguf ?? true,
+    // MLX sizes its prompt cache from it.
+    isGguf: batchesEchoed,
     previous: { value: prevState.cacheRam, loaded: prevState.loadedCacheRam },
     seedLoadParams,
     modelChanged: slotsModelChanged,
   });
-  // A load sends its context pin as max_seq_length and status only exposes the
-  // resolved context plus the requested n_ctx, and a positive requested n_ctx
-  // does NOT mean a human asked for it: an Auto same-model reload under a custom
-  // preset reports one too. So the pin is re-seeded here from what this tab (or
-  // the model's saved config) actually recorded, never inferred from the echo
-  // alone, and the echo is trusted only where it is unambiguous. See
-  // resolveCtxPinSeed for the full rule, including the mid-load window where
-  // status still answers for the OUTGOING model.
+  // A positive requested n_ctx does not mean a user pin; see resolveCtxPinSeed.
   const ctxPinFields = resolveCtxPinSeed({
     incoming: status.requested_context_length,
-    isGguf: status.is_gguf ?? true,
+    isGguf:
+      (status.is_gguf ?? true) ||
+      (status.is_mlx ?? false) ||
+      (status.is_npu ?? false),
+    isMlx: (status.is_mlx ?? false) || (status.is_npu ?? false),
     seedLoadParams,
     modelChanged: slotsModelChanged,
-    remembered: remembered?.remembered
-      ? (remembered.config.customContextLength ?? null)
-      : null,
-    // Raw, not the normalised incomingGpuMode/incomingGpuLayers below: the rule
-    // needs "Manual with AUTO layers", and those normalise layers to null off
-    // manual, which would read as "no layers reported" rather than as Auto.
+    // Both fields: older records still carry the MLX pin in maxSeqLength.
+    remembered: remembered?.remembered ? savedContextPin(remembered.config) : null,
+    // Raw values: normalisation would turn Manual with AUTO layers into null.
     gpuMemoryMode: status.gpu_memory_mode ?? null,
     gpuLayers: status.gpu_layers ?? null,
     loadedPin: prevState.loadedCustomContextLength ?? null,
   });
+  const reasoningBudgetApplicable =
+    (status.is_gguf === true || status.is_mlx === true) &&
+    status.is_diffusion !== true;
+  const incomingReasoningBudget = reasoningBudgetApplicable
+    ? (status.reasoning_budget ?? -1)
+    : -1;
+  const incomingReasoningBudgetMessage = reasoningBudgetApplicable
+    ? (status.reasoning_budget_message ?? "")
+    : "";
+  const reasoningBudgetStatusChanged =
+    prevState.loadedReasoningBudget !== incomingReasoningBudget ||
+    prevState.loadedReasoningBudgetMessage !== incomingReasoningBudgetMessage;
+  const reasoningBudgetEditPending =
+    prevState.loadedReasoningBudget !== null &&
+    prevState.reasoningBudget !== prevState.loadedReasoningBudget;
+  const reasoningBudgetMessageEditPending =
+    prevState.loadedReasoningBudgetMessage !== null &&
+    prevState.reasoningBudgetMessage !==
+      prevState.loadedReasoningBudgetMessage;
+  const reasoningBudgetStatusFields = {
+    loadedReasoningBudget: incomingReasoningBudget,
+    loadedReasoningBudgetMessage: incomingReasoningBudgetMessage,
+    ...(!reasoningBudgetEditPending || hydratingExistingModel
+      ? { reasoningBudget: incomingReasoningBudget }
+      : {}),
+    ...(!reasoningBudgetMessageEditPending || hydratingExistingModel
+      ? { reasoningBudgetMessage: incomingReasoningBudgetMessage }
+      : {}),
+  };
   const incomingGpuMode = status.is_gguf
     ? (status.gpu_memory_mode ?? "auto")
     : null;
@@ -337,7 +422,7 @@ export function applyActiveModelStatusToStore(
   const incomingGpuFields = loadedGpuMemoryFields(status);
   const incomingGpuIds = incomingGpuFields.loadedGpuIds;
   const incomingGpuIndexKind = incomingGpuFields.loadedGpuIndexKind;
-  const gpuStatusChanged =
+  const placementOrContextChanged =
     prevState.loadedGpuMemoryMode !== incomingGpuMode ||
     prevState.loadedGpuLayers !== incomingGpuLayers ||
     prevState.loadedNCpuMoe !== incomingNCpuMoe ||
@@ -349,8 +434,6 @@ export function applyActiveModelStatusToStore(
       },
       { ids: incomingGpuIds, indexKind: incomingGpuIndexKind },
     ) ||
-    // Only a pin this status will actually move counts: a difference it declines
-    // to apply (mid-load, or an echo it cannot read intent out of) is not one.
     (ctxPinFields.loadedCustomContextLength !== undefined &&
       prevState.loadedCustomContextLength !==
         ctxPinFields.loadedCustomContextLength);
@@ -372,10 +455,9 @@ export function applyActiveModelStatusToStore(
       indexKind: prevState.loadedGpuIndexKind,
     },
   );
-  // A same-model reload from another client advances every loaded baseline.
-  // Preserve each editable group only when this tab has an unapplied change.
-  const preserveSameModelEdits = gpuStatusChanged && !hydratingExistingModel;
-  const gpuStatusFields = {
+  // Preserve editable groups only when this tab has an unapplied change.
+  const preserveSameModelEdits = placementOrContextChanged && !hydratingExistingModel;
+  const placementAndContextFields = {
     ...incomingGpuFields,
     ...ctxPinFields,
     ...(preserveSameModelEdits &&
@@ -405,15 +487,15 @@ export function applyActiveModelStatusToStore(
       preserveThinking: preserveThinkingOnLoad,
     }),
     supportsTools,
-    ...resolveToolsEnabledOnLoad(supportsTools),
+    ...resolveToolsEnabledOnLoad(supportsTools, checkpointId),
     reasoningEnabled: supportsReasoning
       ? reasoningStyle === "reasoning_effort"
         ? true
-        : useChatRuntimeStore.getState().reasoningEnabled
+        : hydratingExistingModel && pinnedThinking !== null
+          ? pinnedThinking
+          : useChatRuntimeStore.getState().reasoningEnabled
       : true,
-    ggufContextLength: currentGgufContextLength,
-    ggufMaxContextLength,
-    ggufNativeContextLength,
+    ...loadedContextFields(status),
     ...(status.is_gguf
       ? {}
       : { activeNativePathToken: null, activeNativePathExpiresAtMs: null }),
@@ -424,49 +506,59 @@ export function applyActiveModelStatusToStore(
     activeModelIsLocal: status.is_local_model ?? false,
     specFallbackReason: status.spec_fallback_reason ?? null,
     mmprojFallbackReason: status.mmproj_fallback_reason ?? null,
+    loadedPlacement: loadedPlacementFrom(status),
     specDrafterKind: status.spec_drafter_kind ?? null,
-    // The spec / KV seeds share the GPU-fields reseed mechanism below: a
-    // non-GGUF status leaves their loaded baselines null, so the "unseeded"
-    // guard re-fires every refresh -- hold them too while a staged pick's
-    // settings are being edited, or the refresh resets the staged edit.
-    // hydratingExistingModel reopens every load-param seed: when the active
-    // model changed underneath this tab (auto-switch, another client), the
-    // old model's baselines are stale and must adopt the new status.
+    // Controls follow the server while clean; loaded baselines always describe
+    // the settled resident, including same-model reloads from another client.
     ...(seedLoadParams &&
-      (prevState.loadedSpeculativeType === null || hydratingExistingModel) && {
-        speculativeType: currentSpecType,
+      (status.speculative_type !== undefined ||
+        prevState.loadedSpeculativeType === null ||
+        hydratingExistingModel) && {
         loadedSpeculativeType: currentSpecType,
+        ...((prevState.loadedSpeculativeType === null ||
+          hydratingExistingModel ||
+          prevState.speculativeType === prevState.loadedSpeculativeType) && {
+          speculativeType: currentSpecType,
+        }),
       }),
     ...(seedLoadParams &&
-      status.spec_draft_n_max !== undefined &&
-      (hydratingExistingModel ||
-        (prevState.loadedSpecDraftNMax === null &&
-          prevState.specDraftNMax === null)) && {
-        specDraftNMax: status.spec_draft_n_max ?? null,
+      status.spec_draft_n_max !== undefined && {
         loadedSpecDraftNMax: status.spec_draft_n_max ?? null,
+        ...((hydratingExistingModel ||
+          prevState.specDraftNMax === prevState.loadedSpecDraftNMax) && {
+          specDraftNMax: status.spec_draft_n_max ?? null,
+        }),
       }),
     ...(seedLoadParams &&
-      status.cache_type_kv !== undefined &&
-      (prevState.loadedKvCacheDtype === null || hydratingExistingModel) && {
-        kvCacheDtype: status.cache_type_kv,
+      status.spec_draft_model !== undefined && {
+        loadedSpecDraftModel: status.spec_draft_model ?? null,
+        ...((hydratingExistingModel ||
+          prevState.specDraftModel === prevState.loadedSpecDraftModel) && {
+          specDraftModel: status.spec_draft_model ?? null,
+        }),
+      }),
+    ...(seedLoadParams &&
+      status.cache_type_kv !== undefined && {
         loadedKvCacheDtype: status.cache_type_kv,
+        ...((prevState.loadedKvCacheDtype === null ||
+          hydratingExistingModel ||
+          prevState.kvCacheDtype === prevState.loadedKvCacheDtype) && {
+          kvCacheDtype: status.cache_type_kv,
+        }),
       }),
     ...(seedLoadParams &&
-      status.tensor_parallel !== undefined &&
-      (prevState.loadedTensorParallel === null || hydratingExistingModel) && {
-        tensorParallel: status.tensor_parallel,
+      status.tensor_parallel !== undefined && {
         loadedTensorParallel: status.tensor_parallel,
+        ...((prevState.loadedTensorParallel === null ||
+          hydratingExistingModel ||
+          prevState.tensorParallel === prevState.loadedTensorParallel) && {
+          tensorParallel: status.tensor_parallel,
+        }),
       }),
-    // A load knob like tensorParallel above. Without a reseed a tab that never
-    // performed the load shows Vision ON over a model running with its projector
-    // off, and the next Reload silently puts the projector back. Seeded from
-    // disable_vision -- the request the load ran with -- not
-    // vision_disabled_by_user, which is also gated on the model HAVING a projector
-    // and so cannot round-trip a text-only GGUF.
-    //
-    // Unlike tensorParallel the guard is not just "unseeded": the baseline below is
-    // unguarded, so an external reload of the same model would move it and the image
-    // gate while leaving this control behind. See shouldSeedVisionSwitch.
+    // A load knob like tensorParallel above. Without a reseed a tab that never performed the
+    // load shows Vision ON over a projector-off server and the next Reload puts it back.
+    // Seeded from disable_vision, the request the load ran with, not vision_disabled_by_user,
+    // which cannot round-trip a text-only GGUF. See shouldSeedVisionSwitch.
     ...(seedLoadParams &&
       status.disable_vision !== undefined &&
       shouldSeedVisionSwitch({
@@ -476,105 +568,136 @@ export function applyActiveModelStatusToStore(
       }) && {
         disableVision: status.disable_vision,
       }),
-    // The rollback baseline, and unguarded like the mirror below rather than
-    // seeded once: it has to track the RUNNING server, or a switch that fails
-    // after a poll restores whatever the last seed happened to see.
+    // Unguarded: the rollback baseline must track the running server.
     ...(seedLoadParams &&
       status.disable_vision !== undefined && {
         loadedDisableVision: status.disable_vision,
       }),
-    // Unguarded, unlike the seed above: this mirrors the live load for the
-    // composer's image gate, not a user setting, so every poll must land.
     ...(seedLoadParams &&
       status.vision_disabled_by_user !== undefined && {
         loadedVisionDisabledByUser: status.vision_disabled_by_user,
       }),
-    // Hydration only, so a steady poll never rewrites settings the store owns.
-    // Width, verdict and request move together; a late reply can overwrite a newer one.
+    // Like kvCacheDtype: baselines and verdict follow a same-model reload, each control only while clean.
     ...(seedLoadParams &&
-      hydratingExistingModel &&
-      status.mlx_kv_bits !== undefined &&
+      status.mlx_kv_quant_requested !== undefined &&
       (status.is_mlx === true
         ? {
-            mlxKvBits: status.mlx_kv_bits_requested ?? null,
-            loadedMlxKvBitsRequested: status.mlx_kv_bits_requested ?? null,
+            loadedMlxKvQuantRequested: incomingMlxKvQuant,
             mlxKvQuantReason: status.mlx_kv_quant_reason ?? null,
             chatTemplateOverrideReason:
               status.chat_template_override_reason ?? null,
             mlxKvQuantNote: status.mlx_kv_quant_note ?? null,
+            loadedMlxInt8PrefillRequested: incomingMlxInt8Prefill,
+            loadedMlxAnePrefillRequested: incomingMlxAnePrefill,
+            loadedMlxFastVerifyRequested: incomingMlxFastVerify,
+            loadedMlxPreserveDtype: incomingMlxPreserveDtype,
+            ...incomingMlxOffload,
+            ...((hydratingExistingModel ||
+              (prevState.mlxPleOffload ?? null) ===
+                (prevState.loadedMlxPleOffloadRequested ?? null)) && {
+              mlxPleOffload: incomingMlxOffload.loadedMlxPleOffloadRequested,
+            }),
+            ...((hydratingExistingModel ||
+              (prevState.mlxExpertOffload ?? null) ===
+                (prevState.loadedMlxExpertOffloadRequested ?? null)) && {
+              mlxExpertOffload: incomingMlxOffload.loadedMlxExpertOffloadRequested,
+            }),
+            ...((hydratingExistingModel ||
+              (prevState.mlxKvQuant ?? null) ===
+                (prevState.loadedMlxKvQuantRequested ?? null)) && {
+              mlxKvQuant: incomingMlxKvQuant,
+            }),
+            ...((hydratingExistingModel ||
+              prevState.mlxInt8Prefill ===
+                prevState.loadedMlxInt8PrefillRequested) && {
+              mlxInt8Prefill: incomingMlxInt8Prefill,
+            }),
+            ...((hydratingExistingModel ||
+              prevState.mlxAnePrefill ===
+                prevState.loadedMlxAnePrefillRequested) && {
+              mlxAnePrefill: incomingMlxAnePrefill,
+            }),
+            ...((hydratingExistingModel ||
+              prevState.mlxFastVerify ===
+                prevState.loadedMlxFastVerifyRequested) && {
+              mlxFastVerify: incomingMlxFastVerify,
+            }),
+            ...((hydratingExistingModel ||
+              prevState.mlxPreserveDtype === prevState.loadedMlxPreserveDtype) && {
+              mlxPreserveDtype: incomingMlxPreserveDtype,
+            }),
           }
         : {
-            // The verdict retires; the editable width is dormant, not wrong.
-            loadedMlxKvBitsRequested: null,
+            loadedMlxKvQuantRequested: null,
             mlxKvQuantReason: null,
             chatTemplateOverrideReason: null,
             mlxKvQuantNote: null,
+            loadedMlxInt8PrefillRequested: false,
+            loadedMlxAnePrefillRequested: false,
+            loadedMlxFastVerifyRequested: false,
+            loadedMlxPreserveDtype: false,
+            ...incomingMlxOffload,
           })),
-    // Recovery for a hydration this tab never saw, and only when nothing is
-    // staged: re-seeding over an earlier edit would discard it.
+    ...(seedLoadParams && {
+      npuPowerMode:
+        status.is_npu === true ? normalizeNpuPowerMode(status.npu_power_mode) : null,
+      npuPrefillChunkLen:
+        status.is_npu === true ? (status.npu_prefill_chunk_len ?? null) : null,
+      npuImgPreResize:
+        status.is_npu === true ? (status.npu_img_pre_resize ?? null) : null,
+    }),
+    // Baseline only, never the control: the echo is the RESOLVED count and would pin a blank
     ...(seedLoadParams &&
-      !hydratingExistingModel &&
-      status.is_mlx === true &&
-      status.mlx_kv_bits !== undefined &&
-      prevState.mlxKvBits === null &&
-      prevState.loadedMlxKvBitsRequested === null &&
-      prevState.mlxKvQuantReason === null &&
-      prevState.chatTemplateOverrideReason === null && {
-        mlxKvBits: status.mlx_kv_bits_requested ?? null,
-        loadedMlxKvBitsRequested: status.mlx_kv_bits_requested ?? null,
-        mlxKvQuantReason: status.mlx_kv_quant_reason ?? null,
-        chatTemplateOverrideReason: status.chat_template_override_reason ?? null,
-        mlxKvQuantNote: status.mlx_kv_quant_note ?? null,
-      }),
-    // Baseline only, never the control: the echo is the RESOLVED count and would
-    // pin a blank "server default" control. The rollback re-sends the baseline,
-    // so without this a rollback after a tab reload loses the override.
-    ...(seedLoadParams &&
-      status.requested_parallel_slots != null &&
-      (prevState.loadedNParallel === null || hydratingExistingModel) && {
+      status.requested_parallel_slots != null && {
         loadedNParallel: status.requested_parallel_slots,
       }),
-    // A slotless model must not keep the previous GGUF's baseline: the rollback
-    // re-sends it. /status omits the echo for non-GGUF and sends an explicit
-    // null for diffusion, so an absent field on a GGUF is an older backend.
+    // A slotless load must not keep the previous baseline, since rollback re-sends it.
     ...(seedLoadParams &&
-      (status.is_gguf === false || status.requested_parallel_slots === null) && {
+      status.requested_parallel_slots === null && {
         loadedNParallel: null,
       }),
-    // Per-model: a change underneath this tab blanks the control like
-    // performLoad's cross-model reset, or the old count follows onto the new
-    // model. The baseline above still carries the rollback.
+    // Per-model: a change underneath this tab blanks the control like performLoad's cross-model
+    // reset, or the old count follows onto the new model. The baseline still has the rollback.
     ...(seedLoadParams && slotsModelChanged && { nParallel: null }),
-    // AFTER that clear, which both a first hydration and a model change trip:
-    // either would leave the control blank while the model runs on a remembered
-    // override, so the next Apply would save the blank over it. Adopted only
-    // when the running count matches, proving it is this model's own.
+    ...(seedLoadParams &&
+      (prevState.loadedReasoningBudget === null ||
+        hydratingExistingModel ||
+        reasoningBudgetStatusChanged) &&
+      reasoningBudgetStatusFields),
+    // Rollback needs the request, not the effective environment-resolved value.
+    // Refresh on every settled echo: a same-model reload can change only the request.
+    ...(seedLoadParams && {
+      ...(!reasoningBudgetApplicable ||
+      status.requested_reasoning_budget !== undefined
+        ? {
+            loadedReasoningBudgetRequested: reasoningBudgetApplicable
+              ? (status.requested_reasoning_budget ?? -1)
+              : -1,
+          }
+        : {}),
+      ...(!reasoningBudgetApplicable ||
+      status.requested_reasoning_budget_message !== undefined
+        ? {
+            loadedReasoningBudgetMessageRequested: reasoningBudgetApplicable
+              ? (status.requested_reasoning_budget_message ?? "")
+              : "",
+          }
+        : {}),
+    }),
+    // AFTER that clear, or the next Apply would save a blank over a remembered override.
     ...(seedLoadParams &&
       (slotsUnseeded || slotsModelChanged) &&
       rememberedNParallel != null &&
       rememberedNParallel === status.requested_parallel_slots && {
         nParallel: rememberedNParallel,
       }),
-    // What the running server was actually invoked with. Without this a tab opened
-    // while a model was already loaded knows nothing about its pass-through
-    // arguments (the switch path is where they were recorded), and a rollback after
-    // a failed switch restores that model without them: the failed target is left
-    // resident, so an omitted field cannot inherit across models either.
-    //
-    // Adopted from every settled status, not only a first read or a model change:
-    // another tab or an API client can reload the SAME model and variant with
-    // different arguments, or with none, and a baseline pinned at the first read
-    // would resend the old list from the rollback path and resurrect arguments that
-    // are not running. seedLoadParams is the guard that matters here, and it is the
-    // same one the rest of this block uses: while a load is in flight performLoad
-    // owns these values, so a poll that answers mid-switch cannot overwrite them.
-    // A backend that does not publish the field changes nothing.
-    ...(status.requested_llama_extra_args !== undefined &&
-      (status.is_gguf ?? true) &&
-      seedLoadParams && {
-        loadedLlamaExtraArgs: status.requested_llama_extra_args ?? null,
-      }),
-    // one rule per batch pair, see resolveBatchSizeSeed
+    // Adopt the running server's extra args every settle, so rollbacks restore what ran.
+    ...resolveLlamaExtraArgsSeed({
+      incoming: status.requested_llama_extra_args,
+      isGguf: status.is_gguf ?? true,
+      hydratingExistingModel,
+      seedLoadParams,
+    }),
     ...("loaded" in nBatchSeed && { loadedNBatch: nBatchSeed.loaded ?? null }),
     ...("value" in nBatchSeed && { nBatch: nBatchSeed.value ?? null }),
     ...("loaded" in nUbatchSeed && {
@@ -585,6 +708,12 @@ export function applyActiveModelStatusToStore(
       loadedLoadMode: loadModeSeed.loaded ?? null,
     }),
     ...("value" in loadModeSeed && { loadMode: loadModeSeed.value ?? null }),
+    ...("loaded" in engramPrecisionSeed && {
+      loadedEngramPrecision: engramPrecisionSeed.loaded ?? null,
+    }),
+    ...("value" in engramPrecisionSeed && {
+      engramPrecision: engramPrecisionSeed.value ?? null,
+    }),
     ...("loaded" in specDraftCacheSeed && {
       loadedSpecDraftCacheDtype: specDraftCacheSeed.loaded ?? null,
     }),
@@ -601,12 +730,7 @@ export function applyActiveModelStatusToStore(
       loadedCacheRam: cacheRamSeed.loaded ?? null,
     }),
     ...("value" in cacheRamSeed && { cacheRam: cacheRamSeed.value ?? null }),
-    // A swap under this tab resets the controls too, but that clear belongs INSIDE
-    // resolveBatchSizeSeed (modelChanged), not after it: unlike the slot count above,
-    // the batch echo is the REQUESTED size, so a blanket null here would also discard
-    // the value the seed just adopted from the new model's own echo. The control would
-    // then read "default" while the server runs an explicit -b / -ub, and the next
-    // Reload or Apply, which omits a blank field, would silently revert it.
+    // The model-change clear lives inside resolveBatchSizeSeed; nulling here drops adopted sizes.
     ...(seedLoadParams &&
       (batchesUnseeded || slotsModelChanged) &&
       rememberedNBatch != null &&
@@ -619,19 +743,12 @@ export function applyActiveModelStatusToStore(
       rememberedNUbatch === status.requested_n_ubatch && {
         nUbatch: rememberedNUbatch,
       }),
-    // Re-seed on first hydration, model/variant changes, or a same-model backend
-    // placement change. gpuStatusFields preserves dirty local edits in the last
-    // case while advancing their loaded baselines.
     ...(seedLoadParams &&
       (prevState.loadedGpuMemoryMode === null ||
         hydratingExistingModel ||
-        gpuStatusChanged) &&
-      gpuStatusFields),
-    // The one load param that only ever seeded from null, so a switch left the previous model's
-    // template in the store, which the Hub settings page reads as the new model's loaded config:
-    // Apply then saves A's template under B. A same-model reload from another client moves it
-    // too, so the seed also follows a changed status the way the GPU group above does: baseline
-    // always, control only while it still sits on that baseline. See resolveChatTemplateSeed.
+        placementOrContextChanged) &&
+      placementAndContextFields),
+    // Follow status like the GPU group, or Apply saves model A's template under B.
     ...resolveChatTemplateSeed({
       incoming: status.chat_template_override,
       previous: {
@@ -648,18 +765,14 @@ export function applyActiveModelStatusToStore(
   if (
     supportsReasoning &&
     hydratingExistingModel &&
-    storedReasoningEnabled === null
+    storedReasoningEnabled === null &&
+    pinnedThinking === null
   ) {
-    // Anchored regex: first "Xb" / "X.Xb" after start-of-string or
-    // [-_/.] so the version literal in "qwen3.5" / "qwen3.6" doesn't match
-    // first, and for "Qwen3.5-35B-A3B" the result is 35 (total params),
-    // not 3 (MoE active params). Mirrors the regex in
-    // use-chat-model-runtime.ts and the inline one in llama_cpp.py.
+    // Anchored size regex; mirrors use-chat-model-runtime.ts and the inline regex in llama_cpp.py.
     let reasoningDefault = true;
     const mid = checkpointId.toLowerCase();
     if (mid.includes("qwen3.5") || mid.includes("qwen3.6")) {
-      // Scan path segments right to left so the size nearest the leaf wins over
-      // a size-like parent dir; trailing boundary prevents matching "8bit".
+      // Scan segments right to left; the trailing boundary prevents matching "8bit".
       const sizeRe = /(?:^|[-_.])(\d+\.?\d*)\s*([bm])(?:$|[-_.])/;
       const sizeMatch = mid
         .replace(/\\/g, "/")
@@ -677,50 +790,64 @@ export function applyActiveModelStatusToStore(
     useChatRuntimeStore.setState({ reasoningEnabled: reasoningDefault });
   }
 
-  // Every status merge carries the base family recommendation, including the
-  // refresh immediately after performLoad. Layer the active Qwen mode over it
-  // so that refresh cannot undo performLoad's thinking table. This also covers
-  // startup/CLI/external adoption, while model memory still wins because this
-  // remains a defaults update.
+  noteLoadedModelReasoningMode(
+    checkpointId,
+    reasoningAlwaysOn || useChatRuntimeStore.getState().reasoningEnabled,
+  );
+
+  // Layer the active Qwen mode over the family defaults so a refresh cannot undo performLoad.
   if (status.inference && supportsReasoning) {
     const current = useChatRuntimeStore.getState();
-    const qwenParams = resolveQwenThinkingParams(
-      checkpointId,
-      reasoningAlwaysOn || current.reasoningEnabled,
+    const qwenParams = recommendedValuesForPick(
+      resolveQwenThinkingParams(
+        checkpointId,
+        reasoningAlwaysOn || current.reasoningEnabled,
+      ),
+      current.activePresetSource,
+      current.presetEditedKeys,
     );
-    if (qwenParams !== null && current.activePresetSource === "builtin-default") {
+    if (qwenParams !== null) {
       current.setParams(
         { ...current.params, ...qwenParams },
         {
           fromModelDefaults: true,
-          maxTokensCap: status.context_length ?? undefined,
+          maxTokensCap: replayMaxTokensCap(status.context_length),
+          migrateOwnedGlobalQwenDefaults:
+            options.adoptingExistingServerModel === true,
         },
       );
     }
   }
 }
 
-/**
- * Adopt the model already loaded on the inference server (e.g. via
- * ``unsloth studio run -m``) into the chat UI checkpoint without
- * triggering a new /api/inference/load.
- */
-export async function tryAdoptServerActiveModel(): Promise<boolean> {
+export async function tryAdoptServerActiveModel(options?: {
+  allowWhileModelLoading?: boolean;
+  status?: InferenceStatusResponse;
+}): Promise<boolean> {
   const store = useChatRuntimeStore.getState();
   if (store.params.checkpoint) {
     return true;
   }
-
-  let status: InferenceStatusResponse;
-  try {
-    status = await getInferenceStatus();
-  } catch {
-    // Status endpoint unavailable: fall back to the normal auto-load path.
+  if (store.modelLoading && !options?.allowWhileModelLoading) {
     return false;
   }
-  // Not something chat can adopt; the sweep below picks a real chat model, which evicts
-  // it exactly as an image load would.
-  if (!status.active_model || isSpeechOnlyStatus(status)) {
+  let status: InferenceStatusResponse;
+  if (options?.status) {
+    status = options.status;
+  } else {
+    try {
+      status = await getInferenceStatus();
+    } catch {
+      return false;
+    }
+  }
+  // Not chat-adoptable; the sweep picks a real chat model, which evicts it.
+  if (
+    !status.active_model ||
+    (status.loading?.length ?? 0) > 0 ||
+    isSpeechOnlyStatus(status) ||
+    isTranslationHeldSlot(status.active_model, null)
+  ) {
     return false;
   }
 
@@ -729,16 +856,21 @@ export async function tryAdoptServerActiveModel(): Promise<boolean> {
     return false;
   }
 
-  // Re-check after the await: keep a checkpoint the user picked meanwhile.
-  const previousCheckpoint = useChatRuntimeStore.getState().params.checkpoint;
-  if (previousCheckpoint) {
-    return true;
+  const latest = useChatRuntimeStore.getState();
+  const previousCheckpoint = latest.params.checkpoint;
+  if (
+    previousCheckpoint ||
+    (latest.modelLoading && !options?.allowWhileModelLoading)
+  ) {
+    return !!previousCheckpoint;
   }
-  const previousGgufVariant = useChatRuntimeStore.getState().activeGgufVariant;
+  const previousGgufVariant = latest.activeGgufVariant;
   store.setCheckpoint(checkpointId, status.gguf_variant);
   applyActiveModelStatusToStore(status, {
     previousCheckpoint,
     previousGgufVariant,
+    seedLoadParams: options?.allowWhileModelLoading,
+    adoptingExistingServerModel: true,
   });
   return true;
 }

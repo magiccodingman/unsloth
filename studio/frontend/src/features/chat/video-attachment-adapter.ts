@@ -14,6 +14,7 @@ import type {
   PendingAttachment,
 } from "@assistant-ui/react";
 import { toast } from "sonner";
+import { externalModelTakesVideo } from "./external-providers";
 import { externalModelLabel } from "./lib/external-model-label";
 import { useChatRuntimeStore } from "./stores/chat-runtime-store";
 
@@ -25,9 +26,7 @@ function newAttachmentId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/** Video shares the "Add photos & files" picker, like audio. llama-server
- * samples the clip into frames with ffmpeg, so the container is forwarded
- * untouched. */
+/** llama-server samples frames with ffmpeg, so the container is forwarded untouched. */
 export class VideoAttachmentAdapter implements AttachmentAdapter {
   accept = VIDEO_ACCEPT;
   private readonly attachmentIds = new Set<string>();
@@ -38,21 +37,17 @@ export class VideoAttachmentAdapter implements AttachmentAdapter {
     const activeModel = state.models.find((m) => m.id === checkpoint);
     const modelLoaded = !!checkpoint && !state.modelLoading;
     let unavailableReason: string | null = null;
-    if (!modelLoaded) {
-      // Mirror the image and audio gates: a failed load reads differently from
-      // no model picked.
-      unavailableReason = state.lastModelLoadError
-        ? "The last model failed to load. Check the server logs, then load a model before adding video."
-        : "Load a model before adding video.";
-    } else if (!activeModel?.hasVideoInput) {
+    if (
+      modelLoaded &&
+      !activeModel?.hasVideoInput &&
+      !externalModelTakesVideo(checkpoint)
+    ) {
       const label =
         activeModel?.name ||
         externalModelLabel(checkpoint) ||
         checkpoint ||
         "Current model";
-      // Three causes land here and the server does not say which, so name all
-      // three: /props reports video only when all of them line up.
-      unavailableReason = `${label} cannot accept video. Video needs a GGUF model whose mmproj supports video, a llama.cpp build with video enabled, and ffmpeg installed on this machine.`;
+      unavailableReason = `${label} cannot accept video. Video needs a GGUF model whose mmproj supports video, with a llama.cpp build with video enabled and ffmpeg installed on this machine, or an MLX vision model that reads video.`;
     }
     if (unavailableReason) {
       toast.error(unavailableReason);
@@ -95,9 +90,7 @@ export class VideoAttachmentAdapter implements AttachmentAdapter {
             type: "file",
             filename: attachment.name,
             data,
-            // Normalised at pick time: the extractor keys off this, and a
-            // browser that answered "" or application/octet-stream for an mkv
-            // would otherwise cost the clip silently.
+            // Browsers may report "" or octet-stream for mkv, and the extractor keys off this.
             mimeType: attachment.contentType || "video/mp4",
           },
         ],

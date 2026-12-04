@@ -5,14 +5,16 @@ import {
   DEFAULT_INFERENCE_PARAMS,
   type InferenceParams,
 } from "../types/runtime";
+import { effectiveMinPMode } from "../lib/min-p-policy.ts";
 import type { PresetLoadConfig } from "./preset-load-config";
 
 export const defaultInferenceParams = DEFAULT_INFERENCE_PARAMS;
 
+export const MAX_TOKENS_MIN = 64;
+
 export interface Preset {
   name: string;
   params: InferenceParams;
-  /** Optional GGUF/load knobs captured with the preset. */
   loadConfig?: PresetLoadConfig;
 }
 
@@ -22,6 +24,7 @@ export type PresetOwnedParams = Pick<
   | "topP"
   | "topK"
   | "minP"
+  | "minPMode"
   | "repetitionPenalty"
   | "presencePenalty"
   | "maxTokens"
@@ -42,6 +45,56 @@ export type ChatPresetSource = "builtin-default" | "custom" | "modified";
 
 export function getPresetSource(name: string): ChatPresetSource {
   return name === "Default" ? "builtin-default" : "custom";
+}
+
+/** The values a loaded model's recommendation (and the Qwen thinking table) can set. */
+export const RECOMMENDED_SAMPLING_KEYS = [
+  "temperature",
+  "topP",
+  "topK",
+  "minP",
+  "presencePenalty",
+  "maxTokens",
+] as const satisfies readonly (keyof InferenceParams)[];
+
+export type RecommendedSamplingKey = (typeof RECOMMENDED_SAMPLING_KEYS)[number];
+
+export function isRecommendedSamplingKey(
+  key: string,
+): key is RecommendedSamplingKey {
+  return (RECOMMENDED_SAMPLING_KEYS as readonly string[]).includes(key);
+}
+
+/** The recommended key a Run settings edit of `key` moves, if any. */
+export function editedSamplingKey(key: string): RecommendedSamplingKey | undefined {
+  const sampling = key === "minPMode" ? "minP" : key;
+  return isRecommendedSamplingKey(sampling) ? sampling : undefined;
+}
+
+/** The recommended keys the active pick keeps instead of taking the loaded model's values: a custom
+ *  preset keeps them all, Default none, and an edited Default only the ones the user moved. */
+function heldRecommendedKeys(
+  presetSource: ChatPresetSource,
+  presetEditedKeys: readonly RecommendedSamplingKey[],
+): ReadonlySet<RecommendedSamplingKey> {
+  if (presetSource === "builtin-default") return new Set();
+  if (presetSource === "custom") return new Set(RECOMMENDED_SAMPLING_KEYS);
+  return new Set(presetEditedKeys);
+}
+
+export function recommendedValuesForPick<T extends Partial<InferenceParams>>(
+  values: T | null,
+  presetSource: ChatPresetSource,
+  presetEditedKeys: readonly RecommendedSamplingKey[],
+): Partial<T> | null {
+  if (values === null) return null;
+  const held = heldRecommendedKeys(presetSource, presetEditedKeys);
+  const kept = Object.fromEntries(
+    Object.entries(values).filter(
+      ([key]) => !(isRecommendedSamplingKey(key) && held.has(key)),
+    ),
+  ) as Partial<T>;
+  return Object.keys(kept).length > 0 ? kept : null;
 }
 
 export function getUniquePresetName(
@@ -107,12 +160,13 @@ export function getPresetOwnedParams(
     topP: params.topP,
     topK: params.topK,
     minP: params.minP,
+    minPMode: effectiveMinPMode(params),
     repetitionPenalty: params.repetitionPenalty,
     presencePenalty: params.presencePenalty,
     maxTokens: params.maxTokens,
     systemPrompt: params.systemPrompt ?? "",
     systemVariables: params.systemVariables ?? "",
-    // Normalised, so a preset saved before the field existed never reads as modified.
+    // Normalised so presets saved before the field existed are not modified.
     seed: params.seed ?? null,
   };
 }
@@ -128,6 +182,7 @@ export function isSamePresetConfig(
     left.topP === right.topP &&
     left.topK === right.topK &&
     left.minP === right.minP &&
+    left.minPMode === right.minPMode &&
     left.repetitionPenalty === right.repetitionPenalty &&
     left.presencePenalty === right.presencePenalty &&
     left.maxTokens === right.maxTokens &&
@@ -155,6 +210,19 @@ export function applyPresetParams(
   return {
     ...current,
     ...getPresetOwnedParams(preset),
+  };
+}
+
+export function applyPresetForProvider(
+  current: InferenceParams,
+  preset: Preset,
+  providerType: string | null | undefined,
+): InferenceParams {
+  const applied = applyPresetParams(current, preset.params);
+  if (preset.name !== "Default") return applied;
+  return {
+    ...applied,
+    minPMode: providerType === "vllm" ? "server-default" : effectiveMinPMode(current),
   };
 }
 
@@ -267,11 +335,16 @@ export function mergeBackendRecommendedInference({
   response,
   modelId,
   presetSource,
+  presetEditedKeys,
+  loadedContextLength,
 }: {
   current: InferenceParams;
   response: BackendInferenceEnvelope;
   modelId: string;
   presetSource: ChatPresetSource;
+  presetEditedKeys: readonly RecommendedSamplingKey[];
+  /** The constructor's reading, not the raw field, which may echo the request. */
+  loadedContextLength: number | null;
 }): InferenceParams {
   const inference = response.inference;
   const next: InferenceParams = {
@@ -283,15 +356,11 @@ export function mergeBackendRecommendedInference({
         : current.trustRemoteCode,
   };
 
-  if (presetSource !== "builtin-default") {
-    return next;
-  }
-
-  const defaultMaxTokens = response.is_gguf
-    ? (response.context_length ?? current.maxTokens)
-    : 4096;
-  return {
-    ...next,
+  const defaultMaxTokens = localMaxTokensCeiling(
+    loadedContextLength,
+    unreportedWindowMaxTokens(response.is_gguf ?? false, current.maxTokens),
+  );
+  const recommended: Pick<InferenceParams, RecommendedSamplingKey> = {
     maxTokens: defaultMaxTokens,
     temperature:
       toFiniteNumber(inference?.temperature) ??
@@ -303,6 +372,10 @@ export function mergeBackendRecommendedInference({
       toFiniteNumber(inference?.presence_penalty) ??
       defaultInferenceParams.presencePenalty,
   };
+  return {
+    ...next,
+    ...recommendedValuesForPick(recommended, presetSource, presetEditedKeys),
+  };
 }
 
 export function resolveLoadMaxSeqLength({
@@ -310,50 +383,122 @@ export function resolveLoadMaxSeqLength({
   ggufVariant,
   isGguf,
   customContextLength,
-  ggufContextLength,
-  currentCheckpoint,
-  activeGgufVariant,
-  maxSeqLength,
-  presetSource,
+  isMlx,
+  pinnedMaxSeqLength,
+  defaultMaxSeqLength,
 }: {
   modelId: string;
   ggufVariant?: string | null;
   isGguf?: boolean | null;
   customContextLength: number | null;
-  ggufContextLength: number | null;
-  currentCheckpoint: string;
-  activeGgufVariant?: string | null;
-  maxSeqLength: number;
-  presetSource: ChatPresetSource;
+  isMlx?: boolean | null;
+  pinnedMaxSeqLength: number | null;
+  defaultMaxSeqLength: number;
 }): number {
   const isDirectGgufFile = modelId.toLowerCase().endsWith(".gguf");
   const isGgufLoad = isGguf === true || ggufVariant != null || isDirectGgufFile;
-  const isReloadingCurrentGguf =
-    isGgufLoad &&
-    currentCheckpoint === modelId &&
-    (ggufVariant ?? null) === (activeGgufVariant ?? null);
 
   if (customContextLength != null) {
     return customContextLength;
   }
-  if (isGgufLoad && presetSource === "builtin-default") {
-    return 0;
-  }
-  if (isReloadingCurrentGguf) {
-    return ggufContextLength ?? 0;
-  }
+  // Auto fits every GGUF load again, a same-model reload included: the resident window was sized
+  // for the KV cache type, projector and GPUs it launched with, and the reload may change them.
   if (isGgufLoad) {
     return 0;
   }
-  return maxSeqLength;
+  if (pinnedMaxSeqLength != null) {
+    return pinnedMaxSeqLength;
+  }
+  return unpinnedLoadContext(isGgufLoad, isMlx, defaultMaxSeqLength);
 }
 
-/**
- * Adjust a resolved max-seq-length for the GPU Memory mode. Under Manual + Auto
- * layers (GGUF, gpuLayers < 0) llama.cpp's --fit owns context sizing, so send 0
- * (the backend omits -c) unless the user pinned a length; every other case keeps
- * the resolved fallback. Shared by every GGUF load path so they can't drift.
- */
+/** Older MLX records keep the pin in `maxSeqLength`; llama.cpp's is not a pin. */
+export function loadRequestContextPin(
+  customContextLength: number | null,
+  isMlx: boolean | null | undefined,
+  pinnedMaxSeqLength: number | null,
+): number | null {
+  return customContextLength ?? (isMlx ? pinnedMaxSeqLength : null);
+}
+
+/** llama.cpp pins only under manual memory + auto layers; any positive MLX request is a pin. */
+export function retainedContextPin({
+  isMlx,
+  requestedContextLength,
+}: {
+  isMlx?: boolean | null;
+  requestedContextLength: number | null;
+}): number | null {
+  return isMlx && (requestedContextLength ?? 0) > 0 ? requestedContextLength : null;
+}
+
+/** Unpinned windows are not recorded, except llama.cpp whose window depends on the machine. */
+export function capturedContextLength({
+  isGguf,
+  controlPin,
+  loadedContextLength,
+}: {
+  isGguf: boolean;
+  controlPin: number | null | undefined;
+  loadedContextLength: number | null | undefined;
+}): number | null {
+  return controlPin ?? (isGguf ? (loadedContextLength ?? null) : null);
+}
+
+/** The reported window, not the request, which may be a sentinel. */
+export function loadedContextForParams(
+  reportedContextLength: number | null | undefined,
+  requestedMaxSeqLength: number,
+  previousMaxSeqLength: number,
+): number {
+  if (reportedContextLength != null) {
+    return reportedContextLength;
+  }
+  return requestedMaxSeqLength > 0 ? requestedMaxSeqLength : previousMaxSeqLength;
+}
+
+export function unreportedWindowMaxTokens(
+  isGguf: boolean,
+  currentMaxTokens: number,
+): number {
+  return isGguf ? currentMaxTokens : defaultInferenceParams.maxSeqLength;
+}
+
+/** The control's minimum outranks the window so the slider stays operable. */
+export function localMaxTokensCeiling(
+  loadedContextLength: number | null,
+  unreportedWindowFallback: number,
+): number {
+  return Math.max(MAX_TOKENS_MIN, loadedContextLength ?? unreportedWindowFallback);
+}
+
+export function replayMaxTokensCap(
+  loadedContextLength: number | null | undefined,
+): number | undefined {
+  return loadedContextLength == null
+    ? undefined
+    : Math.max(MAX_TOKENS_MIN, loadedContextLength);
+}
+
+/** `maxSeqLength` may hold a resolved window, which must not carry into the next model. */
+export function unpinnedDefaultRequest(
+  outgoingSizedItsOwnWindow: boolean | null | undefined,
+  sessionMaxSeqLength: number | null | undefined,
+  appDefault: number,
+): number {
+  if (outgoingSizedItsOwnWindow) return appDefault;
+  return sessionMaxSeqLength || appDefault;
+}
+
+export function unpinnedLoadContext(
+  isGgufLoad: boolean,
+  isMlx: boolean | null | undefined,
+  appDefault: number,
+): number {
+  return isGgufLoad || isMlx ? 0 : appDefault;
+}
+
+/** Under Manual + Auto layers, --fit owns context, so send 0 unless the user pinned one. */
 export function resolveFitMaxSeqLength(
   isGguf: boolean | null | undefined,
   gpuMemoryMode: "auto" | "manual",
@@ -365,26 +510,7 @@ export function resolveFitMaxSeqLength(
   return customContextLength && customContextLength > 0 ? customContextLength : 0;
 }
 
-/**
- * The context pin a completed load leaves behind: the Context Length the user
- * EXPLICITLY set for it, or null for Auto.
- *
- * Takes the user's setting, never the n_ctx that went on the wire. The wire
- * value cannot answer this: `resolveLoadMaxSeqLength`'s isReloadingCurrentGguf
- * branch sends the resolved context on a same-model reload so the reload does
- * not resize, so under a custom or modified preset an Auto load puts a positive
- * n_ctx on the wire too. Reading a pin back out of that turned Auto into a
- * numeric pin at the current context on any same-model reload, after which a GPU
- * memory change could no longer auto-resize.
- *
- * Takes no GPU Memory mode, deliberately. `resolveLoadMaxSeqLength` honors a pin
- * in every mode, but the predicate this replaces kept one only under Manual +
- * Auto layers: a survival rule narrower than the send rule, so a load on Default
- * sent the user's pin and then dropped it on completion. That was the bug.
- *
- * Callers keep their own isGguf/targetIsGguf guard inline: a non-GGUF load has
- * no n_ctx, and its max_seq_length must not be pinned as one.
- */
+/** The user's explicit Context Length or null; never derived from the wire n_ctx. */
 export function resolveExplicitCtxPin(
   customContextLength: number | null | undefined,
 ): number | null {

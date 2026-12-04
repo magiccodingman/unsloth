@@ -16,7 +16,6 @@ interface DeltaFragment {
   arguments: string;
 }
 
-/** Accumulate `delta.tool_calls[]` fragments the way the chat adapter does. */
 function accumulate(
   fragments: DeltaFragment[],
 ): (StreamedToolCallPart & { argsText: string })[] {
@@ -150,11 +149,12 @@ test("replayed arguments keep parsable text and fall back otherwise", () => {
     toolCallReplayArguments('{"query":"first"}', { query: "first" }),
     '{"query":"first"}',
   );
+  // Legacy stored threads can hold two glued calls; `_raw` is an adapter marker, not a tool param.
   assert.equal(
     toolCallReplayArguments('{"query":"first"}{"query":"second"}', {
       _raw: '{"query":"first"}{"query":"second"}',
     }),
-    '{"_raw":"{\\"query\\":\\"first\\"}{\\"query\\":\\"second\\"}"}',
+    "{}",
   );
   assert.equal(
     toolCallReplayArguments("", { query: "first" }),

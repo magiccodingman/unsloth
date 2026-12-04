@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-import { getInferenceStatus, loadModel } from "@/features/chat";
+import { usePlatformStore } from "@/config/env";
+import {
+  getInferenceStatus,
+  loadModel,
+  offloadCountsFrom,
+  offloadWarning,
+  validateModel,
+} from "@/features/chat";
+import { unpinnedLoadContext } from "@/features/chat/presets/preset-policy";
+// eslint-disable-next-line no-restricted-imports -- Avoid the hub barrel's React and download-manager exports.
+import { isOllamaModelId, withoutNamedQuant } from "@/features/hub/lib/model-identity";
+import { DEFAULT_MAX_SEQ_LENGTH, isServedByMlx } from "@/features/model-picker";
 import { createLoadingToastIcon, toast } from "@/lib/toast";
 import { toastError } from "@/shared/toast";
 import { useCallback, useEffect, useState } from "react";
@@ -68,6 +79,12 @@ type LocalModelSelection = {
   target: string;
   ggufVariant: string;
   aliases: string[];
+  requestedContextLength?: number | null;
+  isMlx?: boolean;
+  /** Requested, not effective, budget: the effective one folds in LLAMA_ARG_THINK_BUDGET*,
+   *  which no request can express, so comparing against it would reload forever. */
+  reasoningBudget?: number;
+  reasoningBudgetMessage?: string;
 };
 
 type LocalModelLoadPlan =
@@ -215,20 +232,88 @@ function localSelectionMatchesActive(input: {
   );
 }
 
-async function isLocalModelAlreadyLoaded(
+/** One blob has three spellings and can carry two tags, so a disagreement is put to the server. */
+async function localSelectionMatchesResident(input: {
+  target: string;
+  ggufVariant: string;
+  activeModel: string | null | undefined;
+  activeVariant: string;
+}): Promise<boolean> {
+  if (localSelectionMatchesActive(input)) {
+    return true;
+  }
+  if (!isOllamaModelId(input.target)) {
+    return false;
+  }
+  try {
+    const validated = await validateModel({
+      // biome-ignore lint/style/useNamingConvention: api schema
+      model_path: input.target,
+      // biome-ignore lint/style/useNamingConvention: api schema
+      hf_token: null,
+      // Only `resident` is read; these are the /validate defaults.
+      // biome-ignore lint/style/useNamingConvention: api schema
+      max_seq_length: 0,
+      // biome-ignore lint/style/useNamingConvention: api schema
+      load_in_4bit: true,
+      // biome-ignore lint/style/useNamingConvention: api schema
+      is_lora: false,
+    });
+    return validated.resident === true;
+  } catch {
+    return false;
+  }
+}
+
+/** llama.cpp echoes n_ctx while Auto and MLX does not, so only a pinning request counts. */
+function contextIntent(
+  value: number | null | undefined,
+  isMlx: boolean | null | undefined,
+): number | null {
+  return isMlx && typeof value === "number" && value > 0 ? value : null;
+}
+
+export async function isLocalModelAlreadyLoaded(
   selection: LocalModelSelection,
 ): Promise<boolean> {
-  const { target, ggufVariant } = selection;
+  const {
+    target,
+    ggufVariant,
+    requestedContextLength,
+    reasoningBudget,
+    reasoningBudgetMessage,
+  } = selection;
   try {
-    const status = await getInferenceStatus();
-    return localSelectionMatchesActive({
-      target,
-      ggufVariant,
-      activeModel: status.model_identifier ?? status.active_model,
-      activeVariant: status.gguf_variant?.trim() ?? "",
-    });
+    const named = `${target}:${ggufVariant}`;
+    const served = ggufVariant && withoutNamedQuant(named, ggufVariant) === target;
+    const status = await getInferenceStatus(undefined, served ? named : undefined);
+    if (
+      !(await localSelectionMatchesResident({
+        target,
+        ggufVariant,
+        activeModel: withoutNamedQuant(
+          status.model_identifier ?? status.active_model ?? "",
+          status.gguf_variant,
+        ),
+        activeVariant: status.gguf_variant?.trim() ?? "",
+      }))
+    ) {
+      return false;
+    }
+    const residentIsMlx = status.is_mlx ?? false;
+    if (
+      contextIntent(requestedContextLength, residentIsMlx) !==
+      contextIntent(status.requested_context_length, residentIsMlx)
+    ) {
+      return false;
+    }
+    // A recipe asks for default reasoning; both sides are requested values so this cannot loop.
+    return (
+      (reasoningBudget ?? -1) === (status.requested_reasoning_budget ?? -1) &&
+      (reasoningBudgetMessage ?? "") ===
+        (status.requested_reasoning_budget_message ?? "")
+    );
   } catch {
-    // Fall through to load attempt; the backend will re-error if needed.
     return false;
   }
 }
@@ -236,7 +321,13 @@ async function isLocalModelAlreadyLoaded(
 async function loadLocalModelSelection(
   selection: LocalModelSelection,
 ): Promise<string | null> {
-  const { target, ggufVariant } = selection;
+  const {
+    target,
+    ggufVariant,
+    requestedContextLength,
+    reasoningBudget,
+    reasoningBudgetMessage,
+  } = selection;
   const modelLabel = ggufVariant ? `${target} (${ggufVariant})` : target;
   let loadToastDismissed = false;
   const toastId = toast.message(`Loading ${modelLabel}...`, {
@@ -250,13 +341,29 @@ async function loadLocalModelSelection(
   });
   try {
     const isGguf = GGUF_MODEL_PATTERN.test(target) || Boolean(ggufVariant);
-    await loadModel({
+    const platform = usePlatformStore.getState();
+    const loadResp = await loadModel({
       // biome-ignore lint/style/useNamingConvention: api schema
       model_path: target,
       // biome-ignore lint/style/useNamingConvention: api schema
       hf_token: null,
       // biome-ignore lint/style/useNamingConvention: api schema
-      max_seq_length: isGguf ? 0 : 4096,
+      max_seq_length:
+        requestedContextLength ??
+        unpinnedLoadContext(
+          isGguf,
+          isServedByMlx(
+            isGguf,
+            platform.deviceType,
+            platform.chatOnlyReason,
+            platform.mlxInference,
+          ),
+          DEFAULT_MAX_SEQ_LENGTH,
+        ),
+      // biome-ignore lint/style/useNamingConvention: api schema
+      reasoning_budget: reasoningBudget ?? -1,
+      // biome-ignore lint/style/useNamingConvention: api schema
+      reasoning_budget_message: reasoningBudgetMessage ?? "",
       // biome-ignore lint/style/useNamingConvention: api schema
       load_in_4bit: true,
       // biome-ignore lint/style/useNamingConvention: api schema
@@ -274,15 +381,18 @@ async function loadLocalModelSelection(
       // biome-ignore lint/style/useNamingConvention: api schema
       tensor_parallel: false,
     });
+    const offloadNotice = offloadWarning(offloadCountsFrom(loadResp));
     const successOptions = {
-      description: undefined,
-      duration: 2000,
+      description: offloadNotice?.description,
+      duration: offloadNotice ? 8000 : 2000,
       icon: undefined,
     };
+    const title = `Loaded ${modelLabel}${offloadNotice?.titleSuffix ?? ""}`;
+    const showToast = offloadNotice ? toast.warning : toast.success;
     if (loadToastDismissed) {
-      toast.success(`Loaded ${modelLabel}`, successOptions);
+      showToast(title, successOptions);
     } else {
-      toast.success(`Loaded ${modelLabel}`, { ...successOptions, id: toastId });
+      showToast(title, { ...successOptions, id: toastId });
     }
     return null;
   } catch (error) {
@@ -314,6 +424,10 @@ async function getActiveLocalModelSelection(): Promise<LocalModelSelection | nul
       target,
       ggufVariant: status.gguf_variant?.trim() ?? "",
       aliases: ["previous Chat model"],
+      requestedContextLength: status.requested_context_length ?? null,
+      isMlx: status.is_mlx ?? false,
+      reasoningBudget: status.requested_reasoning_budget ?? -1,
+      reasoningBudgetMessage: status.requested_reasoning_budget_message ?? "",
     };
   } catch {
     return null;
@@ -338,6 +452,10 @@ async function getRestorableActiveLocalModelSelection(): Promise<RestorableLocal
         target,
         ggufVariant: status.gguf_variant?.trim() ?? "",
         aliases: ["previous Chat model"],
+        requestedContextLength: status.requested_context_length ?? null,
+        isMlx: status.is_mlx ?? false,
+        reasoningBudget: status.requested_reasoning_budget ?? -1,
+        reasoningBudgetMessage: status.requested_reasoning_budget_message ?? "",
       },
       unrestorableLabel: null,
     };
@@ -353,7 +471,11 @@ function isSameLocalModelSelection(
   return Boolean(
     left &&
       left.target.toLowerCase() === right.target.toLowerCase() &&
-      left.ggufVariant === right.ggufVariant,
+      left.ggufVariant === right.ggufVariant &&
+      contextIntent(left.requestedContextLength, left.isMlx) ===
+        contextIntent(right.requestedContextLength, right.isMlx) &&
+      (left.reasoningBudget ?? -1) === (right.reasoningBudget ?? -1) &&
+      (left.reasoningBudgetMessage ?? "") === (right.reasoningBudgetMessage ?? ""),
   );
 }
 
@@ -581,9 +703,7 @@ export function useRecipeExecutions({
 
     resetForRecipe();
 
-    // Seed previewRows from the recipe's original run.rows (the loaded JSON, not
-    // the rebuilt payload, which hardcodes 5). Templates ship a suggested preview
-    // size (e.g. GitHub Support Bot: 10); honor it so users don't see a surprise 5.
+    // Seed previewRows from the loaded JSON's run.rows; the rebuilt payload hardcodes 5.
     if (
       typeof initialRunRows === "number" &&
       Number.isFinite(initialRunRows) &&
@@ -810,9 +930,7 @@ export function useRecipeExecutions({
         return false;
       }
 
-      // Flip to the Runs pane before validation starts. Validation can re-crawl
-      // the seed (seconds for the github_repo reader); runExecution() later no-ops
-      // this callback if the view has already been flipped.
+      // Flip to Runs before validation, which can re-crawl the seed for seconds.
       onExecutionStart?.();
 
       const normalizedRows = sanitizeExecutionRows(rows, kind);
@@ -828,11 +946,8 @@ export function useRecipeExecutions({
         return false;
       }
 
-      // Recipe and Chat share one singleton local inference backend. This direct
-      // load is a point-in-time handoff to job creation, not a lease: if Chat
-      // swaps models after this succeeds, the backend runs against current state.
-      // A future generation token should be validated across this load and the
-      // `/jobs` loaded-model gate.
+      // Recipe and Chat share one local backend: this load is a handoff, not a lease, so a later Chat
+      // model swap can still change what the job runs against.
       const restorePrevious = await prepareLocalModelForExecution(payload);
       if (restorePrevious === false) {
         return false;

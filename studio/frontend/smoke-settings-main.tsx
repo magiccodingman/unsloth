@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// Harness for tests/studio/playwright_settings_tabs.py, shaped like smoke-ansi.html: a vite
-// entry with no backend and no auth, driving the real SettingsDialog against the real store.
+// Harness for tests/studio/playwright_settings_tabs.py; no backend, no auth.
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 /* eslint-disable no-restricted-imports -- a harness entry point, not app code. */
-import { SettingsDialog } from "@/features/settings/settings-dialog";
+import { SettingsDialogMount } from "@/features/settings/settings-dialog-mount";
+import { useMonitorOverlayStore } from "@/features/settings/stores/monitor-overlay-store";
+
 import {
   type SettingsTab,
   useSettingsDialogStore,
@@ -20,17 +21,28 @@ import {
   createRoute,
   createRouter,
 } from "@tanstack/react-router";
-import { Component, StrictMode, type ReactNode } from "react";
+import { Component, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./src/index.css";
+import { AUTH_TOKEN_KEY } from "@/features/auth/session";
+
+// Accounts tab is owner-only, read from token claims, so use an unsigned owner token.
+if (!localStorage.getItem(AUTH_TOKEN_KEY)) {
+  const claims = btoa(JSON.stringify({ sub: "unsloth", role: "owner" }))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  localStorage.setItem(AUTH_TOKEN_KEY, `smoke.${claims}.smoke`);
+}
 
 declare global {
   interface Window {
-    // Optional: the app typechecks this entry, but only the harness page installs it.
     __settingsSmoke?: {
       open: (tab?: string) => void;
       openArchived: (shelf: string) => void;
       close: () => void;
+
+      setMonitor: (open: boolean) => void;
       setTab: (tab: string) => void;
       state: () => {
         open: boolean;
@@ -50,8 +62,6 @@ window.addEventListener("unhandledrejection", (e) => {
   seenErrors.push(String(e.reason));
 });
 
-// The app has no boundary above the dialog, so give the harness one: whether anything
-// reaches it is exactly what is under test.
 class Boundary extends Component<
   { children: ReactNode },
   { error: string | null }
@@ -73,13 +83,19 @@ window.__settingsSmoke = {
   open: (tab?: string) => {
     store.getState().openDialog(tab as SettingsTab | undefined);
   },
-  // The archive toasts' deep-open: straight to Data, on the shelf they name.
   openArchived: (shelf: string) => {
-    if (shelf === "chats") store.getState().openArchivedChats();
-    else store.getState().openArchivedMedia(shelf as "images" | "videos");
+    if (shelf === "chats") {
+      store.getState().openArchivedChats();
+    } else {
+      store.getState().openArchivedMedia(shelf as "images" | "videos");
+    }
   },
   close: () => {
     store.getState().closeDialog();
+  },
+
+  setMonitor: (open: boolean) => {
+    useMonitorOverlayStore.getState().setIsOpen(open);
   },
   setTab: (tab: string) => {
     store.getState().setActiveTab(tab as SettingsTab);
@@ -100,14 +116,13 @@ function Harness() {
     <TooltipProvider>
       <div data-testid="harness-root">
         <Boundary>
-          <SettingsDialog />
+          <SettingsDialogMount active />
         </Boundary>
       </div>
     </TooltipProvider>
   );
 }
 
-// Several panels use router hooks (Link, useNavigate), so provide a memory router.
 const harnessRootRoute = createRootRoute({ component: Harness });
 const harnessIndexRoute = createRoute({
   getParentRoute: () => harnessRootRoute,
@@ -120,7 +135,9 @@ const harnessRouter = createRouter({
 });
 
 const rootElement = document.getElementById("root");
-if (!rootElement) throw new Error("Root element not found");
+if (!rootElement) {
+  throw new Error("Root element not found");
+}
 const root = createRoot(rootElement);
 const strict = !new URLSearchParams(window.location.search).has("nostrict");
 

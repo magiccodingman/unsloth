@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""
-Path utilities for model and dataset handling
-"""
+"""Path utilities for model and dataset handling."""
 
 import os
 import sys
@@ -14,21 +12,12 @@ from loggers import get_logger
 
 logger = get_logger(__name__)
 
-# Opening a cloud placeholder for data recalls it. These attributes are available through
-# ``stat_result.st_file_attributes`` on Windows without reading file contents.
-_WINDOWS_CONTENT_RECALL_ATTRIBUTES = (
-    0x00001000  # FILE_ATTRIBUTE_OFFLINE
-    | 0x00040000  # FILE_ATTRIBUTE_RECALL_ON_OPEN
-    | 0x00400000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-)
+# Opening a cloud placeholder for data recalls it; these attributes are available through ``stat_result.st_file_attributes`` on Windows without reading file contents.
+_WINDOWS_CONTENT_RECALL_ATTRIBUTES = 0x00001000 | 0x00040000 | 0x00400000
 
 
 def file_contents_available_locally(path, stat_result = None) -> bool:
-    """Whether opening *path* can read data without recalling a cloud placeholder.
-
-    Non-Windows files have no ``st_file_attributes`` and are treated as local. An
-    inaccessible path is not safe to open during inventory discovery.
-    """
+    """Whether opening *path* can read data without recalling a cloud placeholder. Non-Windows files have no ``st_file_attributes`` and are treated as local; an inaccessible path is not safe to open during inventory discovery."""
     try:
         info = stat_result if stat_result is not None else os.stat(path)
     except OSError:
@@ -37,12 +26,9 @@ def file_contents_available_locally(path, stat_result = None) -> bool:
     return not bool(attributes & _WINDOWS_CONTENT_RECALL_ATTRIBUTES)
 
 
+# macOS stores xattrs in ._ companions on exFAT/FAT/SMB/NFS; only the magic identifies one,
+# since a user's own ._model.gguf is a real model.
 # ── macOS Finder metadata companions ───────────────────────────
-# A volume without native xattrs (exFAT, FAT, most SMB and NFS) makes macOS keep a file's xattrs
-# in a "._" companion carrying the same extension, so it answers every name-shaped question the
-# way the real file does and sorts ahead of it. Nothing may be refused for the prefix alone: a
-# user's own "._model.gguf" is a real model, and only the magic bytes settle it.
-
 _MAGIC = b"\x00\x05\x16\x07"
 
 PathLike = TypeVar("PathLike", str, Path)
@@ -56,8 +42,7 @@ def is_appledouble_name(path: str) -> bool:
 def has_appledouble_magic(path: Path) -> bool:
     """The four bytes ``file(1)`` reads to report "AppleDouble encoded Macintosh file"."""
     try:
-        # Directory scans reach here with whatever the volume holds, and opening a FIFO blocks
-        # until someone writes to it. Only a regular file can carry the magic anyway.
+        # Directory scans reach here with whatever the volume holds, and opening a FIFO blocks until someone writes to it. Only a regular file can carry the magic anyway.
         if not path.is_file():
             return False
         with open(path, "rb") as handle:
@@ -78,10 +63,7 @@ def drop_appledouble_metadata(paths: Iterable[PathLike]) -> list[PathLike]:
 
 
 def any_not_appledouble_metadata(paths: Iterable[PathLike]) -> bool:
-    """Whether *paths* holds anything that is not Finder metadata, stopping at the first.
-
-    Callers hand this a live ``glob``, which materializing would walk in full.
-    """
+    """Whether *paths* holds anything that is not Finder metadata, stopping at the first. Callers hand this a live ``glob``, which materializing would walk in full."""
     return any(not is_appledouble_metadata(Path(p)) for p in paths)
 
 
@@ -91,18 +73,12 @@ def _shadowed_name(path: str) -> str:
 
 
 def drop_shadowed_appledouble_names(
-    # Optional[...] rather than `| None`: this module has no `from __future__ import
-    # annotations`, so its annotations are evaluated at import, and PEP 604 unions are a
-    # TypeError on the declared 3.9 floor. tests/test_python39_compatibility.py gates it.
+    # Optional[...] rather than a PEP 604 union: this module has no `from __future__ import annotations`, so annotations are evaluated at import and PEP 604 is a TypeError on the declared 3.9 floor. tests/test_python39_compatibility.py gates it.
     files: list[str],
     *,
     subject_key: Optional[Callable[[str], object]] = None,
 ) -> list[str]:
-    """*files* without the ``._`` entries whose subject is present in the same listing.
-
-    For remote listings, which carry no bytes to read, so a sole candidate survives whatever it
-    is called. *subject_key* widens what counts as the subject, for files that come in sets.
-    """
+    """*files* without the ``._`` entries whose subject is present in the same listing. For remote listings, which carry no bytes to read, so a sole candidate survives whatever it is called. *subject_key* widens what counts as the subject, for files that come in sets."""
     key = subject_key or (lambda name: name)
     present = {key(f.replace("\\", "/")) for f in files}
     return [f for f in files if not (is_appledouble_name(f) and key(_shadowed_name(f)) in present)]
@@ -111,7 +87,6 @@ def drop_shadowed_appledouble_names(
 # Per-process cache to avoid repeated cache-dir scans for the same identifier.
 _CACHE_CASE_RESOLUTION_MEMO: dict[str, str] = {}
 
-# Instrumentation counters for operational visibility.
 _CACHE_CASE_RESOLUTION_STATS: dict[str, int] = {
     "calls": 0,
     "memo_hits": 0,
@@ -138,33 +113,22 @@ _IS_WSL: bool = _is_wsl()
 
 
 def normalize_path(path: str) -> str:
-    """Normalize filesystem paths for cross-platform use.
-
-    WSL maps drive-letter paths to ``/mnt/<drive>/...``; native Windows keeps
-    the drive and normalizes separators; elsewhere slashes are forward-only.
-    """
+    """Normalize filesystem paths for cross-platform use: WSL maps drive-letter paths to ``/mnt/<drive>/...``, native Windows keeps the drive and normalizes separators, elsewhere slashes are forward-only."""
     if not path:
         return path
 
-    # Handle Windows drive letters (C:\\ or c:\\)
     if len(path) >= 3 and path[1] == ":" and path[2] in ("\\", "/"):
-        # Map to /mnt/<drive>/ only under WSL; native Windows keeps the drive letter.
         if _IS_WSL:
             drive = path[0].lower()
             rest = path[3:].replace("\\", "/")
             return f"/mnt/{drive}/{rest}"
         return path.replace("\\", "/")
 
-    # Already Unix-style or relative
     return path.replace("\\", "/")
 
 
 def wsl_automount_root() -> str:
-    """DrvFs root WSL maps Windows drives under, with a trailing slash.
-
-    Set via ``/etc/wsl.conf`` ``[automount] root``, so hard-coding ``/mnt/``
-    mistranslates drive paths on a host that moved it (``root = /`` puts C: at ``/c/``).
-    """
+    """DrvFs root WSL maps Windows drives under, with a trailing slash. Set via ``/etc/wsl.conf`` ``[automount] root``, so hard-coding ``/mnt/`` mistranslates drive paths on a host that moved it (``root = /`` puts C: at ``/c/``)."""
     default = "/mnt/"
     if not _IS_WSL:
         return default
@@ -192,16 +156,7 @@ def _looks_windows_shaped(path: str) -> bool:
 
 
 def host_normalize_path(path: str) -> str:
-    """Normalize a path this process is about to open, honouring ``[automount] root``.
-
-    Not :func:`normalize_path`: that hard-codes ``/mnt/`` to predict where the model
-    *loader* will look, while a path read from another tool's config is stat-ed here.
-
-    Separators are rewritten only when the path is Windows-shaped, or on Windows itself
-    where a backslash cannot be anything else. Everywhere else, WSL included, a path that
-    names no drive is a POSIX path, and a backslash in it is a legal filename character:
-    rewriting it would silently lose a directory that has one in its name.
-    """
+    """Separators change only for Windows-shaped paths: a POSIX backslash is a legal filename character, and rewriting it would lose that directory."""
     if not path:
         return path
 
@@ -219,13 +174,7 @@ def host_normalize_path(path: str) -> str:
 
 
 def is_local_path(path: str) -> bool:
-    """
-    Check if path is a local filesystem path vs HuggingFace model identifier.
-
-    Examples:
-        True: /home/user/model, C:\\models, ./model, ~/model
-        False: unsloth/llama-3.1-8b, microsoft/phi-2
-    """
+    """Whether path is a local filesystem path rather than a HuggingFace model identifier: local for /home/user/model, ./model or ~/model, not local for unsloth/llama-3.1-8b or microsoft/phi-2."""
     if not path:
         return False
 
@@ -236,17 +185,10 @@ def is_local_path(path: str) -> bool:
     except Exception:
         pass
 
-    # Obvious HF patterns
     if path.count("/") == 1 and not path.startswith(("/", ".", "~")):
-        return False  # Looks like org/model format
+        return False
 
-    # Filesystem indicators
-    return (
-        path.startswith(("/", ".", "~"))  # Unix absolute/relative
-        or ":" in path  # Windows drive or URL
-        or "\\" in path  # Windows separator
-        or os.path.isabs(path)  # System-absolute
-    )
+    return path.startswith(("/", ".", "~")) or ":" in path or "\\" in path or os.path.isabs(path)
 
 
 def get_cache_path(model_name: str) -> Optional[Path]:
@@ -265,7 +207,6 @@ def is_model_cached(model_name: str) -> bool:
     if not cache_path:
         return False
 
-    # Check for model files
     for suffix in [".safetensors", ".bin", ".json"]:
         if any_not_appledouble_metadata(cache_path.rglob(f"*{suffix}")):
             return True
@@ -280,12 +221,7 @@ def _hf_hub_cache_dir() -> Path:
 
 
 def resolve_cached_repo_id_case(model_name: str, use_memo: bool = True) -> str:
-    """Resolve repo_id to the exact casing already present in local HF cache.
-
-    Policy: prefer the requested/canonical repo_id, but reuse a case-variant's
-    exact cached spelling if one already exists in local HF cache. Avoids
-    duplicate downloads while preserving user intent where possible.
-    """
+    """Resolve repo_id to the exact casing already present in the local HF cache. Prefer the requested/canonical repo_id, but reuse a case-variant's exact cached spelling when one already exists, avoiding duplicate downloads while preserving user intent where possible."""
     _CACHE_CASE_RESOLUTION_STATS["calls"] += 1
 
     if not model_name or "/" not in model_name:
@@ -315,7 +251,6 @@ def resolve_cached_repo_id_case(model_name: str, use_memo: bool = True) -> str:
             if cached_path.is_dir():
                 _CACHE_CASE_RESOLUTION_STATS["memo_hits"] += 1
                 return cached
-            # Stale entry -- drop it and re-scan below
             _CACHE_CASE_RESOLUTION_MEMO.pop(model_name, None)
 
     expected_lower = expected_dir.lower()
@@ -362,6 +297,51 @@ def reset_cache_case_resolution_state() -> None:
         _CACHE_CASE_RESOLUTION_STATS[key] = 0
 
 
+def _comparable_path(path, pathmod) -> str:
+    """Case-folded path for comparison; drops the Windows extended-length prefix."""
+    text = os.fspath(path)
+    if pathmod.sep == "\\":
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            text = "\\\\" + text[8:]
+        elif text[:4] == "\\\\?\\":
+            text = text[4:]
+    return pathmod.normcase(pathmod.normpath(text))
+
+
+def is_path_within(
+    path,
+    root,
+    *,
+    allow_root: bool = False,
+    pathmod = os.path,
+) -> bool:
+    """Whether resolved path is inside resolved root, via commonpath: a sibling sharing a name prefix (ab beside a) is not inside; other drives are not."""
+    candidate, base = _comparable_path(path, pathmod), _comparable_path(root, pathmod)
+    try:
+        common = pathmod.commonpath([candidate, base])
+    except ValueError:
+        return False
+    return common == base and (allow_root or candidate != base)
+
+
+def is_network_or_device_path(value) -> bool:
+    """A UNC share (``\\\\host\\share``, ``//host/share``) or a ``\\\\?\\`` / ``\\\\.\\`` / ``\\??\\`` device path.
+    Any filesystem call on one makes Windows reach out over SMB with the service account's
+    credentials, so managed-account checks refuse it before touching the disk."""
+    text = str(value).strip()
+    return text.startswith(("\\\\", "//", "\\/", "/\\", "\\??\\"))
+
+
+def same_path(
+    left,
+    right,
+    *,
+    pathmod = os.path,
+) -> bool:
+    """Whether two resolved paths are one, compared as ``is_path_within`` compares them."""
+    return _comparable_path(left, pathmod) == _comparable_path(right, pathmod)
+
+
 def _wsl_reveal_in_explorer(path: Path, is_file: bool) -> bool:
     import subprocess
     if not _IS_WSL:
@@ -378,33 +358,75 @@ def _wsl_reveal_in_explorer(path: Path, is_file: bool) -> bool:
         ).stdout.strip()
         if not windows_path:
             return False
-        argument = f"/select,{windows_path}" if is_file else windows_path
-        subprocess.Popen(["explorer.exe", argument])
+        subprocess.Popen(
+            ["explorer.exe", "/select,", windows_path]
+            if is_file
+            else ["explorer.exe", windows_path]
+        )
         return True
     except (OSError, subprocess.SubprocessError):
         return False
 
 
+_FILE_MANAGER1 = "org.freedesktop.FileManager1"
+
+
+def _linux_show_items(path: Path, is_file: bool) -> bool:
+    """Reveals path via the FileManager1 D-Bus interface; False when no file manager answers."""
+    import subprocess
+
+    # as_uri percent-encodes quotes and commas, so the URI is safe in both argument syntaxes.
+    uri = Path(os.path.abspath(path)).as_uri()
+    method = f"{_FILE_MANAGER1}.{'ShowItems' if is_file else 'ShowFolders'}"
+    object_path = "/org/freedesktop/FileManager1"
+    commands = (
+        ["gdbus", "call", "--session", "--dest", _FILE_MANAGER1, "--object-path", object_path]
+        + ["--method", method, f"['{uri}']", "''"],
+        ["dbus-send", "--session", "--print-reply", f"--dest={_FILE_MANAGER1}", object_path]
+        + [method, f"array:string:{uri}", "string:"],
+    )
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command,
+                stdin = subprocess.DEVNULL,
+                stdout = subprocess.DEVNULL,
+                stderr = subprocess.DEVNULL,
+                timeout = 10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def _linux_xdg_open(folder: str) -> None:
+    """Raises when xdg-open exits non-zero (no handler for folders) instead of doing nothing."""
+    import subprocess
+
+    launcher = subprocess.Popen(
+        ["xdg-open", folder],
+        stdin = subprocess.DEVNULL,
+        stdout = subprocess.DEVNULL,
+        stderr = subprocess.DEVNULL,
+    )
+    try:
+        status = launcher.wait(timeout = 5)
+    except subprocess.TimeoutExpired:
+        return  # Generic fallbacks run the file manager in the foreground.
+    if status != 0:
+        raise RuntimeError(f"xdg-open exited with status {status}")
+
+
 def reveal_in_file_manager(path: Path, expect_dir: bool = False) -> None:
-    """Open the OS file manager with *path* selected (best effort per platform).
-
-    Raises ``FileNotFoundError`` when the target is gone: the Linux branch falls
-    back to the parent, which for a sandbox is the root holding every other
-    chat's.
-
-    ``expect_dir`` refuses anything that is not a real directory, symlinks
-    included, since both would take the file branch and name that same parent.
-    One ``lstat`` answers type and link-ness together, leaving no window between
-    the checks (``is_dir()`` follows links; ``follow_symlinks = False`` is 3.13+
-    only, and this runs on 3.10). Off by default: the cached-model reveal points
-    at a file, and a symlinked one, as an HF cache snapshot is a link farm.
-    """
+    """Raises FileNotFoundError when gone, rather than revealing the parent folder; expect_dir refuses symlinks and non-dirs, and is off by default."""
     import stat as stat_module
     import subprocess
 
     if expect_dir:
         try:
-            entry = os.lstat(path)  # No-follow, and the only stat here.
+            entry = os.lstat(path)
         except OSError as exc:
             raise FileNotFoundError(str(path)) from exc
         if not stat_module.S_ISDIR(entry.st_mode):
@@ -424,10 +446,279 @@ def reveal_in_file_manager(path: Path, expect_dir: bool = False) -> None:
         cmd = ["open", "-R", target] if is_file else ["open", target]
         subprocess.Popen(cmd)
     elif os.name == "nt":
-        if is_file:
-            subprocess.Popen(["explorer", f"/select,{target}"])
+        if is_file and '"' not in target:
+            subprocess.Popen(f'explorer /select,"{target}"')
+        elif is_file:
+            os.startfile(str(path.parent))  # noqa: S606 - local user's own file manager
         else:
             os.startfile(target)  # noqa: S606 - local user's own file manager
-    elif not _wsl_reveal_in_explorer(path, is_file):
-        # No cross-desktop "select file" standard on Linux; open the directory.
-        subprocess.Popen(["xdg-open", str(path.parent) if is_file else target])
+    elif not _wsl_reveal_in_explorer(path, is_file) and not _linux_show_items(path, is_file):
+        # No FileManager1 on this desktop: open the folder without selecting the file.
+        _linux_xdg_open(str(path.parent) if is_file else target)
+
+
+# Viewer-opened types only: scripts or installers would execute, and these files are model-written.
+DEFAULT_APP_OPEN_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".log",
+        ".rtf",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".avif",
+        ".tif",
+        ".tiff",
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".ogg",
+        ".m4a",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+        ".parquet",
+        ".ipynb",
+    }
+)
+
+
+_OPEN_STAGING_MAX_AGE_S = 24 * 60 * 60
+
+
+# Older builds staged hard links the OS sandbox refuses; only the name goes, so an app holding the dir can still save.
+def _break_hard_links(entry: Path) -> None:
+    import stat as stat_module
+    import tempfile
+    for child in list(entry.iterdir()):
+        info = child.lstat()
+        if not (stat_module.S_ISREG(info.st_mode) and info.st_nlink > 1):
+            continue
+        handle, name = tempfile.mkstemp(dir = entry)
+        os.close(handle)
+        held, legacy = Path(name), False
+        try:
+            os.replace(child, held)
+            moved = held.lstat()
+            legacy = (moved.st_dev, moved.st_ino) == (info.st_dev, info.st_ino)
+            if not legacy:
+                try:
+                    os.link(held, child)
+                except FileExistsError:
+                    pass
+        finally:
+            if legacy or os.path.lexists(child):
+                held.unlink(missing_ok = True)
+
+
+def _prune_open_staging(root: Path, break_links: bool = False) -> None:
+    import shutil
+    import stat as stat_module
+    import time
+
+    def real_dir(info: os.stat_result) -> bool:
+        return stat_module.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0)
+
+    cutoff = time.time() - _OPEN_STAGING_MAX_AGE_S
+    try:
+        # Never through a symlink or junction, which would reach outside the cache.
+        if not real_dir(root.lstat()):
+            return
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            info = entry.lstat()
+            if info.st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors = True)
+            elif break_links and real_dir(info):
+                _break_hard_links(entry)
+        except OSError:
+            continue
+
+
+# Only under the lock, so sibling backends sharing the home never swap at once; no lock = links wait for a later call.
+def prune_open_staging() -> None:
+    from utils.cache_cleanup import _try_lock, _unlock
+    from utils.paths.storage_roots import cache_root
+
+    try:
+        handle = os.open(cache_root() / "open-staging.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return
+    try:
+        _try_lock(handle)
+    except OSError:
+        os.close(handle)
+        return
+    try:
+        _prune_open_staging(cache_root() / "open-staging", break_links = True)
+    finally:
+        _unlock(handle)
+
+
+def _opened_path(handle: int) -> Optional[str]:
+    """Where an open file really is, or None where the OS can't say."""
+    if sys.platform == "darwin":
+        import fcntl
+        return os.fsdecode(fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+    proc = f"/proc/self/fd/{handle}"
+    return os.readlink(proc) if os.path.islink(proc) else None
+
+
+def _same_bytes(handle: int, staged: Path, size: int) -> bool:
+    with os.fdopen(os.dup(handle), "rb") as source, open(staged, "rb") as copy:
+        source.seek(0)
+        while size:
+            chunk = source.read(min(size, 1 << 20))
+            if not chunk or copy.read(len(chunk)) != chunk:
+                return False
+            size -= len(chunk)
+    return True
+
+
+def _stage_for_open(path: Path, root: Optional[Path] = None) -> Path:
+    """Copies the file to a Studio-only dir for the opener (sandbox can swap in a symlink); not a
+    hard link; O_NOFOLLOW covers only the last component, so check the real location against
+    root."""
+    import shutil
+    import stat as stat_module
+    import tempfile
+
+    from utils.paths.storage_roots import cache_root
+
+    try:
+        handle = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        )
+    except OSError as exc:
+        raise FileNotFoundError(str(path)) from exc
+    try:
+        info = os.fstat(handle)
+        if not stat_module.S_ISREG(info.st_mode):
+            raise FileNotFoundError(str(path))
+        if root is not None:
+            real = _opened_path(handle)
+            if real is None:
+                # By name, so it must still be the file that was opened (Windows junctions).
+                real = os.path.realpath(path)
+                same = os.stat(real)
+                if (same.st_dev, same.st_ino) != (info.st_dev, info.st_ino):
+                    raise FileNotFoundError(str(path))
+            if not Path(real).is_relative_to(os.path.realpath(root)):
+                raise FileNotFoundError(str(path))
+        staging = cache_root() / "open-staging"
+        staging.mkdir(parents = True, exist_ok = True)
+        _prune_open_staging(staging)
+
+        # Reuse the newest copy only if byte-identical: an app may have edited it, and coarse mtimes miss same-size rewrites.
+        def newest_first(entry: Path) -> int:
+            try:
+                return entry.lstat().st_mtime_ns
+            except OSError:
+                return 0
+
+        key = f"{info.st_dev}-{info.st_ino}-{info.st_size}-"
+        for entry in sorted(staging.glob(key + "*"), key = newest_first, reverse = True)[:1]:
+            try:
+                staged = os.lstat(entry / path.name)
+                if (
+                    stat_module.S_ISREG(staged.st_mode)
+                    and staged.st_nlink == 1
+                    and staged.st_size == info.st_size
+                    and _same_bytes(handle, entry / path.name, info.st_size)
+                ):
+                    os.utime(entry)
+                    return entry / path.name
+            except OSError:
+                continue
+        target = Path(tempfile.mkdtemp(prefix = key, dir = staging)) / path.name
+        try:
+            with os.fdopen(os.dup(handle), "rb") as source, open(target, "xb") as copy:
+                source.seek(0)
+                remaining = info.st_size
+                while remaining and (chunk := source.read(min(remaining, 1 << 20))):
+                    remaining -= copy.write(chunk)
+            if remaining:
+                raise OSError(f"{path.name} got shorter while it was being copied")
+        except OSError:
+            shutil.rmtree(target.parent, ignore_errors = True)
+            raise
+        return target
+    finally:
+        os.close(handle)
+
+
+def open_in_default_app(path: Path, root: Optional[Path] = None) -> None:
+    """Refuses extensions outside DEFAULT_APP_OPEN_EXTENSIONS (PermissionError) and symlinks; the opener gets a staged name, never path itself."""
+    import stat as stat_module
+    import subprocess
+
+    if path.suffix.lower() not in DEFAULT_APP_OPEN_EXTENSIONS:
+        raise PermissionError(str(path))
+    try:
+        entry = os.lstat(path)
+    except OSError as exc:
+        raise FileNotFoundError(str(path)) from exc
+    if not stat_module.S_ISREG(entry.st_mode):
+        raise FileNotFoundError(str(path))
+    target = str(_stage_for_open(path, root))
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    elif os.name == "nt":
+        os.startfile(target)  # noqa: S606 - local user's own default app
+    elif _IS_WSL:
+        windows_path = subprocess.run(
+            ["wslpath", "-w", target],
+            capture_output = True,
+            text = True,
+            encoding = "utf-8",
+            errors = "replace",
+            check = True,
+            timeout = 10,
+        ).stdout.strip()
+        subprocess.Popen(["explorer.exe", windows_path])
+    else:
+        subprocess.Popen(["xdg-open", target])
+
+
+# pathconf's _PC_CASE_SENSITIVE on macOS, which Python has no name for.
+_PC_CASE_SENSITIVE = 11
+
+
+def macos_volume_ignores_case(path: str) -> bool:
+    """APFS/HFS+ ignore case unless case-sensitive; True off macOS unless tests act as macOS."""
+    if sys.platform != "darwin":
+        return True
+    probe = path
+    while True:
+        try:
+            return os.pathconf(probe, _PC_CASE_SENSITIVE) == 0
+        except FileNotFoundError:
+            parent = os.path.dirname(probe)
+            if not parent or parent == probe:
+                return True
+            probe = parent
+        except (OSError, ValueError):
+            return True

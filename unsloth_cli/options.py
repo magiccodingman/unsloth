@@ -13,12 +13,10 @@ from pydantic import BaseModel
 
 
 def _python_name_to_cli_flag(name: str) -> str:
-    """Convert python_name to --cli-flag."""
     return "--" + name.replace("_", "-")
 
 
 def _unwrap_optional(annotation: Any) -> Any:
-    """Unwrap Optional[X] to X."""
     origin = get_origin(annotation)
     if origin is not None:
         args = get_args(annotation)
@@ -48,7 +46,6 @@ def _list_element_type(annotation: Any) -> type:
 
 
 def _get_python_type(annotation: Any) -> type:
-    """Get the Python type for annotation."""
     unwrapped = _unwrap_optional(annotation)
     if unwrapped in (str, int, float, bool, Path):
         return unwrapped
@@ -56,16 +53,12 @@ def _get_python_type(annotation: Any) -> type:
 
 
 def _collect_config_fields(config_class: type[BaseModel]) -> list[tuple[str, Any]]:
-    """
-    Flatten config class fields (recursing into nested models) into a list of
-    (name, field_info) tuples. Raises ValueError on duplicate field names.
-    """
+    """Flatten config fields, including nested models; raises ValueError on duplicate names."""
     fields = []
     seen_names: set[str] = set()
 
     for name, field_info in config_class.model_fields.items():
         annotation = field_info.annotation
-        # Recurse into nested models
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             for nested_name, nested_field in annotation.model_fields.items():
                 if nested_name in seen_names:
@@ -81,12 +74,8 @@ def _collect_config_fields(config_class: type[BaseModel]) -> list[tuple[str, Any
 
 
 def add_options_from_config(config_class: type[BaseModel]) -> Callable:
-    """
-    Decorator that adds CLI options for all fields in a Pydantic config model.
-
-    The decorated function should declare a `config_overrides: dict = None` parameter
-    which will receive a dict of all CLI-provided config values.
-    """
+    """Decorator adding CLI options for every config model field; the function should declare a
+    config_overrides: dict = None parameter, which receives all CLI-provided values."""
     fields = _collect_config_fields(config_class)
     field_names = {name for name, _field_info in fields}
 
@@ -95,11 +84,9 @@ def add_options_from_config(config_class: type[BaseModel]) -> Callable:
         original_params = list(sig.parameters.values())
         original_param_names = {p.name for p in original_params}
 
-        # Build new parameters: config fields first, then original params
         new_params = []
 
         for field_name, field_info in fields:
-            # Skip fields already defined in function signature (e.g., with envvar)
             if field_name in original_param_names:
                 continue
             annotation = field_info.annotation
@@ -107,7 +94,6 @@ def add_options_from_config(config_class: type[BaseModel]) -> Callable:
             help_text = field_info.description or ""
 
             if _is_list_type(annotation):
-                # Repeatable option: --flag a --flag b -> ["a", "b"]
                 default = typer.Option(None, flag_name, help = help_text)
                 param = inspect.Parameter(
                     field_name,
@@ -141,7 +127,6 @@ def add_options_from_config(config_class: type[BaseModel]) -> Callable:
                 )
             new_params.append(param)
 
-        # Add original params, excluding config_overrides (will be injected)
         for param in original_params:
             if param.name != "config_overrides":
                 new_params.append(param)
@@ -155,7 +140,6 @@ def add_options_from_config(config_class: type[BaseModel]) -> Callable:
                 if key in field_names:
                     if kwargs[key] is not None:
                         config_overrides[key] = kwargs[key]
-                    # Only delete if not an explicitly declared parameter
                     if key not in original_param_names:
                         del kwargs[key]
 

@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Shared mechanics of the llama.cpp / whisper.cpp prebuilt freshness checks.
-
-The component modules (utils.llama_cpp_freshness / utils.whisper_cpp_freshness)
-keep their public names, per-module caches, and version-comparison policy;
-everything mechanical (marker walk-up, GitHub release fetch, memo + disk cache,
-the freshness report skeleton) lives here, parameterized by call-time callables
-so the modules' monkeypatch seams keep working.
-"""
+"""Shared mechanics of the llama.cpp / whisper.cpp prebuilt freshness checks. The component modules (utils.llama_cpp_freshness / utils.whisper_cpp_freshness) keep their public names, per-module caches and version-comparison policy; everything mechanical (marker walk-up, GitHub release fetch, memo + disk cache, the freshness report skeleton) lives here, parameterized by call-time callables so the modules' monkeypatch seams keep working."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import http.client
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,13 +17,64 @@ from typing import Any, Callable, Optional
 
 import structlog
 
+from utils.auth_safe import auth_safe_open
+from utils.prebuilt import single_flight
+from utils.update_status import update_checks_disabled
+
 logger = structlog.get_logger(__name__)
 
 # 24h TTL keeps the GitHub call off the hot path and within rate limits.
 RELEASE_CACHE_TTL_SECONDS = 24 * 60 * 60
-# Briefly memoize failed lookups so recurring status reads do not retry an
-# unreachable GitHub endpoint on every request.
+# Briefly memoize failed lookups so recurring status reads do not retry an unreachable GitHub endpoint on every request.
 RELEASE_FAILURE_CACHE_TTL_SECONDS = 60
+GITHUB_RATE_LIMITED_DEFAULT_SECONDS = 15 * 60
+# A skewed or proxied reset header is held to one primary window.
+GITHUB_RATE_LIMIT_MAX_SECONDS = 60 * 60
+# Secondary limits can 403 with no rate headers; only the body names them.
+_RATE_LIMIT_BODY_MARKERS = ("rate limit", "abuse detection")
+
+# One lockout for the whole process: the quota is per token or per IP, not per repo.
+_api_rate_limited_lock = threading.Lock()
+_api_rate_limited_until: float = 0.0
+
+
+def rate_limit_wait(exc: BaseException) -> Optional[float]:
+    """Seconds a GitHub refusal asks us to wait, capped at one window; None when throttling does not explain it (an SSO or permission 403)."""
+    code = getattr(exc, "code", None)
+    if code not in (403, 429):
+        return None
+    headers = getattr(exc, "headers", None) or {}
+    retry_after = str(headers.get("Retry-After") or "").strip()
+    spent = str(headers.get("X-RateLimit-Remaining") or "").strip() == "0"
+    if code != 429 and not retry_after and not spent:
+        try:
+            body = exc.read(2048).decode("utf-8", errors = "replace").lower()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - an unreadable body names nothing
+            body = ""
+        if not any(marker in body for marker in _RATE_LIMIT_BODY_MARKERS):
+            return None
+    wait = float(GITHUB_RATE_LIMITED_DEFAULT_SECONDS)
+    try:
+        if retry_after:
+            wait = float(retry_after)
+        elif spent:
+            wait = float(headers.get("X-RateLimit-Reset")) - time.time()
+    except (TypeError, ValueError):
+        pass
+    return min(max(wait, 0.0), GITHUB_RATE_LIMIT_MAX_SECONDS)
+
+
+def hold_github_api(wait: Optional[float]) -> None:
+    """Park every api.github.com caller for ``wait`` seconds; never shortens a lockout already in place."""
+    global _api_rate_limited_until
+    if wait is None:
+        return
+    with _api_rate_limited_lock:
+        _api_rate_limited_until = max(_api_rate_limited_until, time.monotonic() + wait)
+
+
+def github_rate_limit_remaining() -> float:
+    return max(_api_rate_limited_until - time.monotonic(), 0.0)
 
 
 def read_install_marker(
@@ -36,13 +84,7 @@ def read_install_marker(
     cache: dict[str, Optional[dict]],
     log_message: str,
 ) -> Optional[dict]:
-    """Walk up from binary_path to find the install marker JSON.
-    None = no marker (source build / custom path) or unusable JSON.
-
-    "Unusable" includes JSON that parses but is not an object. A marker holding ``[]``
-    or ``123`` reaches every caller as something without ``.get``, and each of them --
-    the update planner, the backend picker, crash recovery -- then raises AttributeError
-    on what is only a corrupt file. Treat it exactly like unparseable JSON: no marker."""
+    """Walk up from binary_path to find the install marker JSON. None = no marker (source build / custom path) or unusable JSON. "Unusable" includes JSON that parses but is not an object: a marker holding ``[]`` or ``123`` reaches every caller as something without ``.get``, and the update planner, the backend picker and crash recovery then raise AttributeError on what is only a corrupt file."""
     if not binary_path:
         return None
     cached = cache.get(binary_path)
@@ -51,12 +93,12 @@ def read_install_marker(
     p = Path(binary_path)
     marker: Optional[dict] = None
     # Cover all managed binary layouts (binary is 1-4 dirs deep).
-    for parent in p.parents[:5]:
+    for parent in list(p.parents)[:5]:
         candidate = parent / marker_name
         if candidate.is_file():
             try:
                 marker = json.loads(candidate.read_text(encoding = "utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 logger.debug(log_message, path = str(candidate), error = str(exc))
                 marker = None
             else:
@@ -109,12 +151,7 @@ def save_disk_cache(
 def _fetch_newest_published_release(
     repo: str, timeout: float, *, log_message: str
 ) -> Optional[dict]:
-    """Newest published release object for `repo`, bounded by a wall-clock deadline.
-
-    Not redundant with `timeout`: urllib applies that per address, so a host whose leading
-    addresses blackhole pays it once for each. /api/inference/status reads this, and that
-    multiplication becomes the route's response time.
-    """
+    """Newest published release object for `repo`, bounded by a wall-clock deadline. Not redundant with `timeout`: urllib applies that per address, so a host whose leading addresses blackhole pays it once for each, and /api/inference/status reads this, so that multiplication becomes the route's response time."""
     from utils.utils import call_with_deadline
     try:
         return call_with_deadline(
@@ -132,17 +169,13 @@ def _fetch_newest_published_release(
 def _fetch_newest_published_release_blocking(
     repo: str, timeout: float, *, log_message: str
 ) -> Optional[dict]:
-    """Newest published (non-draft/non-prerelease) release object for `repo`, by
-    ``published_at``.
-
-    Resolves "latest" the way the installers do, NOT via GitHub's
-    ``/releases/latest`` pointer, which sorts by commit date and can lag the
-    build the installer installs (detection and apply then disagree -- the
-    downgrade/sticky-banner bug). None on any failure (offline, rate-limited)."""
+    """Newest published (non-draft, non-prerelease) release object for `repo`, by ``published_at``. Resolves "latest" the way the installers do, NOT via GitHub's ``/releases/latest`` pointer, which sorts by commit date and can lag the build the installer installs, making detection and apply disagree (the downgrade / sticky-banner bug). None on any failure (offline, rate-limited) and while the shared lockout holds."""
     import os
     import urllib.error
     import urllib.request
 
+    if github_rate_limit_remaining() > 0:
+        return None
     url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -153,12 +186,17 @@ def _fetch_newest_published_release_blocking(
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers = headers)
     try:
-        with urllib.request.urlopen(req, timeout = timeout) as resp:
+        with auth_safe_open(req, timeout = timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        wait = rate_limit_wait(exc)
+        hold_github_api(wait)
+        logger.debug(log_message, repo = repo, error = str(exc), backoff_seconds = wait)
+        return None
     except (
         urllib.error.URLError,
-        urllib.error.HTTPError,
         OSError,
+        http.client.HTTPException,
         json.JSONDecodeError,
     ) as exc:
         logger.debug(log_message, repo = repo, error = str(exc))
@@ -179,6 +217,37 @@ def _fetch_newest_published_release_blocking(
     return max(published, key = lambda r: r.get("published_at") or "")
 
 
+# Release objects fetched inside one shared_release_fetches() pass, by repo; None outside a pass.
+_pass_releases: contextvars.ContextVar[Optional[dict[str, dict]]] = contextvars.ContextVar(
+    "prebuilt_freshness_pass_releases", default = None
+)
+
+
+@contextlib.contextmanager
+def shared_release_fetches():
+    """Share each repo's release fetch within one status pass. Failures are not shared; nested passes join the outer one."""
+    if _pass_releases.get() is not None:
+        yield
+        return
+    token = _pass_releases.set({})
+    try:
+        yield
+    finally:
+        _pass_releases.reset(token)
+
+
+def _newest_published_release_in_pass(
+    repo: str, timeout: float, *, log_message: str
+) -> Optional[dict]:
+    shared = _pass_releases.get()
+    if shared is not None and repo in shared:
+        return shared[repo]
+    newest = _fetch_newest_published_release(repo, timeout, log_message = log_message)
+    if shared is not None and newest is not None:
+        shared[repo] = newest
+    return newest
+
+
 def fetch_latest_release_tag(
     repo: str,
     timeout: float = 5.0,
@@ -186,7 +255,7 @@ def fetch_latest_release_tag(
     log_message: str,
 ) -> Optional[str]:
     """Newest published release tag for `repo`, by publish time. None on failure."""
-    newest = _fetch_newest_published_release(repo, timeout, log_message = log_message)
+    newest = _newest_published_release_in_pass(repo, timeout, log_message = log_message)
     return newest["tag_name"] if newest else None
 
 
@@ -196,13 +265,16 @@ def fetch_latest_release_assets(
     *,
     log_message: str,
 ) -> Optional[dict[str, int]]:
-    """Asset name -> size (bytes) for the newest published release of `repo`,
-    selected exactly like fetch_latest_release_tag. None on any failure."""
-    newest = _fetch_newest_published_release(repo, timeout, log_message = log_message)
+    """Asset name -> size (bytes) for the newest published release of `repo`, selected exactly like fetch_latest_release_tag. None on any failure."""
+    newest = _newest_published_release_in_pass(repo, timeout, log_message = log_message)
     if newest is None:
         return None
+    return release_asset_sizes(newest)
+
+
+def release_asset_sizes(release: dict) -> dict[str, int]:
     assets: dict[str, int] = {}
-    for a in newest.get("assets") or []:
+    for a in release.get("assets") or []:
         name, size = a.get("name"), a.get("size")
         if isinstance(name, str) and isinstance(size, int):
             assets[name] = size
@@ -219,16 +291,10 @@ def latest_published_release(
     save: Callable[[str, Optional[str]], None],
     failed_at: Optional[dict[str, float]] = None,
 ) -> Optional[str]:
-    """Latest release tag with optional short-lived failure caching.
-
-    Successes use the 24h memory and disk cache. Supplying ``failed_at`` also
-    caches failures for ``RELEASE_FAILURE_CACHE_TTL_SECONDS``; omitting it keeps
-    retry-on-every-call behavior.
-    """
+    """Latest release tag with optional short-lived failure caching. Successes use the 24h memory and disk cache; supplying ``failed_at`` also caches failures for ``RELEASE_FAILURE_CACHE_TTL_SECONDS``, while omitting it keeps retry-on-every-call behavior."""
     if not repo:
         return None
-    # Success timestamps persist to disk and need wall time. Failure timestamps
-    # are process-local and use monotonic time so clock changes cannot extend them.
+    # Success timestamps persist to disk and need wall time. Failure timestamps are process-local and use monotonic time so clock changes cannot extend them.
     wall_now = time.time()
     if not force_refresh:
         last_failure = failed_at.get(repo) if failed_at is not None else None
@@ -271,21 +337,40 @@ def latest_release_assets(
     force_refresh: bool,
     memo: dict[str, tuple[float, dict[str, int]]],
     fetch: Callable[[str], Optional[dict[str, int]]],
+    max_age: Optional[float] = None,
 ) -> Optional[dict[str, int]]:
-    """Newest-release asset sizes for `repo`, memoized (24h TTL). None when
-    offline and never fetched. In-memory only -- a restart re-fetches."""
+    """Newest-release asset sizes for `repo` (24h TTL, None if never fetched). ``max_age`` lets a forced call accept sizes at most that old."""
     if not repo:
         return None
     now = time.time()
-    if not force_refresh:
-        cached = memo.get(repo)
-        if cached and now - cached[0] < RELEASE_CACHE_TTL_SECONDS:
+    cached = memo.get(repo)
+    if cached:
+        age = now - cached[0]
+        if not force_refresh and age < RELEASE_CACHE_TTL_SECONDS:
             return cached[1]
+        if force_refresh and max_age is not None and 0 <= age < max_age:
+            return cached[1]
+    gen = single_flight.generation(memo)
+    return single_flight.run(
+        ("release_assets", id(memo), gen, repo),
+        lambda: _fetch_release_assets_into(repo, memo, fetch, gen),
+    )
+
+
+def _fetch_release_assets_into(
+    repo: str,
+    memo: dict[str, tuple[float, dict[str, int]]],
+    fetch: Callable[[str], Optional[dict[str, int]]],
+    gen: int,
+) -> Optional[dict[str, int]]:
+    now = time.time()
     assets = fetch(repo)
     if assets is None:
         cached = memo.get(repo)
         return cached[1] if cached else None
-    memo[repo] = (now, assets)
+    # Not stored if an install invalidated the memo during the read.
+    if single_flight.generation(memo) == gen:
+        memo[repo] = (now, assets)
     return assets
 
 
@@ -313,9 +398,7 @@ def check_freshness(
     display_tag: Callable[[dict], Any],
     compare_tag: Callable[[dict], Any],
 ) -> dict:
-    """Freshness report skeleton shared by both components; the component's
-    marker-tag choice and is_behind policy come in as callables. Fails open on
-    missing data (behind/stale stay False)."""
+    """Freshness report skeleton shared by both components; the component's marker-tag choice and is_behind policy come in as callables. Fails open on missing data (behind/stale stay False)."""
     out: dict = {
         "has_marker": False,
         "stale": False,
@@ -337,7 +420,7 @@ def check_freshness(
 
     installed_full = compare_tag(marker)
     repo = out["published_repo"]
-    if not repo or not installed_full:
+    if not repo or not installed_full or update_checks_disabled():
         return out
     latest = latest_release(repo)
     out["latest_tag"] = latest
@@ -372,14 +455,12 @@ def format_stale_warning(info: dict, *, component: str) -> str:
 def reset_caches(
     caches: tuple[dict, ...], *, drop_disk: bool, cache_dir: Callable[[], Path]
 ) -> None:
-    """Drop the in-memory freshness caches; with drop_disk also the on-disk 24h
-    release cache (see the component modules for why)."""
+    """Drop the in-memory freshness caches; with drop_disk also the on-disk 24h release cache (see the component modules for why)."""
+    # Bumps generations so in-flight fills do not write pre-install answers back.
     for cache in caches:
-        cache.clear()
+        single_flight.invalidate(cache)
     if drop_disk:
         import shutil
 
-        # cache_dir() is a dedicated freshness-only subdir, re-created on the next
-        # save_disk_cache. ignore_errors so a missing/locked dir is a no-op rather
-        # than breaking an otherwise successful install.
+        # cache_dir() is a freshness-only subdir re-created on the next save_disk_cache, and ignore_errors so a missing or locked dir cannot break an otherwise successful install.
         shutil.rmtree(cache_dir(), ignore_errors = True)

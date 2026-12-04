@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { useSettingsDialogStore } from "@/features/settings";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+import { cn } from "@/lib/utils";
+import { useId, useState } from "react";
+import { ChipIcon } from "@/lib/hugeicons-derived";
 import {
-  ChipIcon,
   CpuIcon,
   Database02Icon,
   PackageIcon,
   RamMemoryIcon,
-  RemoveCircleIcon,
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { HfTokenIndicator } from "../components/hf-token-indicator";
 import { PageHeading } from "../components/page-heading";
+import { DownloadLocationPicker } from "./download-location-picker";
 import { TransportToggle } from "./transport-toggle";
 
 function StatPill({
@@ -47,10 +46,7 @@ export function ModelsHeader({
   gpuSharedLabel,
   ramLabel,
   coreLabel,
-  activeCheckpoint,
-  activeGgufVariant,
   onTitleClick,
-  onEject,
 }: {
   cachedCount: number;
   localCount: number;
@@ -59,30 +55,55 @@ export function ModelsHeader({
   gpuSharedLabel: string | null;
   ramLabel: string;
   coreLabel: string;
-  activeCheckpoint: string | null;
-  activeGgufVariant: string | null;
   onTitleClick: () => void;
-  onEject: () => void;
 }) {
   const openSettings = useSettingsDialogStore((s) => s.openDialog);
+  const mobile = useIsMobile();
+  const [deviceOpen, setDeviceOpen] = useState(false);
+  const deviceId = useId();
+  const subtitle = isDataset
+    ? "Discover and download datasets locally."
+    : "Discover and download models locally.";
   const gpuMemoryValue = gpuSharedLabel
     ? `${gpuLabel} VRAM + ${gpuSharedLabel}`
     : gpuLabel;
   return (
-    <header className="font-heading flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+    <header className="font-heading flex flex-wrap items-center justify-between gap-3">
       <PageHeading
         title={isDataset ? "Datasets" : "Model hub"}
         onTitleClick={onTitleClick}
-        subtitle={
-          isDataset
-            ? "Discover, download, and train on datasets locally."
-            : "Discover, download, and run inference models locally."
-        }
+        subtitle={mobile ? undefined : subtitle}
       />
 
-      <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:flex-1">
+      {mobile && (
+        <button
+          type="button"
+          data-tour="hub-device"
+          aria-expanded={deviceOpen}
+          aria-controls={deviceId}
+          onClick={() => setDeviceOpen((open) => !open)}
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-1.5 text-ui-13 font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <HugeiconsIcon icon={CpuIcon} className="size-4" />
+          Device
+          <HugeiconsIcon
+            icon={ChevronDownStandardIcon}
+            className={cn("size-3.5", deviceOpen && "rotate-180")}
+          />
+        </button>
+      )}
+      <div
+        id={deviceId}
+        data-tour={mobile ? undefined : "hub-device"}
+        className={cn(
+          "flex min-w-0 flex-wrap items-center gap-1.5 md:flex-1 md:justify-end",
+          mobile && "w-full rounded-xl border border-border bg-muted/30 p-3",
+          mobile && !deviceOpen && "hidden",
+        )}
+      >
         <HfTokenIndicator onOpenSettings={() => openSettings("general")} />
         <TransportToggle />
+        {isDataset ? null : <DownloadLocationPicker />}
         <StatPill
           icon={PackageIcon}
           label="Cache"
@@ -100,43 +121,6 @@ export function ModelsHeader({
         />
         <StatPill icon={RamMemoryIcon} label="RAM" value={ramLabel} />
         <StatPill icon={CpuIcon} label="CPU" value={coreLabel} />
-
-        {activeCheckpoint && (
-          <div className="hub-tag-soft ml-1 inline-flex items-center gap-1.5 px-2 py-1 text-ui-11p5">
-            <span
-              className="size-1.5 rounded-full bg-emerald-500"
-              aria-hidden="true"
-            />
-            <Tooltip>
-              <TooltipTrigger asChild={true}>
-                <span className="max-w-[120px] cursor-default truncate font-medium text-primary">
-                  {activeCheckpoint}
-                  {activeGgufVariant ? ` · ${activeGgufVariant}` : ""}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent
-                side="bottom"
-                sideOffset={6}
-                className="tooltip-compact"
-              >
-                {activeCheckpoint}
-                {activeGgufVariant ? ` · ${activeGgufVariant}` : ""}
-              </TooltipContent>
-            </Tooltip>
-            <button
-              type="button"
-              onClick={onEject}
-              className="-mr-0.5 ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 text-ui-11 text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <HugeiconsIcon
-                icon={RemoveCircleIcon}
-                strokeWidth={1.75}
-                className="size-3"
-              />
-              Eject
-            </button>
-          </div>
-        )}
       </div>
     </header>
   );

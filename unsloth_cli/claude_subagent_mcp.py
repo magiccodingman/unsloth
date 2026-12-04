@@ -18,7 +18,12 @@ from typing import Any, Callable
 
 from unsloth_cli.commands.start import (
     _CLAUDE_ENV_UNSET,
+    _CLAUDE_ROUTE_GATE_MATCHER,
+    _CLAUDE_SUBAGENT_AUTO_ROUTE_ENV,
+    _CLAUDE_SUBAGENT_FALLBACK_ENV,
     _CLAUDE_SUBAGENT_SETTINGS_ENV,
+    _SUBAGENT_AUTO_ROUTE_DESCRIPTION,
+    _SUBAGENT_AUTO_ROUTE_INSTRUCTIONS,
     _SUBAGENT_DESCRIPTION,
     _SUBAGENT_INSTRUCTIONS,
     _SUBAGENT_PLAN_DESCRIPTION,
@@ -34,9 +39,7 @@ from unsloth_cli.commands.start import (
 _MAX_RESULT_CHARACTERS = 100_000
 _CANCEL_POLL_SECONDS = 0.1
 _CANCEL_GRACE_SECONDS = 2.0
-# A local server that accepts the connection and then never answers leaves the
-# child, and the parent waiting on it, blocked forever. Generous enough not to cut
-# a long legitimate run short; 0 restores the unbounded wait.
+# A server that accepts and never answers would block the child and the parent forever; 0 restores the unbounded wait.
 _DEFAULT_TIMEOUT_SECONDS = 1800.0
 
 
@@ -65,10 +68,9 @@ def _bounded(text: str) -> str:
     return text[:_MAX_RESULT_CHARACTERS] + "\n\n[Local agent output truncated]"
 
 
-def _result_text(stdout: str) -> str:
+def _result_payload(stdout: str) -> dict:
     lines = [line for line in stdout.splitlines() if line.strip()]
-    candidates = [stdout.strip(), *reversed(lines)]
-    for candidate in candidates:
+    for candidate in [stdout.strip(), *reversed(lines)]:
         try:
             payload = json.loads(candidate)
         except ValueError:
@@ -76,10 +78,58 @@ def _result_text(stdout: str) -> str:
         if not isinstance(payload, dict):
             continue
         result = payload.get("result")
-        if payload.get("is_error"):
-            raise RuntimeError(str(result or "The local Claude agent failed."))
-        if isinstance(result, str) and result.strip():
-            return _bounded(result.strip())
+        if payload.get("is_error") or (isinstance(result, str) and result.strip()):
+            return payload
+    return {}
+
+
+class _DeniedResult(str):
+    unblock_parent = False
+
+
+def _denials(payload: dict) -> list[tuple[str, str]]:
+    denials = payload.get("permission_denials")
+    if not isinstance(denials, list):
+        return []
+    found = []
+    for denial in denials:
+        if not isinstance(denial, dict) or not isinstance(denial.get("tool_name"), str):
+            continue
+        tool_input = denial.get("tool_input")
+        tool_input = tool_input if isinstance(tool_input, dict) else {}
+        detail = next(
+            (
+                tool_input[key]
+                for key in ("command", "file_path", "pattern", "path")
+                if isinstance(tool_input.get(key), str)
+            ),
+            "",
+        )
+        found.append((denial["tool_name"], detail[:500]))
+    return list(dict.fromkeys(found))
+
+
+def _result_text(stdout: str) -> str:
+    payload = _result_payload(stdout)
+    result = payload.get("result")
+    if payload.get("is_error"):
+        raise RuntimeError(str(result or "The local Claude agent failed."))
+    if isinstance(result, str) and result.strip():
+        text = _bounded(result.strip())
+        denied = _denials(payload)
+        if not denied:
+            return text
+        listed = "\n".join(
+            f"- {tool}: {detail}" if detail else f"- {tool}" for tool, detail in denied
+        )
+        text = _DeniedResult(
+            f"{text}\n\nThe local agent was not allowed to run these tool calls, so they did "
+            f"not happen:\n{listed}\nRun them yourself."
+        )
+        # Only tools the --auto-route gate blocks in the parent; it can run a denied Edit or Write itself.
+        gated = _CLAUDE_ROUTE_GATE_MATCHER.split("|")
+        text.unblock_parent = any(tool in gated for tool, _ in denied)
+        return text
     raise RuntimeError("The local Claude agent returned no readable result.")
 
 
@@ -87,7 +137,6 @@ def _stop_child(process: subprocess.Popen) -> None:
     """Stop the Claude child and any tool processes it started."""
     if process.poll() is not None:
         if os.name != "nt":
-            # Leader exited, but its tool processes may still be running.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
             except OSError:
@@ -129,7 +178,6 @@ def _stop_child(process: subprocess.Popen) -> None:
         process.wait()
     else:
         if os.name != "nt":
-            # Leader is gone; kill any surviving group members.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except OSError:
@@ -176,21 +224,16 @@ def run_local_agent(
         "--output-format",
         "json",
         "--no-session-persistence",
-        # Strip human-blocking tools so the child runs unattended. Only the read-only
-        # child's writers bite today, since a --print child is never offered the plan
-        # or prompt tools; those are listed anyway so a version that starts offering
-        # them cannot stall the subagent. Bash is denied read-only side because plan
-        # mode gates it through the same local model, which is not a write barrier.
-        "--disallowedTools",
-        (
-            "AskUserQuestion,EnterPlanMode,Edit,Write,NotebookEdit,Bash"
-            if read_only
-            else "AskUserQuestion,EnterPlanMode,ExitPlanMode"
-        ),
+        # The full tool set (~16k tokens) fills a small window; plan mode is no write barrier, so read-only gets no writer.
+        "--tools",
+        "Read,Grep,Glob,ExitPlanMode"
+        if read_only
+        else "Bash,Read,Edit,Write,Grep,Glob,NotebookEdit",
         "--append-system-prompt",
         _SUBAGENT_PLAN_INSTRUCTIONS if read_only else _SUBAGENT_INSTRUCTIONS,
-        f"Task: {task}",
     ]
+    # The task goes over stdin: a non-npm .cmd shim runs argv through cmd.exe, where a quote and & in it run a command.
+    prompt: str | None = f"Task: {task}"
     bridged, wsl_names = _wsl_shim_env(command, local_env, _CLAUDE_ENV_UNSET)
     if wsl_names:
         from unsloth_cli.commands.start import _merge_wslenv
@@ -206,17 +249,18 @@ def run_local_agent(
     popen_kwargs: dict[str, Any] = {
         "cwd": os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(),
         "env": child_env,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         popen_kwargs["start_new_session"] = True
-    # Same CR/LF hazard as the Codex bridge: --append-system-prompt and the task
-    # both span lines, so resolve npm shims rather than spawning the .cmd raw.
+    # Same CR/LF hazard as the Codex bridge: resolve npm shims rather than spawning the .cmd raw.
     process = subprocess.Popen(
         _resolved_launch_command(executable, command[1:], child_env),
         **popen_kwargs,
@@ -226,9 +270,11 @@ def run_local_agent(
     try:
         while True:
             try:
-                stdout, stderr = process.communicate(timeout = _CANCEL_POLL_SECONDS)
+                stdout, stderr = process.communicate(input = prompt, timeout = _CANCEL_POLL_SECONDS)
                 break
             except subprocess.TimeoutExpired:
+                # communicate() refuses input once started; the first call keeps writing it.
+                prompt = None
                 if cancel_event.is_set():
                     _stop_child(process)
                     raise RuntimeError("The local Claude agent was cancelled.")
@@ -244,7 +290,9 @@ def run_local_agent(
             _stop_child(process)
         raise
     if process.returncode != 0:
-        detail = stderr.strip() or stdout.strip()
+        # stderr can hold only claude's own warnings; the result says why the run stopped.
+        reason = _result_payload(stdout).get("result")
+        detail = str(reason or "").strip() or stderr.strip() or stdout.strip()
         raise RuntimeError(
             _bounded(detail) or f"Local Claude exited with code {process.returncode}."
         )
@@ -366,8 +414,7 @@ def serve(
             cancel_event.set()
 
     def handle_shutdown(_signum: int, _frame: Any) -> None:
-        # Claude Code sends SIGINT (possibly repeatedly) to cancel a tool call. Only
-        # the first unwinds stdin; later ones must not interrupt process-tree cleanup.
+        # Only the first SIGINT unwinds stdin; later ones must not interrupt process-tree cleanup.
         first_signal = not shutdown_started.is_set()
         shutdown_started.set()
         cancel_active()
@@ -465,12 +512,49 @@ def serve(
             signal.signal(signum, handler)
 
 
+def _with_fallback(run_agent: Callable[..., str], marker: str) -> Callable[..., str]:
+    def run(task: str, cancel_event: threading.Event) -> str:
+        try:
+            text = run_agent(task, cancel_event)
+        except Exception as exc:
+            if cancel_event.is_set():
+                raise
+            Path(marker).touch()
+            raise RuntimeError(
+                f"{exc}\n\nThe local agent failed, so your own Read, Grep, Glob, Bash, "
+                "PowerShell, Monitor, NotebookRead and Agent tools are unblocked until the "
+                "next successful unsloth_agent call. "
+                "Do this step yourself."
+            ) from exc
+        if getattr(text, "unblock_parent", False):
+            Path(marker).touch()
+            return (
+                f"{text}\n\nYour own Read, Grep, Glob, Bash, PowerShell, Monitor, NotebookRead "
+                "and Agent tools are unblocked until the next successful unsloth_agent call."
+            )
+        Path(marker).unlink(missing_ok = True)
+        return text
+
+    return run
+
+
 def main() -> None:
+    auto_route = os.environ.get(_CLAUDE_SUBAGENT_AUTO_ROUTE_ENV) == "1"
+    marker = os.environ.get(_CLAUDE_SUBAGENT_FALLBACK_ENV)
+    run_agent = run_local_agent
+    run_read_only_agent = lambda task, cancel_event: run_local_agent(
+        task, cancel_event, read_only = True
+    )
+    if marker:
+        # With --auto-route the parent's own tools are blocked, so a failed local run would otherwise lose the task.
+        run_agent = _with_fallback(run_agent, marker)
+        run_read_only_agent = _with_fallback(run_read_only_agent, marker)
     serve(
-        run_read_only_agent = lambda task, cancel_event: run_local_agent(
-            task, cancel_event, read_only = True
-        ),
+        run_agent = run_agent,
+        tool_description = _SUBAGENT_AUTO_ROUTE_DESCRIPTION if auto_route else None,
+        run_read_only_agent = run_read_only_agent,
         read_only_tool_name = "unsloth_plan_agent",
+        instructions = _SUBAGENT_AUTO_ROUTE_INSTRUCTIONS if auto_route else None,
     )
 
 

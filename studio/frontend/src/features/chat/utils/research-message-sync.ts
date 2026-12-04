@@ -4,7 +4,7 @@
 import type { MessageRecord } from "../types";
 
 /** Mirrors studio_db._RESEARCH_LINK_KEYS: what marks a message as owned by a research run. */
-const RESEARCH_METADATA_KEYS = [
+export const RESEARCH_METADATA_KEYS = [
   "researchRunId",
   "researchRun",
   "researchStatus",
@@ -18,18 +18,7 @@ export function hasResearchMetadata(metadata: unknown): boolean {
   return RESEARCH_METADATA_KEYS.some((key) => key in keys);
 }
 
-/**
- * Replace the client's copy of every server-managed research message with the stored one.
- *
- * The runtime keeps client-only fields on a research turn (the live `researchRun` object, a
- * `serverRevision`, streamed content parts), so mirroring the repository verbatim asks the
- * backend to edit messages it owns. It answers 409 and drops the whole payload, which cost the
- * thread its autosave and made deleting any message in a research thread fail. A faithful copy
- * is the no-op the guard is designed to accept.
- *
- * The research prompt carries no metadata of its own, so it is identified as the parent of the
- * report, matching the user_message_id/assistant_message_id pair the backend protects.
- */
+/** Use stored copies of server-managed research messages, else the backend 409s the autosave. */
 export function reconcileServerManagedMessages(
   records: MessageRecord[],
   stored: MessageRecord[],
@@ -45,8 +34,7 @@ export function reconcileServerManagedMessages(
   return records.map((record) => {
     if (!serverManaged.has(record.id)) return record;
     const stored = storedById.get(record.id);
-    // parentId stays the client's: deleting the message a research prompt hung off relinks it,
-    // and echoing the stored parent would persist a link to a row the same sync then prunes.
+    // parentId stays the client's: the stored parent may point at a row this sync prunes.
     return stored ? { ...stored, parentId: record.parentId } : record;
   });
 }

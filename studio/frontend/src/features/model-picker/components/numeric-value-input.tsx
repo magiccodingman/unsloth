@@ -35,7 +35,6 @@ function sanitizeNumeric(raw: string, allowNegative: boolean): string {
 }
 
 export type NumericValueInputHandle = {
-  /** Commit a valid focused/same-click draft; null when none is pending. */
   commit: () => number | null;
 };
 
@@ -48,10 +47,12 @@ export const NumericValueInput = forwardRef<
     step: number;
     onChange: (v: number) => void;
     displayValue?: string;
+    derived?: boolean;
     className?: string;
     ariaLabel?: string;
     size?: number;
     disabled?: boolean;
+    fixedWidth?: boolean;
   }
 >(function NumericValueInput(
   {
@@ -61,10 +62,12 @@ export const NumericValueInput = forwardRef<
     step,
     onChange,
     displayValue,
+    derived = false,
     className,
     ariaLabel,
     size: sizeAttr,
     disabled = false,
+    fixedWidth = false,
   },
   ref,
 ) {
@@ -73,31 +76,30 @@ export const NumericValueInput = forwardRef<
   const cancelBlurCommitRef = useRef(false);
   const draftRef = useRef("");
   const dirtyRef = useRef(false);
-  // Same-click Load: blur commits via onChange and clears dirtyRef before the
-  // button onClick runs, while parent `value` is still stale. Keep the blur
-  // result for one imperative commit(); clear when `value` catches up or on
-  // focus / external edits (Reset, slider).
+  // Same-click Load: blur commits and clears dirtyRef before onClick while parent `value` is stale,
+  // so keep the blur result for one imperative commit().
   const lastBlurCommittedRef = useRef<number | null>(null);
 
-  // The blur bridge is only valid across the single synchronous gesture that set
-  // it: blur commits during a button's mousedown and that button's onClick
-  // consumes it via commit() before React re-renders. Any settled render means the
-  // gesture is over, so drop the cache on every commit. Keying this on [value]
-  // alone missed a Reset (or other external edit) that restores the shown value
-  // unchanged when the blur did dispatch onChange (final !== value): value nets
-  // back to its prior number, so the effect never re-ran, the stale pin survived,
-  // and the next Load/Save replayed the override Reset had removed.
+  // Valid only within the gesture that set it; clear on every render, since a Reset may not change value.
   useEffect(() => {
     lastBlurCommittedRef.current = null;
   });
+
+  const isEdit = (final: number) =>
+    final !== value || displayValue != null || derived;
 
   const commitDraft = (raw: string): number | null => {
     const parsed = Number.parseFloat(raw);
     if (!Number.isFinite(parsed)) {
       return null;
     }
-    const final = snapToStep(parsed, step, min, max);
-    if (final !== value) {
+    // Committing the shown number means that number, even off the control's grid.
+    const shown = parsed === value;
+    if (shown && ((max != null && parsed > max) || (min != null && parsed < min))) {
+      return null;
+    }
+    const final = shown ? parsed : snapToStep(parsed, step, min, max);
+    if (isEdit(final)) {
       onChange(final);
     }
     return final;
@@ -134,7 +136,7 @@ export const NumericValueInput = forwardRef<
         return null;
       },
     }),
-    [draft, focused, max, min, onChange, step, value],
+    [derived, displayValue, draft, focused, max, min, onChange, step, value],
   );
 
   const displayed = focused ? draft : (displayValue ?? String(value));
@@ -145,10 +147,14 @@ export const NumericValueInput = forwardRef<
       inputMode="decimal"
       disabled={disabled}
       size={sizeAttr}
-      style={{
-        boxSizing: "content-box",
-        width: `calc(${Math.max(displayed.length, 4)}ch + 2px)`,
-      }}
+      style={
+        fixedWidth
+          ? undefined
+          : {
+              boxSizing: "content-box",
+              width: `calc(${Math.max(displayed.length, 4)}ch + 2px)`,
+            }
+      }
       value={displayed}
       aria-label={ariaLabel}
       onFocus={(e) => {
@@ -160,7 +166,11 @@ export const NumericValueInput = forwardRef<
         setDraft(next);
         setFocused(true);
         const target = e.currentTarget;
-        requestAnimationFrame(() => target.select());
+        requestAnimationFrame(() => {
+          // Only while focused: select() focuses a blurred input in Chrome, so two inputs would steal focus
+          // from each other every frame.
+          if (document.activeElement === target) target.select();
+        });
       }}
       onBlur={() => {
         if (cancelBlurCommitRef.current) {
@@ -174,13 +184,8 @@ export const NumericValueInput = forwardRef<
             lastBlurCommittedRef.current = null;
           } else {
             draftRef.current = String(final);
-            // Only bridge the still-stale parent value when the blur actually
-            // dispatched onChange (final !== value). When final === value the
-            // parent is already current, so there is nothing to bridge; caching
-            // here would leave a stale pin that a later Reset or external edit
-            // (which doesn't change the displayed value) can never clear, so a
-            // following Load/Save would recreate the override Reset removed.
-            lastBlurCommittedRef.current = final !== value ? final : null;
+            // Only bridge when the blur dispatched onChange, else a stale pin survives Reset and recreates the override.
+            lastBlurCommittedRef.current = isEdit(final) ? final : null;
           }
         }
         setFocused(false);

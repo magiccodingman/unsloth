@@ -1,40 +1,15 @@
 # Unsloth - 2x faster, 60% less VRAM LLM training and finetuning
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Lesser General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
-#
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU Lesser General Public License for more details.
 
-"""Deterministic comment / docstring-only verifier.
-
-Compares a list of changed files between two git refs and reports whether
-each diff is strictly comments / docstrings (Python) or comments
-(YAML / GitHub Actions). Useful for gating a "comment trim" /
-"docstring refactor" PR against accidental code drift.
-
-Per .py file: parse both revs into AST, strip module / class / function
-docstrings, then compare ast.unparse output. Pure Python comments are
-discarded by the parser by construction, so any post-strip diff is real
-code. Per .yml file: yaml.safe_load both sides and compare the parsed
-Python object; if scalar values differ, also strip shell comments inside
-``run: |`` block bodies before comparing. Exit code 0 = all OK, 1 = at
-least one file has a real (non-comment) diff or an error.
-
-Usage:
-    python scripts/verify_comment_only_diff.py [--base REF] [--head REF] path ...
-
-Defaults: --base origin/main, --head HEAD. Paths are repo-relative.
-
-Example:
-    git diff --name-only origin/main..HEAD \\
-      | xargs python scripts/verify_comment_only_diff.py --base origin/main
-"""
+"""Verifies a git diff changes only comments/docstrings (AST compare for .py, YAML compare for .yml)."""
 
 from __future__ import annotations
 
@@ -85,8 +60,7 @@ def _normalize_py(src: str) -> str:
 
 
 def _strip_shell_comments(s: str) -> str:
-    """Strip shell comments and collapse blank lines. Heuristic: skips lines
-    with an odd quote count (open string)."""
+    """Strip shell comments and blank lines; skip lines with an odd quote count (open string)."""
     out = []
     for line in s.splitlines():
         stripped = line.lstrip()

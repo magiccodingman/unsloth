@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// Assertions over the model catalog: keys, aliases, integrity, quant routing ladders, search matching. Plain node:assert like i18n:check. Run: npm run catalog:check
-//
-// `--network` adds an OPT-IN pass that asks the Hub whether every declared artifact is actually
-// downloadable and whether each `gated` flag matches reality. It is deliberately not part of
-// `npm run catalog:check`: it needs the network, and a Hub hiccup must never fail an unrelated PR.
-// Run it on a schedule instead (.github/workflows/model-catalog-network-check.yml), or by hand
-// with `npm run catalog:check:network`.
+// `--network` adds an opt-in Hub reachability pass, kept out of `npm run catalog:check`
+// so a Hub hiccup cannot fail an unrelated PR.
 
 import assert from "node:assert/strict";
+
+import { umbrellaFolderFindings } from "../../../audio/audio-catalog-rows.ts";
+import {
+  AUDIO_CPP_REPO,
+  isAudioCppFolderId,
+} from "../../../audio/audio-cpp-catalog.ts";
 
 import type { CatalogGroup, ModelArtifact } from "./model-catalog.ts";
 import {
   AUDIO_CATALOG,
+  artifactForRepoId,
   IMAGE_CATALOG,
   VIDEO_CATALOG,
   canonicalKeyFor,
@@ -23,6 +25,7 @@ import {
   classifyMediaGgufFit,
   curatedArtifactFitsDevice,
   curatedDisplayNameFor,
+  curatedArtifactTakesDenseQuant,
   curatedRowLabelFor,
   ggufFitRuns,
   groupForRepoId,
@@ -33,7 +36,6 @@ import {
   stripArtifactSuffixesForDisplay,
 } from "./model-catalog.ts";
 
-// ── canonicalKeyFor: suffix stripping, owner preserved ─────────────────────────
 
 assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-GGUF"), "unsloth/qwen-image-2512");
 assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-FP8"), "unsloth/qwen-image-2512");
@@ -47,7 +49,6 @@ assert.equal(
 );
 assert.equal(canonicalKeyFor("Wan-AI/Wan2.2-TI2V-5B-Diffusers"), "wan-ai/wan2.2-ti2v-5b");
 assert.equal(canonicalKeyFor("lightricks/ltx-2.3-fp8"), "lightricks/ltx-2.3");
-// Prequant suffixes strip regardless of case: -GGUF/-FP8/-int8/-nvfp4 all route to the base name.
 assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-int8"), "unsloth/qwen-image-2512");
 assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-INT8"), "unsloth/qwen-image-2512");
 assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-nvfp4"), "unsloth/qwen-image-2512");
@@ -55,7 +56,6 @@ assert.equal(canonicalKeyFor("unsloth/Qwen-Image-2512-NVFP4"), "unsloth/qwen-ima
 assert.equal(canonicalKeyFor("unsloth/qwen-image-2512-gguf"), "unsloth/qwen-image-2512");
 assert.equal(canonicalKeyFor("unsloth/qwen-image-2512-fp8"), "unsloth/qwen-image-2512");
 
-// ── stripArtifactSuffixesForDisplay: case-preserving base name for row labels ──
 
 assert.equal(
   stripArtifactSuffixesForDisplay("unsloth/ERNIE-Image-Turbo-GGUF"),
@@ -77,58 +77,212 @@ assert.equal(
   stripArtifactSuffixesForDisplay("unsloth/Some-Model-NVFP4"),
   "unsloth/Some-Model",
 );
-// Non-suffixed names and suffix-only names come back unchanged, casing intact.
 assert.equal(
   stripArtifactSuffixesForDisplay("krea/Krea-2-Turbo"),
   "krea/Krea-2-Turbo",
 );
 assert.equal(stripArtifactSuffixesForDisplay("someone/FP8"), "someone/FP8");
-// Non-suffixed ids come back unchanged (lowercased).
 assert.equal(canonicalKeyFor("krea/Krea-2-Turbo"), "krea/krea-2-turbo");
-// Stripping never merges owners.
 assert.notEqual(
   canonicalKeyFor("Qwen/Qwen-Image-2512"),
   canonicalKeyFor("unsloth/Qwen-Image-2512"),
 );
-// Stripping never empties a name that IS a suffix-looking token.
 assert.equal(canonicalKeyFor("someone/fp8"), "someone/fp8");
 
-// ── groupForRepoId: artifacts, aliases, canonical keys, unknowns ───────────────
 
 const qwen2512 = groupForRepoId("unsloth/Qwen-Image-2512-GGUF", IMAGE_CATALOG);
 assert.ok(qwen2512);
 assert.equal(qwen2512.canonicalId, "unsloth/Qwen-Image-2512");
-// Every artifact of the group resolves to the same group.
 for (const artifact of qwen2512.artifacts) {
   assert.equal(groupForRepoId(artifact.repoId, IMAGE_CATALOG), qwen2512);
 }
-// Cross-owner aliases resolve only because they are declared.
 assert.equal(groupForRepoId("Qwen/Qwen-Image-2512", IMAGE_CATALOG), qwen2512);
-// Undeclared prequant variants (any case) route to the base group via the stripped key.
 assert.equal(groupForRepoId("unsloth/Qwen-Image-2512-INT8", IMAGE_CATALOG), qwen2512);
 assert.equal(groupForRepoId("unsloth/Qwen-Image-2512-NVFP4", IMAGE_CATALOG), qwen2512);
 assert.equal(
   groupForRepoId("Tongyi-MAI/Z-Image-Turbo", IMAGE_CATALOG)?.canonicalId,
   "unsloth/Z-Image-Turbo",
 );
-// A sibling artifact of an aliased owner groups via the alias' stripped key.
 assert.equal(groupForRepoId("Qwen/Qwen-Image-2512-FP8", IMAGE_CATALOG), qwen2512);
-// Unknown repos pass through ungrouped.
+// A dotted version is a different model and must not fall back to the undotted group.
+const qwen21 = groupForRepoId("Qwen/Qwen-Image-2.1", IMAGE_CATALOG);
+assert.ok(qwen21);
+assert.equal(qwen21.canonicalId, "unsloth/Qwen-Image-2.1");
+assert.equal(groupForRepoId("unsloth/Qwen-Image-2.1-FP8", IMAGE_CATALOG), qwen21);
+assert.equal(groupForRepoId("unsloth/Qwen-Image-2.1-INT8", IMAGE_CATALOG), qwen21);
+// Turbo is its own group, prequant repo included: its checkpoints are baked from a different denoiser.
+const qwen21Turbo = groupForRepoId("Qwen/Qwen-Image-2.1-Turbo", IMAGE_CATALOG);
+assert.ok(qwen21Turbo);
+assert.equal(qwen21Turbo.canonicalId, "Qwen/Qwen-Image-2.1-Turbo");
+assert.equal(groupForRepoId("unsloth/Qwen-Image-2.1-Turbo-FP8", IMAGE_CATALOG), qwen21Turbo);
+assert.equal(groupForRepoId("unsloth/Qwen-Image-2.1-Turbo-GGUF", IMAGE_CATALOG), qwen21Turbo);
+assert.equal(loadSpecFor("unsloth/Qwen-Image-2.1-Turbo-GGUF", IMAGE_CATALOG)?.kind, "gguf");
+assert.equal(groupForRepoId("unsloth/Qwen-Image-2.1-GGUF", IMAGE_CATALOG)?.canonicalId, "unsloth/Qwen-Image-2.1");
+{
+  const qwen21 = groupForRepoId("unsloth/Qwen-Image-2.1", IMAGE_CATALOG);
+  assert.ok(qwen21);
+  for (const host of [
+    { gpuGb: 0, systemRamGb: 64 },
+    { gpuGb: 12, systemRamGb: 64, denseQuantSchemes: ["int8", "fp8"] },
+    { gpuGb: 24, systemRamGb: 64, denseQuantSchemes: ["int8", "fp8"] },
+    { gpuGb: 80, systemRamGb: 256, denseQuantSchemes: ["int8", "fp8"] },
+  ]) {
+    const input = { ...host, isDownloaded: () => false };
+    const base = pickDefaultArtifact(qwen21, input);
+    const turbo = pickDefaultArtifact(qwen21Turbo, input);
+    assert.equal(turbo.format, base.format, JSON.stringify(host));
+    assert.equal(
+      turbo.repoId,
+      base.format === "gguf" ? "unsloth/Qwen-Image-2.1-Turbo-GGUF" : "Qwen/Qwen-Image-2.1-Turbo",
+    );
+  }
+  assert.equal(
+    curatedRowLabelFor("Qwen/Qwen-Image-2.1-Turbo", IMAGE_CATALOG, "dense-quant", ["fp8"])?.name,
+    "Qwen-Image 2.1 Turbo (Fast FP8)",
+  );
+  assert.equal(
+    curatedRowLabelFor("unsloth/Qwen-Image-2.1-Turbo-GGUF", IMAGE_CATALOG, "dense-quant", ["fp8"])?.name,
+    "Qwen-Image-2.1-Turbo-GGUF (Slow)",
+  );
+}
+// FLUX.3 Klein: a dense row on the gated BFL id (fetched from the FP8 repo), so it reads "Fast FP8" like 2.1.
+for (const [base, fp8Repo, name] of [
+  ["black-forest-labs/flux-3-image-klein", "unsloth/flux-3-image-klein-FP8", "FLUX.3 Image Klein"],
+  ["black-forest-labs/flux-3-image-klein-base", "unsloth/flux-3-image-klein-base-FP8", "FLUX.3 Image Klein Base"],
+] as const) {
+  const group = groupForRepoId(base, IMAGE_CATALOG);
+  assert.ok(group, base);
+  assert.equal(groupForRepoId(fp8Repo, IMAGE_CATALOG), group, fp8Repo);
+  assert.equal(groupForRepoId(`unsloth/${base.split("/")[1]}-GGUF`, IMAGE_CATALOG), group, base);
+  assert.equal(curatedRowLabelFor(base, IMAGE_CATALOG, "dense-quant", ["int8", "fp8"])?.name, `${name} (Fast FP8)`);
+  assert.equal(
+    curatedRowLabelFor(`unsloth/${base.split("/")[1]}-GGUF`, IMAGE_CATALOG, "dense-quant", ["fp8"])?.name,
+    `${base.split("/")[1]}-GGUF (Slow)`,
+  );
+}
+// MiniMax-H3-Image leads the pinned order, FLUX.3 Image Klein right under it, then Qwen-Image 2.1 and its Turbo.
+assert.deepEqual(
+  IMAGE_CATALOG.filter((g) => g.pinToTop).map((g) => g.canonicalId),
+  ["MiniMaxAI/MiniMax-H3-Image", "black-forest-labs/flux-3-image-klein", "unsloth/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"],
+);
+{
+  const h3i = "MiniMaxAI/MiniMax-H3-Image";
+  const group = groupForRepoId(h3i, IMAGE_CATALOG);
+  assert.ok(group);
+  assert.equal(groupForRepoId("unsloth/MiniMax-H3-Image-FP8", IMAGE_CATALOG), group);
+  assert.equal(group.artifacts.length, 2);
+  assert.equal(group.artifacts[1].repoId, "unsloth/MiniMax-H3-Image-GGUF");
+  assert.equal(group.artifacts[1].loadKind, "gguf");
+  assert.equal(groupForRepoId("unsloth/MiniMax-H3-Image-GGUF", IMAGE_CATALOG), group);
+  assert.equal(
+    curatedRowLabelFor("unsloth/MiniMax-H3-Image-GGUF", IMAGE_CATALOG, "dense-quant", ["int8", "fp8"])?.name,
+    "MiniMax-H3-Image-GGUF (Slow)",
+  );
+  assert.equal(group.artifacts[0].prequantRepo, "unsloth/MiniMax-H3-Image-FP8");
+  assert.deepEqual(group.artifacts[0].prequantSizeGb, { fp8: 18.88, int8: 18.88 });
+  assert.equal(group.artifacts[0].fetchedFrom, undefined);
+  for (const schemes of [["int8", "fp8"], ["fp8"], ["int8"]]) {
+    assert.equal(curatedRowLabelFor(h3i, IMAGE_CATALOG, "dense-quant", schemes)?.name, "MiniMax-H3-Image (Fast FP8)");
+  }
+  for (const host of ["accelerated", "gguf-only", "unknown"] as const) {
+    assert.equal(curatedRowLabelFor(h3i, IMAGE_CATALOG, host)?.name, "MiniMax-H3-Image", host);
+  }
+  // The backend refuses the pipeline on Apple Silicon and CPU, so there only the GGUF row is offered.
+  const ggufOnlyIds = catalogToModelOptions(IMAGE_CATALOG, "gguf-only").map((o) => o.id);
+  assert.ok(!ggufOnlyIds.includes(h3i));
+  assert.ok(ggufOnlyIds.includes("unsloth/MiniMax-H3-Image-GGUF"));
+  for (const host of ["accelerated", "dense-quant", "unknown"] as const) {
+    assert.ok(catalogToModelOptions(IMAGE_CATALOG, host).some((o) => o.id === h3i), host);
+  }
+  const names = catalogToModelOptions(IMAGE_CATALOG, "dense-quant", ["int8", "fp8"])
+    .filter((o) => IMAGE_CATALOG.some((g) => g.pinToTop && groupForRepoId(o.id, IMAGE_CATALOG) === g))
+    .map((o) => o.name);
+  assert.deepEqual(names.slice(0, 3), [
+    "MiniMax-H3-Image (Fast FP8)",
+    "MiniMax-H3-Image-GGUF (Slow)",
+    "FLUX.3 Image Klein (Fast FP8)",
+  ]);
+  const fits = (gpuGb: number, systemRamGb: number, denseQuantSchemes?: string[]) =>
+    curatedArtifactFitsDevice(h3i, IMAGE_CATALOG, { gpuGb, systemRamGb, denseQuantSchemes });
+  assert.equal(fits(24, 64, ["int8", "fp8"]), true);
+  assert.equal(fits(40, 64, ["int8", "fp8"]), true);
+  assert.equal(fits(24, 64), false);
+  assert.equal(fits(24, 32, ["int8", "fp8"]), false);
+  assert.equal(fits(16, 64, ["int8", "fp8"]), false);
+}
+// MOSS-Image: a dense row on the OpenMOSS id (fetched from the FP8 repo), with sd.cpp GGUF rows in the same group.
+for (const [base, fp8Repo, ggufRepo, name] of [
+  ["OpenMOSS-Team/MOSS-Image-SFT", "unsloth/MOSS-Image-SFT-FP8", "unsloth/MOSS-Image-SFT-GGUF", "MOSS-Image"],
+  ["OpenMOSS-Team/MOSS-Image-Base", "unsloth/MOSS-Image-Base-FP8", "unsloth/MOSS-Image-Base-GGUF", "MOSS-Image Base"],
+] as const) {
+  const group = groupForRepoId(base, IMAGE_CATALOG);
+  assert.ok(group, base);
+  assert.equal(groupForRepoId(fp8Repo, IMAGE_CATALOG), group, fp8Repo);
+  assert.equal(groupForRepoId(ggufRepo, IMAGE_CATALOG), group, ggufRepo);
+  assert.equal(curatedRowLabelFor(base, IMAGE_CATALOG, "dense-quant", ["int8", "fp8"])?.name, `${name} (Fast FP8)`);
+  assert.equal(
+    curatedRowLabelFor(ggufRepo, IMAGE_CATALOG, "dense-quant", ["fp8"])?.name,
+    `${ggufRepo.split("/")[1]} (Slow)`,
+  );
+}
+// The pinned Fast FP8 row must survive "Fit on device" on a 24 GB card (6.0 GiB DiT + 8.6 GiB companions, under
+// the 70% rule), else the Slow GGUF row takes the top. A host without the dense quant sizes it in bf16 and drops it.
+for (const id of ["black-forest-labs/flux-3-image-klein", "black-forest-labs/flux-3-image-klein-base"]) {
+  assert.equal(
+    curatedArtifactFitsDevice(id, IMAGE_CATALOG, { gpuGb: 24, systemRamGb: 64, denseQuantSchemes: ["int8", "fp8"] }),
+    true,
+    id,
+  );
+  assert.equal(curatedArtifactFitsDevice(id, IMAGE_CATALOG, { gpuGb: 24, systemRamGb: 64 }), false, id);
+}
+assert.notEqual(groupForRepoId("Qwen/Qwen-Image", IMAGE_CATALOG), qwen21);
+assert.equal(
+  groupForRepoId("Qwen/Qwen-Image", IMAGE_CATALOG)?.canonicalId,
+  "unsloth/Qwen-Image",
+);
 assert.equal(groupForRepoId("someone/some-model-GGUF", IMAGE_CATALOG), null);
 assert.equal(groupForRepoId("unsloth/Llama-3.3-70B-GGUF", VIDEO_CATALOG), null);
-// Video: the Lightricks 2.3 checkpoints group under the unsloth 2.3 release.
 const ltx23 = groupForRepoId("unsloth/LTX-2.3-GGUF", VIDEO_CATALOG);
 assert.ok(ltx23);
 assert.equal(groupForRepoId("lightricks/ltx-2.3", VIDEO_CATALOG), ltx23);
 assert.equal(groupForRepoId("lightricks/ltx-2.3-fp8", VIDEO_CATALOG), ltx23);
-// ...but the LTX-2.0 base stays its own group (different model).
 assert.notEqual(groupForRepoId("Lightricks/LTX-2", VIDEO_CATALOG), ltx23);
+// LTX-2.5 is its own group (different DiT and encoder); the hosted prequant repo id finds it, never 2.3.
+const ltx25 = groupForRepoId("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG);
+assert.ok(ltx25);
+assert.notEqual(ltx25, ltx23);
+assert.equal(groupForRepoId("unsloth/LTX-2.5-FP8", VIDEO_CATALOG), ltx25);
+assert.equal(groupForRepoId("lightricks/ltx-2.5-diffusers", VIDEO_CATALOG), ltx25);
+assert.equal(curatedArtifactTakesDenseQuant("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG), true);
+assert.equal(
+  curatedRowLabelFor("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG, "dense-quant", ["fp8"])?.name,
+  "LTX 2.5 distilled (Diffusers) (Fast FP8)",
+);
+assert.equal(
+  curatedRowLabelFor("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG, "dense-quant", ["int8", "fp8"])?.name,
+  "LTX 2.5 distilled (Diffusers) (Fast FP8)",
+);
+// Only a host that runs the dense quant gets the qualifier; other video rows stay bare there.
+assert.equal(curatedRowLabelFor("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG, "accelerated")?.name, "LTX 2.5 distilled (Diffusers)");
+assert.equal(curatedRowLabelFor("Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG, "gguf-only")?.name, "LTX 2.5 distilled (Diffusers)");
+assert.equal(curatedRowLabelFor("Lightricks/LTX-2", VIDEO_CATALOG, "dense-quant", ["fp8"])?.name, "LTX 2 (base)");
+// The GGUF quants join the same group, never 2.3.
+assert.equal(groupForRepoId("unsloth/LTX-2.5-GGUF", VIDEO_CATALOG), ltx25);
+assert.equal(groupForRepoId("unsloth/ltx-2.5-gguf", VIDEO_CATALOG), ltx25);
+assert.notEqual(groupForRepoId("unsloth/LTX-2.5-GGUF", VIDEO_CATALOG), ltx23);
+assert.deepEqual(
+  ltx25.artifacts.map((a) => [a.repoId, a.loadKind]),
+  [
+    ["Lightricks/LTX-2.5-Diffusers", "pipeline"],
+    ["Lightricks/LTX-2.5", "single_file"],
+    ["unsloth/LTX-2.5-GGUF", "gguf"],
+  ],
+);
 // SDXL Turbo and Base stay separate groups (different checkpoints).
 assert.notEqual(
   groupForRepoId("stabilityai/sdxl-turbo", IMAGE_CATALOG),
   groupForRepoId("stabilityai/stable-diffusion-xl-base-1.0", IMAGE_CATALOG),
 );
-// Both HunyuanVideo resolutions land in one group.
 assert.equal(
   groupForRepoId(
     "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
@@ -140,7 +294,6 @@ assert.equal(
   ),
 );
 
-// ── catalog integrity: unique ids, artifacts resolve to exactly one group ──────
 
 for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
   const seen = new Set<string>();
@@ -168,7 +321,6 @@ for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
   }
 }
 
-// ── loadSpecFor reproduces the old page lookup tables exactly ──────────────────
 
 const OLD_SAFETENSORS_MODELS: Record<
   string,
@@ -200,11 +352,9 @@ for (const id of OLD_PIPELINE_MODELS) {
   assert.ok(got, `missing video load spec for ${id}`);
   assert.equal(got.kind, "pipeline", id);
 }
-// GGUF artifacts report the gguf kind; unknown ids report null.
 assert.equal(loadSpecFor("unsloth/Z-Image-Turbo-GGUF", IMAGE_CATALOG)?.kind, "gguf");
 assert.equal(loadSpecFor("someone/unknown", IMAGE_CATALOG), null);
 
-// Every old curated id is still present as an option (backwards compat).
 const imageOptionIds = new Set(catalogToModelOptions(IMAGE_CATALOG).map((o) => o.id));
 for (const id of [
   "unsloth/Z-Image-Turbo-GGUF",
@@ -215,23 +365,51 @@ for (const id of [
   "unsloth/FLUX.1-dev-GGUF",
   "unsloth/FLUX.2-klein-4B-GGUF",
   "unsloth/FLUX.2-klein-9B-GGUF",
+  "unsloth/flux-3-image-klein-GGUF",
+  "unsloth/flux-3-image-klein-base-GGUF",
+  "unsloth/MOSS-Image-SFT-GGUF",
+  "unsloth/MOSS-Image-Base-GGUF",
+  "unsloth/MiniMax-H3-Image-GGUF",
   "unsloth/Qwen-Image-Edit-2511-GGUF",
   "unsloth/FLUX.1-Kontext-dev-GGUF",
   ...Object.keys(OLD_SAFETENSORS_MODELS),
 ]) {
-  assert.ok(imageOptionIds.has(id), `image option missing: ${id}`);
+  const offered = artifactForRepoId(id, IMAGE_CATALOG)?.artifact.repoId ?? id;
+  assert.ok(imageOptionIds.has(offered), `image option missing: ${id}`);
 }
 const videoOptionIds = new Set(catalogToModelOptions(VIDEO_CATALOG).map((o) => o.id));
 for (const id of [
   "unsloth/LTX-2.3-GGUF",
+  "unsloth/LTX-2.5-GGUF",
+  "Lightricks/LTX-2.5-Diffusers",
   "unsloth/MiniMax-H3-GGUF",
   ...OLD_PIPELINE_MODELS,
 ]) {
   assert.ok(videoOptionIds.has(id), `video option missing: ${id}`);
 }
+for (const id of [
+  "nvidia/Cosmos3-Nano",
+  "nvidia/Cosmos3-Edge",
+  "nvidia/Cosmos3-Nano-FP8",
+  "nvidia/Cosmos3-Edge-FP8",
+]) {
+  const group = groupForRepoId(id, VIDEO_CATALOG);
+  assert.ok(group, id);
+  assert.equal(groupForRepoId(id.toLowerCase(), VIDEO_CATALOG), group, id);
+  assert.equal(loadSpecFor(id, VIDEO_CATALOG)?.kind, "pipeline", id);
+  assert.ok(videoOptionIds.has(id), `video option missing: ${id}`);
+}
+for (const id of [
+  "nvidia/Cosmos3-Nano-Reasoner",
+  "nvidia/Cosmos3-Edge-Reasoner",
+  "nvidia/Cosmos3-Edge-Policy-DROID",
+  "nvidia/Cosmos3-Nano-Sim-Transfer",
+  "nvidia/Cosmos3-Super-FP8",
+]) {
+  assert.equal(artifactForRepoId(id, VIDEO_CATALOG), null, id);
+  assert.equal(loadSpecFor(id, VIDEO_CATALOG), null, id);
+}
 
-// H3 publishes both denoiser partitions in its official bundle. One artifact lets the lister's
-// partition-aware labels expose both in Recommended and On Device without a community mirror.
 const h3Group = groupForRepoId("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG);
 assert.ok(h3Group);
 assert.deepEqual(
@@ -245,15 +423,10 @@ assert.equal(
   "MiniMax H3 (GGUF)",
 );
 
-// ── curatedRowLabelFor ─────────────────────────────────────────────────────────
-// The row form: format (and a resolution when that is the only difference) become chips, and only
-// what actually names the variant stays in brackets.
-
 assert.deepEqual(curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG), {
   name: "MiniMax H3",
   tags: ["BF16"],
 });
-// GGUF is spelled by the repo name, like a text model's row, so no chip repeats it.
 assert.deepEqual(curatedRowLabelFor("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG), {
   name: "MiniMax-H3-GGUF",
   tags: [],
@@ -263,19 +436,14 @@ assert.deepEqual(curatedRowLabelFor("unsloth/Z-Image-Turbo-GGUF", IMAGE_CATALOG)
   tags: [],
 });
 
-// ── host-aware rows ────────────────────────────────────────────────────────────
-// On a host that can place a diffusion pipeline, the two H3 rows say which is which. The gap is
-// roughly 10x, and the names alone gave the user nothing to choose on.
 assert.deepEqual(curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "accelerated"), {
-  name: "MiniMax H3 (Fast FP8)",
+  name: "MiniMax H3 (Fast)",
   tags: ["BF16"],
 });
 assert.deepEqual(
   curatedRowLabelFor("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG, "accelerated"),
   { name: "MiniMax-H3-GGUF (Slow)", tags: [] },
 );
-// A host that can only run the native engine has nothing to compare against, so the GGUF row
-// keeps its plain name.
 assert.deepEqual(
   curatedRowLabelFor("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG, "gguf-only"),
   { name: "MiniMax-H3-GGUF", tags: [] },
@@ -283,24 +451,155 @@ assert.deepEqual(
 // The trigger and the row must agree, or the model renames itself as the popover opens.
 assert.equal(
   curatedDisplayNameFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "accelerated"),
-  "MiniMax H3 (Fast FP8)",
+  "MiniMax H3 (Fast)",
 );
 assert.equal(
   curatedDisplayNameFor("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG, "accelerated"),
   "MiniMax-H3-GGUF (Slow)",
 );
-// No other model claims a speed nobody measured.
 assert.deepEqual(
   curatedRowLabelFor("Lightricks/LTX-2", VIDEO_CATALOG, "accelerated"),
   curatedRowLabelFor("Lightricks/LTX-2", VIDEO_CATALOG),
 );
+assert.deepEqual(
+  curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "dense-quant"),
+  curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "accelerated"),
+);
 
-// A gguf-only host loses exactly the artifacts the backend refuses there, and keeps the rest.
-// Non-GGUF is NOT the test: the diffusion pipelines are device-neutral and run on MPS, and the
-// audio STT rows run through the whisper.cpp sidecar whatever format the catalog labels them.
+assert.deepEqual(curatedRowLabelFor("Tongyi-MAI/Z-Image-Turbo", IMAGE_CATALOG, "dense-quant"), {
+  name: "Z-Image-Turbo (Fast)",
+  tags: ["BF16"],
+});
+assert.equal(
+  curatedDisplayNameFor("Tongyi-MAI/Z-Image-Turbo", IMAGE_CATALOG, "dense-quant"),
+  "Z-Image-Turbo (Fast)",
+);
+assert.deepEqual(
+  curatedRowLabelFor("unsloth/Z-Image-Turbo-unsloth-bnb-4bit", IMAGE_CATALOG, "dense-quant"),
+  { name: "Z-Image-Turbo", tags: ["bnb-4bit"] },
+);
+// Every diffusion GGUF is the slow row on a host that can also place the dense pipeline.
+assert.deepEqual(curatedRowLabelFor("unsloth/Z-Image-Turbo-GGUF", IMAGE_CATALOG, "dense-quant"), {
+  name: "Z-Image-Turbo-GGUF (Slow)",
+  tags: [],
+});
+for (const host of ["accelerated", "gguf-only", "unknown"] as const) {
+  assert.deepEqual(
+    curatedRowLabelFor("Tongyi-MAI/Z-Image-Turbo", IMAGE_CATALOG, host),
+    { name: "Z-Image-Turbo", tags: ["BF16"] },
+    host,
+  );
+}
+for (const id of ["stabilityai/sdxl-turbo", "stabilityai/stable-diffusion-xl-base-1.0"]) {
+  const row = curatedRowLabelFor(id, IMAGE_CATALOG, "dense-quant");
+  assert.ok(row && !row.name.includes("(Fast)"), `${id} reads "${row?.name}"`);
+}
+
+for (const [label, catalog] of [
+  ["image", IMAGE_CATALOG],
+  ["audio", AUDIO_CATALOG],
+] as const) {
+  for (const group of catalog) {
+    for (const artifact of group.artifacts) {
+      if (artifact.format !== "bf16" || artifact.loadKind !== "pipeline") continue;
+      const row = curatedRowLabelFor(artifact.repoId, catalog, "dense-quant");
+      // Word boundary: `qualify` skips the bracket when the variant name already says Fast.
+      const claims = /\bFast\b/.test(row?.name ?? "");
+      assert.equal(
+        Boolean(claims),
+        label === "image" && artifact.denseQuantable === true,
+        `${label}: ${artifact.repoId} reads "${row?.name}" ${JSON.stringify(row?.tags)}`,
+      );
+    }
+  }
+}
+
+for (const [id, expected] of [
+  ["unsloth/Z-Image-Turbo-GGUF", true],
+  ["Tongyi-MAI/Z-Image-Turbo", true],
+  ["krea/Krea-2-Turbo", true],
+  ["stabilityai/sdxl-turbo", false],
+  ["stabilityai/stable-diffusion-xl-base-1.0", false],
+  ["unsloth/Z-Image-Turbo-unsloth-bnb-4bit", false],
+  ["ideogram-ai/ideogram-4-fp8", false],
+  ["ideogram-ai/ideogram-4-nf4-diffusers", false],
+] as const) {
+  assert.equal(curatedArtifactTakesDenseQuant(id, IMAGE_CATALOG), expected, id);
+}
+assert.equal(curatedArtifactTakesDenseQuant("someone/pasted", IMAGE_CATALOG), undefined);
+
+for (const group of IMAGE_CATALOG) {
+  for (const artifact of group.artifacts) {
+    const row = curatedRowLabelFor(artifact.repoId, IMAGE_CATALOG, "dense-quant");
+    if (!/\bFast\b/.test(row?.name ?? "")) continue;
+    assert.notEqual(
+      curatedArtifactTakesDenseQuant(artifact.repoId, IMAGE_CATALOG),
+      false,
+      artifact.repoId,
+    );
+  }
+}
+
+for (const id of [
+  "krea/Krea-2-Turbo",
+  "Alpha-VLLM/Lumina-Image-2.0",
+  "hunyuanvideo-community/HunyuanImage-2.1-Diffusers",
+]) {
+  const group = groupForRepoId(id, IMAGE_CATALOG);
+  assert.equal(group?.artifacts.length, 1, id);
+  for (const host of ["dense-quant", "accelerated"] as const) {
+    assert.deepEqual(curatedRowLabelFor(id, IMAGE_CATALOG, host)?.tags, [], `${id} ${host}`);
+  }
+  assert.ok(curatedRowLabelFor(id, IMAGE_CATALOG, "dense-quant")?.name.includes("(Fast)"), id);
+  assert.equal(curatedRowLabelFor(id, IMAGE_CATALOG, "accelerated")?.name.includes("(Fast)"), false, id);
+}
+
+// The row states a host capability only; the actual precision depends on many inputs reported after load.
+{
+  const id = "unsloth/Z-Image-Turbo";
+  assert.deepEqual(curatedRowLabelFor(id, IMAGE_CATALOG, "dense-quant"), {
+    name: "Z-Image-Turbo (Fast)",
+    tags: ["BF16"],
+  });
+  assert.deepEqual(curatedRowLabelFor(id, IMAGE_CATALOG, "accelerated"), {
+    name: "Z-Image-Turbo",
+    tags: ["BF16"],
+  });
+  for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG]) {
+    for (const group of catalog) {
+      for (const artifact of group.artifacts) {
+        const dense = curatedRowLabelFor(artifact.repoId, catalog, "dense-quant")?.tags ?? [];
+        const plain = curatedRowLabelFor(artifact.repoId, catalog, "accelerated")?.tags ?? [];
+        assert.deepEqual(dense, plain, artifact.repoId);
+        assert.equal(dense.includes("FP8 / INT8"), false, artifact.repoId);
+      }
+    }
+  }
+  assert.equal(
+    curatedDisplayNameFor(id, IMAGE_CATALOG, "dense-quant"),
+    curatedRowLabelFor(id, IMAGE_CATALOG, "dense-quant")?.name,
+  );
+  const rows = catalogToModelOptions(IMAGE_CATALOG, "dense-quant");
+  assert.equal(rows.find((o) => o.id === id)?.name, "Z-Image-Turbo (Fast)");
+}
+
+assert.deepEqual(
+  curatedRowLabelFor("HiDream-ai/HiDream-I1-Fast", IMAGE_CATALOG, "dense-quant"),
+  { name: "HiDream I1 (Fast (distilled))", tags: ["BF16"] },
+);
+
+for (const id of [
+  "unsloth/Z-Image-Turbo-unsloth-bnb-4bit",
+  "ideogram-ai/ideogram-4-fp8",
+]) {
+  const row = curatedRowLabelFor(id, IMAGE_CATALOG, "dense-quant");
+  assert.ok(row && !row.name.includes("(Fast)"), `${id} reads "${row?.name}"`);
+}
+
+// Non-GGUF is not the test: diffusion runs on MPS and STT via the whisper.cpp sidecar.
 for (const [label, catalog, refused] of [
   ["video", VIDEO_CATALOG, ["MiniMaxAI/MiniMax-H3"]],
-  ["image", IMAGE_CATALOG, []],
+  ["image", IMAGE_CATALOG, ["MiniMaxAI/MiniMax-H3-Image"]],
   ["audio", AUDIO_CATALOG, []],
 ] as const) {
   const all = catalogToModelOptions(catalog).map((o) => o.id);
@@ -311,8 +610,7 @@ for (const [label, catalog, refused] of [
     `${label}: a gguf-only host lost a row it can load`,
   );
 }
-// Every group keeps at least one row on a gguf-only host: a Mac must never open a picker with a
-// whole model family missing (H3 keeps its GGUF sibling).
+// A Mac must never open the picker with a whole model family missing.
 for (const [label, catalog] of [
   ["video", VIDEO_CATALOG],
   ["image", IMAGE_CATALOG],
@@ -326,23 +624,29 @@ for (const [label, catalog] of [
     );
   }
 }
-// An undiscovered host keeps today's rows, so the picker does not blink on first open.
 assert.deepEqual(
   catalogToModelOptions(VIDEO_CATALOG, "unknown").map((o) => o.id),
   catalogToModelOptions(VIDEO_CATALOG).map((o) => o.id),
 );
-// Every GGUF row ends in the suffix, whoever published it.
+// Every GGUF row ends in the suffix, whoever published it. The llama.cpp Qwen3-ASR repos share
+// their name with a bundled folder, so only they carry a runtime tag.
+const LLAMA_CPP_TWINS = new Set([
+  "unslothai/Qwen3-ASR-0.6B-GGUF",
+  "unslothai/Qwen3-ASR-1.7B-GGUF",
+]);
 for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
   for (const group of catalog) {
     for (const artifact of group.artifacts) {
       if (artifact.format !== "gguf") continue;
       const row = curatedRowLabelFor(artifact.repoId, catalog);
       assert.ok(row?.name.endsWith("-GGUF"), `${artifact.repoId} row reads "${row?.name}"`);
-      assert.deepEqual(row?.tags, []);
+      assert.deepEqual(
+        row?.tags,
+        LLAMA_CPP_TWINS.has(artifact.repoId) ? ["llama.cpp"] : [],
+      );
     }
   }
 }
-// A label part that is not a format or a resolution names the variant, so it stays in the name.
 assert.deepEqual(
   curatedRowLabelFor("HiDream-ai/HiDream-I1-Dev", IMAGE_CATALOG),
   { name: "HiDream I1 (Dev (distilled))", tags: ["BF16"] },
@@ -361,14 +665,12 @@ assert.deepEqual(
   ),
   { name: "HunyuanVideo 1.5", tags: ["BF16", "480p"] },
 );
-// One artifact means nothing to tell apart, so the row stays bare.
 assert.deepEqual(curatedRowLabelFor("Lightricks/LTX-2", VIDEO_CATALOG), {
   name: "LTX 2 (base)",
   tags: [],
 });
 assert.equal(curatedRowLabelFor("someone/not-in-the-catalog", VIDEO_CATALOG), null);
 
-// No two rows of a group may render identically, or the picker offers the same thing twice.
 for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG]) {
   for (const group of catalog) {
     const seen = new Set<string>();
@@ -382,10 +684,27 @@ for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG]) {
   }
 }
 
-// A non-GGUF artifact that states a parameter count must state its size too. The picker's VRAM
-// badge falls back to the QLoRA estimator when it cannot size a row, and that formula reads a
-// diffusion pipeline as a language model it can quantize: 5B params says 5.9 GB where the Wan 2.2
-// TI2V pipeline is 30. The curated size is what keeps that fallback off these rows.
+for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
+  for (const group of catalog) {
+    for (const artifact of group.artifacts) {
+      for (const text of [
+        artifact.label,
+        curatedDisplayNameFor(artifact.repoId, catalog) ?? "",
+        ...catalogToModelOptions(catalog)
+          .filter((o) => o.id === artifact.repoId)
+          .map((o) => o.description ?? ""),
+      ]) {
+        assert.equal(
+          /official/i.test(text),
+          false,
+          `${artifact.repoId} still reads "${text}"`,
+        );
+      }
+    }
+  }
+}
+
+// Non-GGUF rows stating a param count must state size, or the VRAM badge misreads pipelines.
 for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
   for (const group of catalog) {
     for (const artifact of group.artifacts) {
@@ -398,33 +717,26 @@ for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
   }
 }
 
-// ── curatedArtifactFitsDevice ──────────────────────────────────────────────────
 
-const WAN = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"; // 30 GB, no offload tiers
-const H3 = "MiniMaxAI/MiniMax-H3"; // 145 GB, tiers at 74/140 and 123/80
+const WAN = "Wan-AI/Wan2.2-TI2V-5B-Diffusers";  // 30 GB, no offload tiers
+const H3 = "MiniMaxAI/MiniMax-H3";  // 145 GB, tiers at 74/140 and 123/80
 const fitsCurated = (id: string, gpuGb: number, systemRamGb: number) =>
   curatedArtifactFitsDevice(id, VIDEO_CATALOG, { gpuGb, systemRamGb });
 
-// The resident 70% rule, on the card alone. RAM is not a discrete GPU's budget: a pipeline with
-// no measured tier is placed wholly on the card, so 64 GB of RAM does not rescue a 12 GB one.
+// RAM is not a discrete GPU's budget: an untiered pipeline goes wholly on the card.
 assert.equal(fitsCurated(WAN, 48, 0), true);
 assert.equal(fitsCurated(WAN, 40, 0), false);
 assert.equal(fitsCurated(WAN, 12, 64), false);
 // A unified-memory host reports RAM and no GPU, and there the RAM is the card.
 assert.equal(fitsCurated(WAN, 0, 64), true);
-// Nothing to judge against: no verdict rather than a scary one.
 assert.equal(fitsCurated(WAN, 0, 0), undefined);
-// Measured offload tiers override the 70% rule, in both directions. 123/80 is the case the
-// generic size test gets wrong: 0.7 * (123 + 80) is 142, under 145, yet the tier was measured.
+// Measured offload tiers override the 70% rule both ways.
 assert.equal(fitsCurated(H3, 74, 140), true);
 assert.equal(fitsCurated(H3, 123, 80), true);
 assert.equal(fitsCurated(H3, 74, 100), false);
-// A GGUF ladder self-fits via pickDefaultQuant, and an unknown id is not ours to judge.
 assert.equal(fitsCurated("unsloth/MiniMax-H3-GGUF", 12, 64), undefined);
 assert.equal(fitsCurated("someone/not-in-the-catalog", 12, 64), undefined);
-// Transcription retries a failed device load on CPU (stt_sidecar.py), so RAM is a real budget for
-// an stt row: Whisper Large runs on a card too small to hold it. A tts load rejects CPU offload
-// (inference.py raise_if_offloaded), so Orpheus is judged on the card alone.
+// STT retries on CPU (stt_sidecar.py) so RAM counts; TTS rejects CPU offload, judged on the card.
 assert.equal(
   curatedArtifactFitsDevice("unsloth/whisper-large-v3", AUDIO_CATALOG, {
     gpuGb: 4,
@@ -439,8 +751,7 @@ assert.equal(
   }),
   false,
 );
-// The whole model goes to whichever device takes it, so the budget is the LARGER of the two and
-// never their sum: 3 GB of card and 3 GB of RAM hold a 4 GB checkpoint on neither.
+// The budget is the larger of card and RAM, never their sum.
 assert.equal(
   curatedArtifactFitsDevice("unsloth/whisper-large-v3", AUDIO_CATALOG, {
     gpuGb: 3,
@@ -463,25 +774,16 @@ assert.equal(
   false,
 );
 
-// ── classifyGgufFit ────────────────────────────────────────────────────────────
 
 const GB = 1024 ** 3;
-// Delegated to lib/gguf-fit, the formula the Hub badge uses: 0.97 of the card (or the saved VRAM
-// Budget) against weights + KV, then RAM offload at 0.5. The rule here used to be 0.7 of each
-// against the raw file size, which matched neither the Hub nor the loader.
+// Delegated to lib/gguf-fit, the Hub badge formula.
 assert.equal(classifyGgufFit(10 * GB, { gpuGb: 24, systemRamGb: 64 }), "fits");
-// 20 GiB needs 24.0: past the 23.28 budget, still inside the 24 GiB card.
 assert.equal(classifyGgufFit(20 * GB, { gpuGb: 24, systemRamGb: 64 }), "marginal");
-// 40 GiB needs 47.0: past the card, inside card + RAM offload.
 assert.equal(classifyGgufFit(40 * GB, { gpuGb: 24, systemRamGb: 64 }), "partial");
 assert.equal(classifyGgufFit(100 * GB, { gpuGb: 24, systemRamGb: 64 }), "oom");
-// Unknown device: never scare with OOM.
 assert.equal(classifyGgufFit(100 * GB, { gpuGb: 0, systemRamGb: 0 }), "fits");
-// No GPU at all: RAM alone, at the 0.5 offload share.
 assert.equal(classifyGgufFit(20 * GB, { gpuGb: 0, systemRamGb: 64 }), "ram");
 assert.equal(classifyGgufFit(60 * GB, { gpuGb: 0, systemRamGb: 64 }), "oom");
-// The saved VRAM Budget moves the line. The old rule ignored the setting entirely, so lowering it
-// changed the Hub's verdict and left the picker's untouched.
 assert.equal(
   classifyGgufFit(16 * GB, { gpuGb: 24, systemRamGb: 0, budgetFraction: 0.97 }),
   "fits",
@@ -490,20 +792,16 @@ assert.equal(
   classifyGgufFit(16 * GB, { gpuGb: 24, systemRamGb: 0, budgetFraction: 0.8 }),
   "marginal",
 );
-// At the top of the slider the loader still keeps its 512 MiB floor (_VRAM_FLOOR_RESERVE_MIB), so
-// a 20 GiB quant needing 24.0 GiB is handed to --fit rather than admitted. `gpuGb * fraction` said
-// otherwise, and the whole point of this file is that the badge matches _select_gpus.
+// At the top of the slider the loader keeps its 512 MiB floor.
 assert.equal(
   classifyGgufFit(20 * GB, { gpuGb: 24, systemRamGb: 0, budgetFraction: 1 }),
   "marginal",
 );
-// The floor never exceeds the default budget's own reserve, so 0.97 is unchanged by it.
 assert.equal(
   classifyGgufFit(19 * GB, { gpuGb: 24, systemRamGb: 0, budgetFraction: 0.97 }),
   "fits",
 );
-// The floor is charged once per CARD: _select_gpus calls _vram_usable_mib for every device and
-// sums, so two 24 GiB cards at 1.0 offer 47.0 GiB, not 47.5. A 40.2 GiB file needs 47.23.
+// The floor is charged once per card (_select_gpus sums per-device usable MiB).
 assert.equal(
   classifyGgufFit(40.2 * GB, {
     gpuGb: 48,
@@ -513,12 +811,10 @@ assert.equal(
   }),
   "marginal",
 );
-// Same file, same cards, counted as one box: the verdict this correction exists to remove.
 assert.equal(
   classifyGgufFit(40.2 * GB, { gpuGb: 48, systemRamGb: 0, budgetFraction: 1 }),
   "fits",
 );
-// Below the default the percentage term still wins on either count, so nothing moves.
 for (const gpuCount of [1, 2, 4]) {
   assert.equal(
     classifyGgufFit(39 * GB, {
@@ -531,27 +827,18 @@ for (const gpuCount of [1, 2, 4]) {
   );
 }
 
-// ── classifyMediaGgufFit ──────────────────────────────────────────────────────
-// Images / Video place a GGUF through the diffusion backend, whose budget on a 64 GiB unified host
-// is (total - 20% reserve) * 0.85 = 43.5 GiB (diffusion_memory.py). This rule allows 44.8; the
-// llama.cpp one allows 62.1 and would promise loads the planner refuses.
-assert.equal(classifyMediaGgufFit(40 * GB, 64, 0), "fits"); // 40 <= 44.8
-assert.equal(classifyMediaGgufFit(50 * GB, 64, 0), "oom"); // past 44.8, no RAM tier
-// The same 50 GiB file reads as fitting under the llama.cpp rule, which is the regression this
-// guard exists to prevent: 50 * 1.15 + 1 = 58.5 <= 64 * 0.97.
+// Media GGUFs use the diffusion planner budget (diffusion_memory.py), not the llama.cpp rule.
+assert.equal(classifyMediaGgufFit(40 * GB, 64, 0), "fits");  // 40 <= 44.8
+assert.equal(classifyMediaGgufFit(50 * GB, 64, 0), "oom");  // past 44.8, no RAM tier
 assert.equal(classifyGgufFit(50 * GB, { gpuGb: 64, systemRamGb: 0 }), "fits");
-// A discrete card with RAM keeps the offload tier the rule always had.
 assert.equal(classifyMediaGgufFit(20 * GB, 24, 64), "partial");
 assert.equal(classifyMediaGgufFit(100 * GB, 24, 64), "oom");
-// No GPU: RAM alone, fit or not.
 assert.equal(classifyMediaGgufFit(30 * GB, 0, 64), "fits");
 assert.equal(classifyMediaGgufFit(60 * GB, 0, 64), "oom");
 
-// Only oom fails to load; marginal and partial both run.
 assert.equal(ggufFitRuns("partial"), true);
 assert.equal(ggufFitRuns("oom"), false);
 
-// ── pickDefaultQuant ───────────────────────────────────────────────────────────
 
 const variants = [
   { quant: "Q4_K_M", filename: "m-Q4_K_M.gguf", size_bytes: 12 * GB },
@@ -559,9 +846,7 @@ const variants = [
   { quant: "BF16", filename: "m-BF16.gguf", size_bytes: 40 * GB },
 ];
 const budget24 = { gpuGb: 24, systemRamGb: 64 };
-// Repo default kept when it is not OOM.
 assert.equal(pickDefaultQuant(variants, "Q4_K_M", budget24)?.quant, "Q4_K_M");
-// Downloaded non-OOM quant beats the undownloaded default.
 assert.equal(
   pickDefaultQuant(
     [variants[0], { ...variants[1], downloaded: true }, variants[2]],
@@ -570,59 +855,48 @@ assert.equal(
   )?.quant,
   "Q8_0",
 );
-// OOM default falls to the largest non-OOM quant (Q8_0 runs tight via RAM offload).
 assert.equal(
   pickDefaultQuant(variants, "BF16", { gpuGb: 24, systemRamGb: 16 })?.quant,
   "Q8_0",
 );
-// Without RAM to offload into, the tight tier disappears and Q4_K_M wins.
 assert.equal(
   pickDefaultQuant(variants, "BF16", { gpuGb: 24, systemRamGb: 0 })?.quant,
   "Q4_K_M",
 );
-// All OOM: smallest wins (closest to running).
 assert.equal(
   pickDefaultQuant(variants, "BF16", { gpuGb: 4, systemRamGb: 4 })?.quant,
   "Q4_K_M",
 );
-// No budget knowledge: trust the repo default (expander parity).
 assert.equal(
   pickDefaultQuant(variants, "Q8_0", { gpuGb: 0, systemRamGb: 0 })?.quant,
   "Q8_0",
 );
 assert.equal(pickDefaultQuant([], "Q4_K_M", budget24), null);
 
-// ── pickDefaultArtifact ────────────────────────────────────────────────────────
 
 const notDownloaded = () => false;
 const qwenGroup = qwen2512;
-// 8 GB consumer GPU: nothing prequant fits (fp8 24 GB, bnb 14 GB) -> GGUF.
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 8, systemRamGb: 32, isDownloaded: notDownloaded })
     .format,
   "gguf",
 );
-// 24 GB: bnb-4bit (14 GB) fits the 16.8 GB budget.
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 24, systemRamGb: 64, isDownloaded: notDownloaded })
     .format,
   "bnb-4bit",
 );
-// 48 GB: still bnb-4bit. The group has no fp8 artifact -- fp8 is family-denied for qwen-image
-// (it renders black), and the -FP8 repo ships prequant .pt checkpoints, not a single-file
-// safetensors, so the row that used to win here auto-routed to a download that 404s.
+// fp8 is family-denied for qwen-image (renders black) and its repo ships .pt, not safetensors.
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 48, systemRamGb: 64, isDownloaded: notDownloaded })
     .format,
   "bnb-4bit",
 );
-// Unknown device: GGUF (the backend plans offload itself).
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 0, systemRamGb: 0, isDownloaded: notDownloaded })
     .format,
   "gguf",
 );
-// Downloaded-first: a downloaded bnb-4bit beats everything undownloaded.
 assert.equal(
   pickDefaultArtifact(qwenGroup, {
     gpuGb: 48,
@@ -631,7 +905,6 @@ assert.equal(
   }).format,
   "bnb-4bit",
 );
-// A downloaded GGUF wins over undownloaded prequants even on a big GPU.
 assert.equal(
   pickDefaultArtifact(qwenGroup, {
     gpuGb: 80,
@@ -640,7 +913,6 @@ assert.equal(
   }).format,
   "gguf",
 );
-// Ideogram on 24 GB: fp8 (46 GB) too big -> bnb-4bit (11 GB).
 const ideogram = groupForRepoId("ideogram-ai/ideogram-4-fp8", IMAGE_CATALOG);
 assert.ok(ideogram);
 assert.equal(
@@ -648,53 +920,38 @@ assert.equal(
     .repoId,
   "ideogram-ai/ideogram-4-nf4-diffusers",
 );
-// A gated BF16 artifact (FLUX.1-dev) is NOT auto-routed when undownloaded even on a big GPU: the download would fail without license/token access.
 const fluxDevRoute = groupForRepoId("unsloth/FLUX.1-dev", IMAGE_CATALOG);
 assert.ok(fluxDevRoute);
 assert.equal(
   pickDefaultArtifact(fluxDevRoute, { gpuGb: 80, systemRamGb: 128, isDownloaded: notDownloaded })
-    .format,
-  "gguf",
+    .repoId,
+  "unsloth/FLUX.1-dev",
 );
-// But an already-downloaded gated BF16 (the user clearly has access) is still returned.
-assert.equal(
-  pickDefaultArtifact(fluxDevRoute, {
-    gpuGb: 80,
-    systemRamGb: 128,
-    isDownloaded: (id) => id === "black-forest-labs/FLUX.1-dev",
-  }).repoId,
-  "black-forest-labs/FLUX.1-dev",
-);
-// FLUX.1 Krea dev: gated BF16 skipped when undownloaded -> the open QuantStack GGUF, whose repo id also resolves to the group.
 const kreaDevRoute = groupForRepoId("black-forest-labs/FLUX.1-Krea-dev", IMAGE_CATALOG);
 assert.ok(kreaDevRoute);
 assert.equal(
   pickDefaultArtifact(kreaDevRoute, { gpuGb: 80, systemRamGb: 128, isDownloaded: notDownloaded })
     .repoId,
-  "QuantStack/FLUX.1-Krea-dev-GGUF",
+  "unsloth/FLUX.1-Krea-dev",
 );
 assert.equal(
   groupForRepoId("QuantStack/FLUX.1-Krea-dev-GGUF", IMAGE_CATALOG),
   kreaDevRoute,
 );
-// Lumina Image 2.0: one ungated bf16 pipeline (11 GB), auto-routed on a 24 GB GPU (11 <= 0.7 * 24).
 const lumina = groupForRepoId("Alpha-VLLM/Lumina-Image-2.0", IMAGE_CATALOG);
 assert.ok(lumina);
 assert.equal(
   pickDefaultArtifact(lumina, { gpuGb: 24, systemRamGb: 64, isDownloaded: notDownloaded })
     .repoId,
-  "Alpha-VLLM/Lumina-Image-2.0",
+  "unsloth/Lumina-Image-2.0",
 );
 assert.equal(loadSpecFor("Alpha-VLLM/Lumina-Image-2.0", IMAGE_CATALOG)?.kind, "pipeline");
-// HunyuanImage 2.1: the 50 GB bf16 pipeline misses a 24 GB card so a bare click routes to the QuantStack GGUF; on a large GPU bf16 wins. Both ids share one group.
 const hyimage = groupForRepoId(
   "hunyuanvideo-community/HunyuanImage-2.1-Diffusers",
   IMAGE_CATALOG,
 );
 assert.ok(hyimage);
-// bf16 at both ends now: the QuantStack GGUF that used to be the 24 GB route was unpublished
-// from the Hub, so the group has no quant ladder left. 50 GB still fits a 24 GB card's 61.6 GB
-// budget, so this asserts the group did not silently vanish along with its GGUF.
+// The QuantStack GGUF was unpublished; assert the group did not vanish with it.
 assert.equal(
   pickDefaultArtifact(hyimage, { gpuGb: 24, systemRamGb: 64, isDownloaded: notDownloaded })
     .repoId,
@@ -705,7 +962,6 @@ assert.equal(
     .format,
   "bf16",
 );
-// HiDream I1: all three variants group together, a datacenter GPU auto-routes to the Full bf16 (catalog order wins among equal sizes), and 24 GB hides the group.
 const hidream = groupForRepoId("HiDream-ai/HiDream-I1-Full", IMAGE_CATALOG);
 assert.ok(hidream);
 assert.equal(groupForRepoId("HiDream-ai/HiDream-I1-Dev", IMAGE_CATALOG), hidream);
@@ -713,22 +969,19 @@ assert.equal(groupForRepoId("HiDream-ai/HiDream-I1-Fast", IMAGE_CATALOG), hidrea
 assert.equal(
   pickDefaultArtifact(hidream, { gpuGb: 141, systemRamGb: 128, isDownloaded: notDownloaded })
     .repoId,
-  "HiDream-ai/HiDream-I1-Full",
+  "unsloth/HiDream-I1-Full",
 );
 assert.equal(
   catalogGroupFitsDevice(hidream, { gpuGb: 24, systemRamGb: 32 }, notDownloaded),
   false,
 );
-// FLUX.1-schnell is Apache-2.0 but gated on the Hub, so a not-downloaded BF16 is skipped and the
-// open GGUF is auto-routed instead, even on a GPU that fits the pipeline.
 const fluxSchnellRoute = groupForRepoId("unsloth/FLUX.1-schnell", IMAGE_CATALOG);
 assert.ok(fluxSchnellRoute);
 assert.equal(
   pickDefaultArtifact(fluxSchnellRoute, { gpuGb: 80, systemRamGb: 128, isDownloaded: notDownloaded })
     .format,
-  "gguf",
+  "bf16",
 );
-// HunyuanVideo on 80 GB: the highest-quality artifact that FITS (720p, 52 GB <= budget 56) wins.
 const hunyuan = groupForRepoId(
   "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
   VIDEO_CATALOG,
@@ -739,14 +992,13 @@ assert.equal(
     .label,
   "BF16 - 720p",
 );
-// Same-format artifacts keep declaration order, so 720p is listed first and the fit loop returns it; a budget of 42 skips it (52 > 42) and falls back to 480p (40).
+// Same-format artifacts keep declaration order.
 assert.equal(
   pickDefaultArtifact(hunyuan, { gpuGb: 60, systemRamGb: 128, isDownloaded: notDownloaded })
     .label,
   "BF16 - 480p",
 );
 
-// MiniMax-H3 uses measured component-offload tiers instead of the resident 70% rule.
 const h3 = groupForRepoId("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG);
 assert.ok(h3);
 assert.equal(
@@ -774,18 +1026,58 @@ assert.equal(
     .format,
   "bf16",
 );
-// The upper tier, in the units the picker is actually handed: 132 GiB of VRAM is 141.7 decimal
-// GB, past the 132 GB at which the backend estimator drops its host-RAM floor to 85 GB, and
-// 85 GiB of RAM is 91.3 GB. So this host fits, and a tier table written in decimal GB would
-// wrongly send it to GGUF.
+// Tiers are GiB while the estimator is decimal GB; a decimal tier table would misroute this host.
 assert.equal(
   pickDefaultArtifact(h3, { gpuGb: 132, systemRamGb: 85, isDownloaded: notDownloaded })
     .format,
   "bf16",
 );
+// The 30 GiB tier streams an int8 denoiser, which needs torchao group offload (diffusers >= 0.40).
+for (const quantisedStreaming of [undefined, false]) {
+  assert.equal(
+    pickDefaultArtifact(h3, {
+      gpuGb: 32,
+      systemRamGb: 80,
+      quantisedStreaming,
+      isDownloaded: notDownloaded,
+    }).format,
+    "gguf",
+  );
+  assert.equal(
+    curatedArtifactFitsDevice(H3, VIDEO_CATALOG, {
+      gpuGb: 32,
+      systemRamGb: 80,
+      quantisedStreaming,
+    }),
+    false,
+  );
+}
+assert.equal(
+  pickDefaultArtifact(h3, {
+    gpuGb: 32,
+    systemRamGb: 80,
+    quantisedStreaming: true,
+    isDownloaded: notDownloaded,
+  }).format,
+  "bf16",
+);
+assert.equal(
+  curatedArtifactFitsDevice(H3, VIDEO_CATALOG, {
+    gpuGb: 32,
+    systemRamGb: 80,
+    quantisedStreaming: true,
+  }),
+  true,
+);
+assert.equal(
+  curatedArtifactFitsDevice(H3, VIDEO_CATALOG, {
+    gpuGb: 74,
+    systemRamGb: 140,
+    quantisedStreaming: false,
+  }),
+  true,
+);
 
-// ── official BF16 artifacts (added so groups are not unsloth-quant-only) ────────
-// Qwen-Image-2512 BF16 (54 GB) misses a 24/48 GB budget (bnb-4bit/fp8 win there, asserted above) but on an 80 GB GPU (budget 56) it fits and wins.
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 80, systemRamGb: 128, isDownloaded: notDownloaded })
     .format,
@@ -794,9 +1086,8 @@ assert.equal(
 assert.equal(
   pickDefaultArtifact(qwenGroup, { gpuGb: 80, systemRamGb: 128, isDownloaded: notDownloaded })
     .repoId,
-  "Qwen/Qwen-Image-2512",
+  "unsloth/Qwen-Image-2512",
 );
-// Z-Image-Turbo BF16 (30 GB) misses 24 GB (bnb-4bit wins) but fits a 48 GB GPU (budget 33.6) and wins.
 const zturbo = groupForRepoId("unsloth/Z-Image-Turbo", IMAGE_CATALOG);
 assert.ok(zturbo);
 assert.equal(
@@ -809,21 +1100,12 @@ assert.equal(
     .format,
   "bf16",
 );
-// FLUX.1-dev BF16 (32 GB) fits a 48 GB GPU but is GATED, so a bare click routes to the open GGUF unless it is already downloaded. Small GPU -> GGUF.
 const fluxDev = groupForRepoId("black-forest-labs/FLUX.1-dev", IMAGE_CATALOG);
 assert.ok(fluxDev);
 assert.equal(fluxDev.canonicalId, "unsloth/FLUX.1-dev");
 assert.equal(
   pickDefaultArtifact(fluxDev, { gpuGb: 48, systemRamGb: 64, isDownloaded: notDownloaded })
     .format,
-  "gguf",
-);
-assert.equal(
-  pickDefaultArtifact(fluxDev, {
-    gpuGb: 48,
-    systemRamGb: 64,
-    isDownloaded: (id) => id === "black-forest-labs/FLUX.1-dev",
-  }).format,
   "bf16",
 );
 assert.equal(
@@ -831,15 +1113,11 @@ assert.equal(
     .format,
   "gguf",
 );
-// LTX-2.3 video carries the official BF16 single file (no FP8: the loader refuses its scaled-fp8 one), which keeps the ~50 GB Gemma3 encoder resident, so B200-class only.
-// Looked up by the retired unsloth/LTX-2.3 id on purpose: it is no longer the canonicalId (that
-// repo does not exist), and a pasted or persisted copy must still land on this group through the
-// GGUF artifact's suffix-stripped key.
+// Looked up by the retired unsloth/LTX-2.3 id on purpose: a pasted copy must still resolve.
 const ltxGroup = groupForRepoId("unsloth/LTX-2.3", VIDEO_CATALOG);
 assert.ok(ltxGroup);
 assert.equal(ltxGroup.canonicalId, "Lightricks/LTX-2.3");
 assert.equal(groupForRepoId("Lightricks/LTX-2.3", VIDEO_CATALOG), ltxGroup);
-// The retired id is not an artifact, so it can never be handed to a load as a repo to fetch.
 assert.equal(loadSpecFor("unsloth/LTX-2.3", VIDEO_CATALOG), null);
 assert.equal(
   pickDefaultArtifact(ltxGroup, { gpuGb: 24, systemRamGb: 64, isDownloaded: notDownloaded })
@@ -856,17 +1134,14 @@ assert.equal(
     .format,
   "bf16",
 );
-// The LTX-2.3 official checkpoints load as single-file against the family base.
 assert.equal(loadSpecFor("Lightricks/LTX-2.3", VIDEO_CATALOG)?.kind, "single_file");
 assert.equal(
   loadSpecFor("Lightricks/LTX-2.3", VIDEO_CATALOG)?.filename,
   "ltx-2.3-22b-distilled.safetensors",
 );
-// The official image BF16 pipelines load via from_pretrained (pipeline kind).
 assert.equal(loadSpecFor("Tongyi-MAI/Z-Image-Turbo", IMAGE_CATALOG)?.kind, "pipeline");
 assert.equal(loadSpecFor("Qwen/Qwen-Image-2512", IMAGE_CATALOG)?.kind, "pipeline");
 
-// ── catalogGroupFitsDevice (the fit-on-device toggle for catalog rows) ─────────
 
 const wanA14b = groupForRepoId("Wan-AI/Wan2.2-T2V-A14B-Diffusers", VIDEO_CATALOG);
 const ltxBase = groupForRepoId("Lightricks/LTX-2", VIDEO_CATALOG);
@@ -875,23 +1150,18 @@ const hunyuanFit = groupForRepoId(
   VIDEO_CATALOG,
 );
 assert.ok(wanA14b && ltxBase && hunyuanFit && ltxGroup);
-const consumer = { gpuGb: 24, systemRamGb: 64 }; // budget 61.6 GB
-// A bare-bf16 group over budget is hidden: this is the OOM the toggle must catch.
-assert.equal(catalogGroupFitsDevice(wanA14b, consumer, notDownloaded), false); // 114 GB
-assert.equal(catalogGroupFitsDevice(ltxBase, consumer, notDownloaded), false); // 90 GB
-// A sized bf16 group that fits the budget stays visible (Hunyuan 40/52 GB <= 61.6).
+const consumer = { gpuGb: 24, systemRamGb: 64 };  // budget 61.6 GB
+assert.equal(catalogGroupFitsDevice(wanA14b, consumer, notDownloaded), false);  // 114 GB
+assert.equal(catalogGroupFitsDevice(ltxBase, consumer, notDownloaded), false);  // 90 GB
 assert.equal(catalogGroupFitsDevice(hunyuanFit, consumer, notDownloaded), true);
-// But on a tiny device even those are hidden.
 assert.equal(
   catalogGroupFitsDevice(hunyuanFit, { gpuGb: 8, systemRamGb: 8 }, notDownloaded),
   false,
 );
-// A GGUF in the group is always runnable (its quant ladder self-fits + offloads), so LTX-2.3 stays visible on a tiny card despite its 90 GB BF16 sibling.
 assert.equal(
   catalogGroupFitsDevice(ltxGroup, { gpuGb: 4, systemRamGb: 4 }, notDownloaded),
   true,
 );
-// An already-downloaded artifact keeps its group visible regardless of budget.
 assert.equal(
   catalogGroupFitsDevice(
     wanA14b,
@@ -900,17 +1170,13 @@ assert.equal(
   ),
   true,
 );
-// Unknown device budget keeps everything (we cannot tell), even a 114 GB group.
 assert.equal(catalogGroupFitsDevice(wanA14b, { gpuGb: 0, systemRamGb: 0 }, notDownloaded), true);
-// On a B200-class budget the large bf16 groups fit and stay visible.
 assert.equal(
   catalogGroupFitsDevice(wanA14b, { gpuGb: 192, systemRamGb: 256 }, notDownloaded),
   true,
 );
 
-// ── audio catalog: task tags, grouping, load specs ─────────────────────────────
 
-// Every audio group carries a task tag; the other catalogs carry none.
 for (const group of AUDIO_CATALOG) {
   assert.ok(group.task === "tts" || group.task === "stt", `audio group ${group.canonicalId} needs a task`);
   assert.equal(group.scope, "audio");
@@ -920,20 +1186,16 @@ for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG]) {
     assert.equal(group.task, undefined, `non-audio group ${group.canonicalId} must not carry a task`);
   }
 }
-// The Orpheus GGUF groups with its safetensors base and reports the gguf load kind.
 const orpheus = groupForRepoId("unsloth/orpheus-3b-0.1-ft-GGUF", AUDIO_CATALOG);
 assert.ok(orpheus);
 assert.equal(orpheus.canonicalId, "unsloth/orpheus-3b-0.1-ft");
 assert.equal(orpheus.task, "tts");
 assert.equal(loadSpecFor("unsloth/orpheus-3b-0.1-ft-GGUF", AUDIO_CATALOG)?.kind, "gguf");
 assert.equal(loadSpecFor("unsloth/csm-1b", AUDIO_CATALOG)?.kind, "pipeline");
-// The whisper sidecar repos resolve as stt groups.
 assert.equal(groupForRepoId("unsloth/whisper-large-v3-turbo", AUDIO_CATALOG)?.task, "stt");
 assert.equal(groupForRepoId("unslothai/Qwen3-ASR-0.6B-GGUF", AUDIO_CATALOG)?.task, "stt");
-// A chat model stays unknown to the audio catalog.
 assert.equal(groupForRepoId("unsloth/Llama-3.3-70B-GGUF", AUDIO_CATALOG), null);
-// MiniMax Music3 publishes a 67 GB repository, but its official BF16 modular loader
-// fits a 24 GB CUDA card. Download bytes must not become a false OOM badge.
+// 67 GB is the download size; the BF16 modular loader fits a 24 GB card.
 const minimaxMusic = groupForRepoId("MiniMaxAI/MiniMax-Music3", AUDIO_CATALOG);
 assert.ok(minimaxMusic);
 assert.equal(
@@ -953,13 +1215,10 @@ assert.equal(
   false,
 );
 
-// ── groupMatchesQuery ──────────────────────────────────────────────────────────
 
 assert.ok(groupMatchesQuery(qwenGroup, "qwen"));
 assert.ok(groupMatchesQuery(qwenGroup, "2512"));
 assert.ok(groupMatchesQuery(qwenGroup, "gguf"));
-// Still reachable by "fp8" and by the full prequant repo id, now through the group alias rather
-// than an artifact row.
 assert.ok(groupMatchesQuery(qwenGroup, "fp8"));
 assert.ok(groupMatchesQuery(qwenGroup, "4bit"));
 assert.ok(groupMatchesQuery(qwenGroup, "q4_k_m"));
@@ -969,37 +1228,267 @@ assert.ok(!groupMatchesQuery(qwenGroup, "ideogram"));
 assert.ok(groupMatchesQuery(ltx23, "ltx"));
 assert.ok(groupMatchesQuery(ltx23, "lightricks/ltx-2.3"));
 
+const PREQUANT_ROWS = [
+  ["Tongyi-MAI/Z-Image-Turbo", "unsloth/Z-Image-Turbo-FP8"],
+  ["Qwen/Qwen-Image", "unsloth/Qwen-Image-FP8"],
+  ["Qwen/Qwen-Image-2512", "unsloth/Qwen-Image-2512-FP8"],
+  ["black-forest-labs/FLUX.1-schnell", "unsloth/FLUX.1-schnell-FP8"],
+  ["krea/Krea-2-Turbo", "unsloth/Krea-2-Turbo-FP8"],
+  ["Qwen/Qwen-Image-2.1", "unsloth/Qwen-Image-2.1-FP8"],
+  ["Qwen/Qwen-Image-2.1-Turbo", "unsloth/Qwen-Image-2.1-Turbo-FP8"],
+  ["black-forest-labs/flux-3-image-klein", "unsloth/flux-3-image-klein-FP8"],
+  ["black-forest-labs/flux-3-image-klein-base", "unsloth/flux-3-image-klein-base-FP8"],
+  ["OpenMOSS-Team/MOSS-Image-SFT", "unsloth/MOSS-Image-SFT-FP8"],
+  ["OpenMOSS-Team/MOSS-Image-Base", "unsloth/MOSS-Image-Base-FP8"],
+  ["MiniMaxAI/MiniMax-H3-Image", "unsloth/MiniMax-H3-Image-FP8"],
+] as const;
+
+for (const [id, repo] of PREQUANT_ROWS) {
+  const hit = artifactForRepoId(id, IMAGE_CATALOG);
+  assert.ok(hit, id);
+  assert.equal(hit.artifact.prequantRepo, repo, id);
+  // Only a quantiser-takeable row may name a checkpoint, else the fit sizes an unfetched artifact.
+  assert.equal(curatedArtifactTakesDenseQuant(id, IMAGE_CATALOG), true, id);
+  for (const scheme of ["fp8", "int8"] as const) {
+    const size = hit.artifact.prequantSizeGb?.[scheme];
+    assert.ok(typeof size === "number" && size > 0, `${id} ${scheme}`);
+    assert.ok((size as number) < (hit.artifact.approxSizeGb ?? 0), `${id} ${scheme}`);
+  }
+  assert.ok(hit.artifact.totalParams, id);
+  assert.ok(hit.artifact.approxSizeGb, id);
+}
+
+for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG, AUDIO_CATALOG]) {
+  for (const group of catalog) {
+    for (const artifact of group.artifacts) {
+      if (!artifact.prequantRepo && !artifact.prequantSizeGb) continue;
+      assert.equal(group.scope, "image", artifact.repoId);
+      assert.equal(artifact.format, "bf16", artifact.repoId);
+      assert.equal(artifact.loadKind, "pipeline", artifact.repoId);
+      assert.equal(artifact.denseQuantable, true, artifact.repoId);
+      assert.ok(artifact.prequantRepo, artifact.repoId);
+      assert.ok(artifact.prequantSizeGb, artifact.repoId);
+    }
+  }
+}
+
+const zTurboId = "unsloth/Z-Image-Turbo";
+assert.equal(
+  curatedArtifactFitsDevice(zTurboId, IMAGE_CATALOG, { gpuGb: 24, systemRamGb: 128 }),
+  false,
+);
+for (const schemes of [["fp8"], ["int8"]]) {
+  assert.equal(
+    curatedArtifactFitsDevice(zTurboId, IMAGE_CATALOG, {
+      gpuGb: 24,
+      systemRamGb: 128,
+      denseQuantSchemes: schemes,
+    }),
+    true,
+    schemes[0],
+  );
+}
+assert.equal(
+  curatedArtifactFitsDevice(zTurboId, IMAGE_CATALOG, {
+    gpuGb: 24,
+    systemRamGb: 128,
+    denseQuantSchemes: [],
+  }),
+  false,
+);
+assert.equal(
+  curatedArtifactFitsDevice(zTurboId, IMAGE_CATALOG, { gpuGb: 32, systemRamGb: 128 }),
+  true,
+);
+assert.equal(
+  curatedArtifactFitsDevice("Qwen/Qwen-Image", IMAGE_CATALOG, {
+    gpuGb: 64,
+    systemRamGb: 128,
+    denseQuantSchemes: ["fp8"],
+  }),
+  true,
+);
+assert.equal(
+  curatedArtifactFitsDevice("Qwen/Qwen-Image", IMAGE_CATALOG, {
+    gpuGb: 64,
+    systemRamGb: 128,
+    denseQuantSchemes: ["int8"],
+  }),
+  false,
+);
+// The reported schemes are a ladder; sizing by schemes[0] alone refuses cards the pipeline runs on.
+const qwenImageGroup = groupForRepoId("Qwen/Qwen-Image", IMAGE_CATALOG);
+assert.ok(qwenImageGroup);
+assert.equal(
+  curatedArtifactFitsDevice("Qwen/Qwen-Image", IMAGE_CATALOG, {
+    gpuGb: 64,
+    systemRamGb: 128,
+    denseQuantSchemes: ["int8", "fp8"],
+  }),
+  true,
+);
+assert.equal(
+  pickDefaultArtifact(qwenImageGroup, {
+    gpuGb: 64,
+    systemRamGb: 128,
+    denseQuantSchemes: ["int8", "fp8"],
+    isDownloaded: notDownloaded,
+  }).repoId,
+  "unsloth/Qwen-Image",
+);
+assert.equal(
+  curatedArtifactFitsDevice("Qwen/Qwen-Image", IMAGE_CATALOG, {
+    gpuGb: 24,
+    systemRamGb: 128,
+    denseQuantSchemes: ["int8", "fp8"],
+  }),
+  false,
+);
+for (const id of ["black-forest-labs/FLUX.1-dev", "stabilityai/sdxl-turbo"]) {
+  assert.equal(
+    curatedArtifactFitsDevice(id, IMAGE_CATALOG, {
+      gpuGb: 40,
+      systemRamGb: 128,
+      denseQuantSchemes: ["fp8"],
+    }),
+    curatedArtifactFitsDevice(id, IMAGE_CATALOG, { gpuGb: 40, systemRamGb: 128 }),
+    id,
+  );
+}
+
+// The group filter must size rows like the badge and router, by the hosted quantised artifact.
+const kreaTurboGroup = groupForRepoId("krea/Krea-2-Turbo", IMAGE_CATALOG);
+assert.ok(kreaTurboGroup);
+assert.equal(
+  catalogGroupFitsDevice(kreaTurboGroup, { gpuGb: 24, systemRamGb: 0 }, notDownloaded),
+  false,
+);
+assert.equal(
+  catalogGroupFitsDevice(
+    kreaTurboGroup,
+    { gpuGb: 24, systemRamGb: 0, denseQuantSchemes: ["int8", "fp8"] },
+    notDownloaded,
+  ),
+  true,
+);
+assert.equal(
+  catalogGroupFitsDevice(
+    kreaTurboGroup,
+    { gpuGb: 16, systemRamGb: 0, denseQuantSchemes: ["int8", "fp8"] },
+    notDownloaded,
+  ),
+  false,
+);
+
+const zTurboGroup = groupForRepoId(zTurboId, IMAGE_CATALOG);
+assert.ok(zTurboGroup);
+assert.equal(
+  pickDefaultArtifact(zTurboGroup, {
+    gpuGb: 24,
+    systemRamGb: 128,
+    isDownloaded: notDownloaded,
+  }).format,
+  "bnb-4bit",
+);
+assert.equal(
+  pickDefaultArtifact(zTurboGroup, {
+    gpuGb: 40,
+    systemRamGb: 128,
+    denseQuantSchemes: ["fp8"],
+    isDownloaded: notDownloaded,
+  }).repoId,
+  zTurboId,
+);
+assert.equal(
+  pickDefaultArtifact(zTurboGroup, {
+    gpuGb: 24,
+    systemRamGb: 128,
+    denseQuantSchemes: ["fp8"],
+    isDownloaded: notDownloaded,
+  }).repoId,
+  zTurboId,
+);
+assert.equal(
+  pickDefaultArtifact(zTurboGroup, {
+    gpuGb: 16,
+    systemRamGb: 128,
+    denseQuantSchemes: ["fp8"],
+    isDownloaded: notDownloaded,
+  }).format,
+  "bnb-4bit",
+);
+
+assert.deepEqual(curatedRowLabelFor(zTurboId, IMAGE_CATALOG, "dense-quant", ["fp8"]), {
+  name: "Z-Image-Turbo (Fast FP8)",
+  tags: ["BF16"],
+});
+assert.deepEqual(curatedRowLabelFor(zTurboId, IMAGE_CATALOG, "dense-quant", ["int8"]), {
+  name: "Z-Image-Turbo (Fast FP8)",
+  tags: ["BF16"],
+});
+assert.equal(
+  curatedRowLabelFor(zTurboId, IMAGE_CATALOG, "dense-quant", ["fp8", "int8"])?.name,
+  "Z-Image-Turbo (Fast FP8)",
+);
+assert.equal(
+  curatedRowLabelFor(zTurboId, IMAGE_CATALOG, "dense-quant", [])?.name,
+  "Z-Image-Turbo (Fast)",
+);
+assert.equal(
+  curatedDisplayNameFor(zTurboId, IMAGE_CATALOG, "dense-quant", ["fp8"]),
+  "Z-Image-Turbo (Fast FP8)",
+);
+assert.equal(
+  catalogToModelOptions(IMAGE_CATALOG, "dense-quant", ["int8"]).find((o) => o.id === zTurboId)
+    ?.name,
+  "Z-Image-Turbo (Fast FP8)",
+);
+assert.deepEqual(
+  curatedRowLabelFor("HiDream-ai/HiDream-I1-Fast", IMAGE_CATALOG, "dense-quant", ["fp8"]),
+  { name: "HiDream I1 (Fast (distilled))", tags: ["BF16"] },
+);
+assert.equal(
+  curatedRowLabelFor("HiDream-ai/HiDream-I1-Dev", IMAGE_CATALOG, "dense-quant", ["fp8"])?.name,
+  "HiDream I1 (Dev (distilled)) (Fast FP8)",
+);
+
+assert.deepEqual(
+  curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "dense-quant", ["fp8"]),
+  { name: "MiniMax H3 (Fast FP8)", tags: ["BF16"] },
+);
+assert.deepEqual(
+  curatedRowLabelFor("MiniMaxAI/MiniMax-H3", VIDEO_CATALOG, "dense-quant", ["int8"]),
+  { name: "MiniMax H3 (Fast FP8)", tags: ["BF16"] },
+);
+assert.equal(
+  curatedRowLabelFor("unsloth/MiniMax-H3-GGUF", VIDEO_CATALOG, "dense-quant", ["fp8"])?.name,
+  "MiniMax-H3-GGUF (Slow)",
+);
+for (const schemes of [[], ["fp8"], ["int8"]]) {
+  for (const catalog of [IMAGE_CATALOG, VIDEO_CATALOG]) {
+    for (const group of catalog) {
+      for (const artifact of group.artifacts) {
+        assert.deepEqual(
+          curatedRowLabelFor(artifact.repoId, catalog, "dense-quant", schemes)?.tags ?? [],
+          curatedRowLabelFor(artifact.repoId, catalog, "accelerated")?.tags ?? [],
+          `${artifact.repoId} ${schemes.join(",") || "none"}`,
+        );
+      }
+    }
+  }
+}
+
 console.log("model-catalog check: all assertions passed");
 
-// ── opt-in: does the Hub agree? (`--network`) ─────────────────────────────────
-//
-// Every failure this catches was reported by hand: a preconfigured link that 401s because its
-// repo is gated and the entry never said so, or 404s because the repo/file was renamed or never
-// published. Neither is visible to a pure-data check, and both surface to the user as a download
-// that dies partway through.
-//
-// Anonymous on purpose: that is what a fresh install sees, and it is exactly the request whose
-// 401 the `gated` flag exists to predict. Retries cover Hub flakiness; only a definitive verdict
-// (a repo that answers "gone", a filename the repo does not list, a `gated` flag that disagrees
-// with the API) fails the run.
+// Opt-in `--network` pass; anonymous on purpose (what a fresh install sees). Only definitive verdicts fail.
 
 const HF_API = "https://huggingface.co/api/models";
 const HF_RESOLVE = "https://huggingface.co";
 const NETWORK_ATTEMPTS = 3;
 /** Per-attempt wall clock, headers and body together. */
 const NETWORK_TIMEOUT_MS = 20_000;
-/**
- * Wall clock for the whole network pass, comfortably under the workflow's 10-minute
- * timeout-minutes.
- *
- * Bounding each attempt is not enough on its own: ~53 repos at NETWORK_BATCH 4 is 14 serial
- * batches, and a peer that stalls every request costs 3 x 20s plus 1.5s of backoff per batch,
- * so a fully stalled Hub takes about 14.3 minutes to fail open -- and the job is killed at 10,
- * which is the red run this retry logic exists to avoid. Past this deadline every remaining
- * request short-circuits to "no opinion", so the check still reaches its warnings and exits 0.
- */
+/** Whole-pass wall clock, under the workflow's 10-minute timeout; past it requests are no opinion. */
 const NETWORK_DEADLINE_MS = 7 * 60 * 1000;
-/** Set when the network pass starts; Infinity keeps the offline assertions unbounded. */
 let networkDeadlineAt = Number.POSITIVE_INFINITY;
 const NETWORK_BATCH = 4;
 
@@ -1011,12 +1500,7 @@ interface HubRepo {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Fetch with retries. Never throws and never rejects: an answer the Hub could not give is
- * `{ response: null }`, which callers must treat as "no opinion". A rate limit, a 5xx window or a
- * DNS blip is the Hub having a moment, and turning one of those into a red nightly is exactly
- * what this whole check promises not to do.
- */
+/** Never throws: an unanswered request is `{ response: null }` (no opinion), so blips stay green. */
 async function fetchWithRetry(
   url: string,
   init?: RequestInit,
@@ -1027,15 +1511,9 @@ async function fetchWithRetry(
       return { response: null, body: "", why: "the network check ran out of its overall budget" };
     }
     try {
-      // A per-attempt deadline, or a peer that accepts the connection and then stalls has no
-      // retry and no fail-open: fetch simply never settles, and the scheduled job dies on its own
-      // 10-minute timeout as a RED run. Which is the one outcome this check promises not to
-      // produce for a network blip.
+      // Per-attempt deadline, or a stalled peer leaves fetch unsettled and the job dies red.
       const response = await fetch(url, { ...init, signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) });
-      // Read the body HERE, under that same deadline. Headers can arrive promptly and the body
-      // still stall, and the caller parses outside this function where an abort would surface as
-      // "the Hub answered 200 with unreadable JSON" -- a catalog failure, for a stalled socket.
-      // It also drains the 429/5xx responses we are about to retry, rather than leaking them.
+      // Read the body under the same deadline: headers can arrive while the body stalls.
       const body = init?.method === "HEAD" ? "" : await response.text();
       if (response.status !== 429 && response.status < 500) return { response, body, why: "" };
       why = `HTTP ${response.status}`;
@@ -1047,7 +1525,7 @@ async function fetchWithRetry(
   return { response: null, body: "", why };
 }
 
-/** Run `work` over `items`, a few at a time: ~35 repos, and the Hub does not need a thundering herd. */
+/** Run `work` over `items` a few at a time to avoid hammering the Hub. */
 async function inBatches<T>(items: T[], work: (item: T) => Promise<void>): Promise<void> {
   for (let i = 0; i < items.length; i += NETWORK_BATCH) {
     await Promise.all(items.slice(i, i + NETWORK_BATCH).map(work));
@@ -1058,13 +1536,17 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
   networkDeadlineAt = Date.now() + NETWORK_DEADLINE_MS;
   const failures: string[] = [];
   const groups = catalogs.flat();
-  // One metadata call per repo id, however many artifacts share it.
+  // One metadata call per repo id; a package folder id is checked against its shared repo.
   const artifactsByRepo = new Map<string, ModelArtifact[]>();
   for (const group of groups) {
     for (const artifact of group.artifacts) {
-      const bucket = artifactsByRepo.get(artifact.repoId);
+      // A gated vendor id the backend fetches from an open mirror is judged by that mirror.
+      const hubRepo =
+        artifact.fetchedFrom ??
+        (isAudioCppFolderId(artifact.repoId) ? AUDIO_CPP_REPO : artifact.repoId);
+      const bucket = artifactsByRepo.get(hubRepo);
       if (bucket) bucket.push(artifact);
-      else artifactsByRepo.set(artifact.repoId, [artifact]);
+      else artifactsByRepo.set(hubRepo, [artifact]);
     }
   }
 
@@ -1077,8 +1559,7 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
       return;
     }
     if (!response.ok) {
-      // 401 on the METADATA endpoint means private-or-absent (the Hub will not say which);
-      // a gated-but-public repo answers 200 with gated set, so this is never just "needs a licence".
+      // 401 on the metadata endpoint means private-or-absent; gated-but-public repos answer 200.
       failures.push(
         `${repoId}: HTTP ${response.status} from ${HF_API}/${repoId} -- the repo is missing, renamed or private, so no user can download it`,
       );
@@ -1088,8 +1569,7 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
     try {
       repo = JSON.parse(body) as HubRepo;
     } catch (err) {
-      // A 200 that is not JSON is a captive portal or a proxy, not a catalog problem. Reject the
-      // run rather than throwing out of Promise.all with a raw stack.
+      // A 200 that is not JSON is a captive portal or proxy.
       failures.push(`${repoId}: the Hub answered 200 with unreadable JSON (${err})`);
       return;
     }
@@ -1107,6 +1587,27 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
       }
     }
 
+    for (const artifact of artifacts) {
+      if (!isAudioCppFolderId(artifact.repoId)) continue;
+      const folder = artifact.repoId.slice(AUDIO_CPP_REPO.length + 1).split("/")[0];
+      if (!(repo.siblings ?? []).some((s) => s.rfilename.startsWith(`${folder}/`))) {
+        failures.push(`${artifact.repoId}: ${repoId} has no '${folder}/' folder`);
+      }
+    }
+
+    if (repoId === AUDIO_CPP_REPO) {
+      const folders = new Set(
+        (repo.siblings ?? [])
+          .map((s) => s.rfilename.split("/"))
+          .filter((parts) => parts.length > 1)
+          .map((parts) => parts[0]),
+      );
+      // A new folder is only a warning: the backend catalog lists it without a seed edit.
+      const findings = umbrellaFolderFindings(folders);
+      for (const warning of findings.warnings) console.warn(`::warning::${warning}`);
+      failures.push(...findings.failures);
+    }
+
     const declaredFiles = [
       ...new Set(artifacts.map((a) => a.filename).filter((f): f is string => Boolean(f))),
     ];
@@ -1117,8 +1618,8 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
         failures.push(`${repoId}: declares '${filename}', which the repo does not contain`);
         continue;
       }
-      if (hubGated) continue; // resolve/ 401s without a token; the sibling list is the check.
-      // Listed is not the same as fetchable: resolve/ is the endpoint the download hits.
+      if (hubGated) continue;  // resolve/ 401s without a token; the sibling list is the check.
+      // Listed is not fetchable: resolve/ is the endpoint downloads hit.
       const head = await fetchWithRetry(`${HF_RESOLVE}/${repoId}/resolve/main/${filename}`, {
         method: "HEAD",
       });
@@ -1134,16 +1635,15 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
     }
   });
 
-  // Advisory only. A canonicalId is a display/grouping key, and 15 of them are deliberately not
-  // repos; but one that is BOTH `unsloth/*`-shaped and dead clears every owner guard in the app,
-  // so it is worth naming without failing a scheduled job over it.
-  const artifactIds = new Set([...artifactsByRepo.keys()].map((id) => id.toLowerCase()));
+  // Advisory only: some canonicalIds are deliberately not repos.
+  const artifactIds = new Set(
+    groups.flatMap((g) => g.artifacts.map((a) => a.repoId.toLowerCase())),
+  );
   const orphans = groups
     .map((g) => g.canonicalId)
     .filter((id) => !artifactIds.has(id.toLowerCase()));
   await inBatches(orphans, async (canonicalId) => {
     const { response } = await fetchWithRetry(`${HF_API}/${canonicalId}`);
-    // A null response is an unreachable Hub, which is simply no advice.
     if (response !== null && !response.ok) {
       console.warn(
         `::warning::canonicalId '${canonicalId}' is not a real repo (HTTP ${response.status}). Harmless as a grouping key, but it must never reach a load.`,
@@ -1156,7 +1656,10 @@ async function checkCatalogAgainstTheHub(catalogs: CatalogGroup[][]): Promise<st
 
 if (process.argv.includes("--network")) {
   console.log("model-catalog check: --network, asking the Hub about every declared artifact...");
-  const failures = await checkCatalogAgainstTheHub([IMAGE_CATALOG, VIDEO_CATALOG]);
+  const audioCppGroups = AUDIO_CATALOG.filter((group) =>
+    group.artifacts.some((artifact) => isAudioCppFolderId(artifact.repoId)),
+  );
+  const failures = await checkCatalogAgainstTheHub([IMAGE_CATALOG, VIDEO_CATALOG, audioCppGroups]);
   if (failures.length > 0) {
     for (const failure of failures) console.error(`::error::${failure}`);
     console.error(`model-catalog network check: ${failures.length} problem(s)`);

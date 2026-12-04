@@ -1,19 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Builds the PyPI wheel from the PR branch, then verifies the built wheel
-# actually contains what we expect to ship and does NOT contain the broken
-# Unsloth bundle that 2026.5.1 published. This is the single workflow that
-# would have blocked the 2026.5.1 release before twine upload.
-#
-# Verified locally end-to-end against this branch:
-#   - python -m build produces unsloth-<version>-py3-none-any.whl in 13s
-#   - wheel content sanity passes:
-#       lockfile shipped, frontend dist shipped,
-#       no node_modules in wheel, no bun.lock in wheel,
-#       main bundle has unstable_Provider hits=1 (assistant-ui internals only).
-#   - Unsloth backend imports cleanly from the installed wheel with the
-#     lightweight dep set below.
+# Builds the PyPI wheel and checks it ships the frontend dist without the pre-build tree,
+# and that the backend imports from the installed wheel.
 
 name: Wheel CI
 
@@ -22,26 +11,29 @@ on:
     paths:
       - 'pyproject.toml'
       - 'MANIFEST.in'
+      # The publish guard reads build.sh.
+      - 'build.sh'
       - 'studio/**'
       - 'unsloth/**'
       - 'unsloth_cli/**'
       - '.github/workflows/wheel-smoke.yml'
+      - 'scripts/lockfile_supply_chain_audit.py'
   push:
     branches: [main]
     paths:
       - 'pyproject.toml'
       - 'MANIFEST.in'
+      - 'build.sh'
       - 'studio/**'
       - 'unsloth/**'
       - 'unsloth_cli/**'
       - '.github/workflows/wheel-smoke.yml'
+      - 'scripts/lockfile_supply_chain_audit.py'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
-  # Latest-only on a PR branch. On main this does less than it reads like: it stops
-  # a RUNNING main job being killed, but GitHub cancels any PENDING run in the group
-  # the moment a newer one is queued, so a merge burst still leaves only the tip.
-  # See studio-backend-ci.yml, which is grouped per commit on main for that reason.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # Superseded runs are cancelled off main only; on main a running run is never killed, so a merge
+  # burst runs the executing commit plus the tip (see studio-backend-ci.yml).
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -57,11 +49,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '22'
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -69,12 +61,7 @@ jobs:
         run: python3 scripts/lockfile_supply_chain_audit.py
 
       - name: Build frontend
-        # Lifecycle scripts (esbuild native-binary postinstall, etc.) are
-        # required for `vite build`. The pre-install lockfile structural
-        # audit (lockfile_supply_chain_audit.py) is the practical defence
-        # against the npm postinstall-dropper class -- it fires BEFORE any
-        # tarball runs, on the injection pattern itself rather than an
-        # advisory-DB lookup.
+        # Lifecycle scripts are required for `vite build`; the lockfile audit runs first.
         run: |
           cd studio/frontend
           npm ci --no-fund --no-audit
@@ -98,8 +85,20 @@ jobs:
           with zipfile.ZipFile(w) as z:
               n = z.namelist()
               checks = {
-                "lockfile shipped":      any(s.endswith("studio/frontend/package-lock.json") for s in n),
+                # The lockfile used to be asserted PRESENT. It is a build input for
+                # `npm ci` above, not something an installed Unsloth reads, so it now
+                # has to be absent along with the rest of the pre-build tree.
+                "no package-lock":       not any(s.endswith("studio/frontend/package-lock.json") for s in n),
+                "no frontend public":    not any("studio/frontend/public/" in s for s in n),
+                "no frontend src":       not any("studio/frontend/src/"    in s for s in n),
                 "frontend dist shipped": any(s.endswith("studio/frontend/dist/index.html")    for s in n),
+                # The installers read these out of site-packages before falling back to GitHub.
+                "shortcut icons shipped": all(
+                    any(s.endswith(f"studio/frontend/dist/{f}") for s in n)
+                    for f in ("rounded-512.png", "unsloth.ico")
+                ),
+                # setup.sh / setup.ps1 run `npm ci` against it in site-packages.
+                "oxc lockfile shipped":  any(s.endswith("oxc-validator/package-lock.json")   for s in n),
                 "no node_modules":       not any("studio/frontend/node_modules/" in s for s in n),
                 "no bun.lock":           not any(s.endswith("studio/frontend/bun.lock")       for s in n),
               }
@@ -121,9 +120,144 @@ jobs:
               sys.exit(0 if all(checks.values()) else 1)
           PY
 
+      - name: Publishing path uploads the wheel only
+        # Only the upload glob is asserted: build.sh must still build the sdist for --verify-dist.
+        run: |
+          python - <<'PY'
+          import re, shlex, sys
+
+          # twine upload takes `dist [dist ...]`, so every positional counts. Flags
+          # are skipped by name, not by position; -s/--sign is store_true, and
+          # listing it here swallowed the sdist after it.
+          VALUED_FLAGS = {
+              "-r", "--repository", "--repository-url", "--sign-with",
+              "-i", "--identity", "-u", "--username", "-p", "--password",
+              "-c", "--comment", "--config-file", "--cert", "--client-cert",
+          }
+
+          OPERATORS = {"|", "||", "&&", ";", "&"}
+
+          def segments(line):
+              """One token list per command on the line, split on control operators.
+
+              `twine upload dist/*.whl && twine upload dist/*.tar.gz` publishes
+              both, so stopping at the first operator is not enough.
+              """
+              try:
+                  toks = shlex.split(line, comments=True)
+              except ValueError:
+                  # Unbalanced quoting: refuse rather than wave it through.
+                  return None
+              out, current = [], []
+              for t in toks:
+                  if t in OPERATORS:
+                      out.append(current)
+                      current = []
+                      continue
+                  current.append(t)
+              out.append(current)
+              return out
+
+          def upload_args(seg):
+              """twine's positional arguments, or None when seg is not an upload."""
+              head = list(seg)
+              # `TWINE_USERNAME=__token__ twine upload ...` still runs twine: an
+              # assignment prefix is not the command.
+              while head and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", head[0], re.S):
+                  head = head[1:]
+              if head[:3] == ["python", "-m", "twine"] or (
+                  head and re.fullmatch(r"python[0-9.]*", head[0]) and head[1:3] == ["-m", "twine"]
+              ):
+                  head = head[3:]
+              elif head[:1] == ["twine"]:
+                  head = head[1:]
+              else:
+                  return None
+              if head[:1] != ["upload"]:
+                  return None
+              out, skip = [], False
+              for t in head[1:]:
+                  if skip:
+                      skip = False
+                      continue
+                  # Redirections are shell syntax, not artifacts; `>twine.log`
+                  # arrives as one token.
+                  redirect = re.match(r"^\d*(?:>>|>&|>|<<?|&>)(.*)$", t)
+                  if redirect:
+                      # Bare operator: its target is the next token.
+                      skip = not redirect.group(1)
+                      continue
+                  if t.startswith("-"):
+                      skip = t in VALUED_FLAGS
+                      continue
+                  out.append(t)
+              return out
+
+          def executable_lines(text):
+              """build.sh lines the shell would actually run.
+
+              Usage text inside a heredoc names `twine upload dist/*.whl` too, and
+              counting it lets a build.sh with no publish line report PASS.
+              """
+              out, terminator, dash = [], None, False
+              for line in text.splitlines():
+                  if terminator is not None:
+                      # Bash closes <<WORD on an EXACT match only; <<-WORD strips
+                      # leading TABS, not spaces, before comparing.
+                      candidate = line.lstrip("\t") if dash else line
+                      if candidate == terminator:
+                          terminator = None
+                      continue
+                  # The delimiter is a shell WORD, so `<<'PUBLISH-USAGE'` opens a
+                  # heredoc. Unquoted it must still start with a letter, or
+                  # `$((1<<2))` opens one too; the lookbehind excludes `<<<`.
+                  opened = re.search(
+                      r"(?<!<)<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-z_][A-Za-z0-9_.-]*))",
+                      line,
+                  )
+                  if opened:
+                      dash = bool(opened.group(1))
+                      terminator = next(g for g in opened.groups()[1:] if g is not None)
+                      continue
+                  if line.lstrip().startswith("#"):
+                      continue
+                  out.append(line)
+              return out
+
+          src = open("build.sh").read()
+          lines = executable_lines(src)
+          uploads = []
+          unreadable = False
+          for line in lines:
+              parts = segments(line)
+              if parts is None:
+                  unreadable = True
+                  continue
+              # A segment counts only when twine IS the command, so the no-op
+              # `: twine upload dist/*.whl` is not an upload.
+              for seg in parts:
+                  args = upload_args(seg)
+                  if args is not None:
+                      uploads.extend(args)
+          print(f"twine upload targets in build.sh: {uploads}")
+          if unreadable:
+              print("FAIL: could not parse a twine upload line in build.sh")
+              sys.exit(1)
+          if not uploads:
+              print("FAIL: build.sh has no twine upload line; has the release path moved?")
+              sys.exit(1)
+          bad = [u for u in uploads if not u.endswith(".whl")]
+          if bad:
+              print(f"FAIL: build.sh would upload non-wheel artifacts: {bad}")
+              print("Publishing an sdist costs ~86MB of a 10GB project limit for an")
+              print("artifact nothing installs; the wheel is py3-none-any.")
+              sys.exit(1)
+          print("PASS: build.sh uploads wheels only")
+          PY
+
       - name: No test suites in wheel or sdist
-        # tests/security/fixtures embeds a real supply-chain IOC literal, which got
-        # the published sdist flagged by antivirus vendors (discussion #9577).
+        # tests/security/fixtures embeds a real IOC literal that got the sdist flagged by AV.
+        # Check both artifacts: the wheel is built from the sdist.
         run: |
           python - <<'PY'
           import glob, sys, tarfile, zipfile
@@ -162,10 +296,7 @@ jobs:
           PY
 
       - name: Unsloth backend import smoke
-        # Imports `studio.backend.main:app` from the freshly-installed wheel in
-        # a clean venv. This catches the class of bug that 2026.5.1 shipped with:
-        # frontend dist missing, package-lock.json missing, or the wheel's Python
-        # source tree broken in a way that surfaces only at app construction time.
+        # Import studio.backend.main:app from the installed wheel in a clean venv.
         run: |
           python -m venv /tmp/v
           /tmp/v/bin/pip install --upgrade pip
@@ -180,9 +311,7 @@ jobs:
           /tmp/v/bin/python -c "from studio.backend.main import app; print('Unsloth backend OK:', app.title)"
 
       - name: CLI without the Unsloth stack guides instead of tracebacking
-        # The smoke above installs studio.txt first, so it cannot catch a wheel
-        # that ships studio/ without declaring what it imports (#4701, #5260,
-        # #7147). Drop only structlog to reuse that venv without a re-download.
+        # Catches a wheel that ships studio/ without declaring what it imports.
         run: |
           set -eu
           /tmp/v/bin/pip uninstall -y structlog >/dev/null
@@ -206,7 +335,7 @@ jobs:
 
       - name: Upload wheel on failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: unsloth-wheel
           path: dist/

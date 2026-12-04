@@ -3,24 +3,30 @@
 
 import { redirect } from "@tanstack/react-router";
 import { apiUrl, isTauri } from "@/lib/api-base";
+import { isTauriLoginRequired } from "@/features/auth/tauri-auto-auth";
+import { setLoginMode } from "@/features/auth/login-client";
 import {
   getPostAuthRoute,
   hasAuthToken,
   hasRefreshToken,
   mustChangePassword,
-  refreshSession,
+  refreshSessionOutcome,
   setMustChangePassword,
 } from "@/features/auth";
 
 async function hasActiveSession(): Promise<boolean> {
   if (hasAuthToken()) return true;
   if (!hasRefreshToken()) return false;
-  return refreshSession();
+  const outcome = await refreshSessionOutcome();
+  // A busy backend is not a signed-out user: a refresh token that survived is still a session.
+  return outcome === "ok" || (outcome === "unavailable" && hasRefreshToken());
 }
 
 interface AuthStatus {
   initialized: boolean;
   requires_password_change: boolean;
+  login_mode?: "single" | "multi";
+  full_access?: boolean;
 }
 
 const AUTH_STATUS_TTL_MS = 30_000;
@@ -48,6 +54,11 @@ async function fetchAuthStatus(): Promise<AuthStatus> {
       }
       const status = (await res.json()) as AuthStatus;
       authStatusCheckedAt = Date.now();
+      setLoginMode(status.login_mode ?? "single", status.full_access);
+      // Desktop never saw the seeded password, so the seeded-password setup page is no way back in.
+      if (status.login_mode === "multi" || isTauri) {
+        return { ...status, requires_password_change: mustChangePassword() };
+      }
       // Server truth wins; keep localStorage in sync both ways.
       if (status.requires_password_change !== mustChangePassword()) {
         setMustChangePassword(status.requires_password_change);
@@ -66,12 +77,12 @@ async function fetchAuthStatus(): Promise<AuthStatus> {
   return request;
 }
 
-function authRedirect(to: "/login" | "/change-password"): never {
-  throw redirect({ to });
+function authRedirect(to: "/login" | "/change-password", q?: string): never {
+  throw redirect({ to, search: { q } });
 }
 
-export async function requireAuth(): Promise<void> {
-  if (isTauri) {
+export async function requireAuth(q?: string): Promise<void> {
+  if (isTauri && !isTauriLoginRequired()) {
     // AppProvider owns backend startup + desktop auth; route guards run before it mounts.
     return;
   }
@@ -82,7 +93,7 @@ export async function requireAuth(): Promise<void> {
     if (mustChangePassword() || !hasFreshAuthStatus()) {
       const { requires_password_change } = await fetchAuthStatus();
       if (requires_password_change || mustChangePassword()) {
-        authRedirect("/change-password");
+        authRedirect("/change-password", q);
       }
     }
     return;
@@ -90,30 +101,29 @@ export async function requireAuth(): Promise<void> {
 
   const status = await fetchAuthStatus();
   if (status.requires_password_change || mustChangePassword()) {
-    authRedirect("/change-password");
+    authRedirect("/change-password", q);
   }
-  authRedirect(status.initialized ? "/login" : "/change-password");
+  authRedirect(status.initialized ? "/login" : "/change-password", q);
 }
 
-export async function requireGuest(): Promise<void> {
-  if (isTauri) {
-    throw redirect({ to: "/chat" });
+export async function requireGuest(q?: string): Promise<void> {
+  if (isTauri && !isTauriLoginRequired()) {
+    throw redirect({ to: "/chat", search: { q } });
   }
   if (!(await hasActiveSession())) return;
-  // Reconcile localStorage before routing.
   await fetchAuthStatus();
-  throw redirect({ to: getPostAuthRoute() });
+  throw redirect({ to: getPostAuthRoute(), search: { q } });
 }
 
-export async function requirePasswordChangeFlow(): Promise<void> {
-  if (isTauri) {
-    throw redirect({ to: "/chat" });
+export async function requirePasswordChangeFlow(q?: string): Promise<void> {
+  if (isTauri && !isTauriLoginRequired()) {
+    throw redirect({ to: "/chat", search: { q } });
   }
 
   const status = await fetchAuthStatus();
   if (status.requires_password_change || mustChangePassword()) return;
   if (await hasActiveSession()) {
-    throw redirect({ to: getPostAuthRoute() });
+    throw redirect({ to: getPostAuthRoute(), search: { q } });
   }
-  authRedirect(status.initialized ? "/login" : "/change-password");
+  authRedirect(status.initialized ? "/login" : "/change-password", q);
 }

@@ -25,7 +25,6 @@ _section = [0]
 _failed: list[str] = []
 _warned: list[str] = []
 
-# When 1, audit-finding assertions become hard fails. Off by default: surfaced as WARN.
 STRICT_AUDIT = os.environ.get("STUDIO_API_STRICT_AUDIT", "0") == "1"
 
 
@@ -99,6 +98,12 @@ def http(
             return exc.code, json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
             return exc.code, raw
+    except (TimeoutError, ConnectionError, urllib.error.URLError) as exc:
+        # A transport failure is a failed check, not a crashed run: return status 0 so each call site reports
+        # it, and print the detail here since call sites only show the status.
+        detail = f"{type(exc).__name__}: {exc}"
+        _emit("  NET   ", f"{method} {path} failed after {timeout}s -- {detail}")
+        return 0, {"error": detail, "timeout": timeout}
 
 
 def login(password: str) -> tuple[int, str | None]:
@@ -113,12 +118,8 @@ def login(password: str) -> tuple[int, str | None]:
     return code, None
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 1. CORS hardening
-# ─────────────────────────────────────────────────────────────────────────
 section("CORS hardening")
 
-# Cross-origin OPTIONS preflight. Bad pattern: wildcard origin echoed alongside credentials=true.
 req = urllib.request.Request(
     f"{BASE}/api/auth/login",
     method = "OPTIONS",
@@ -139,7 +140,6 @@ try:
 except Exception as exc:
     ok(f"CORS preflight unreachable (acceptable): {exc!r}")
 
-# GET / cross-origin must NOT leak the bootstrap password in the served HTML.
 boot_path = AUTH_DIR / ".bootstrap_password"
 if boot_path.exists():
     bootstrap_pw = boot_path.read_text(encoding = "utf-8").strip()
@@ -164,9 +164,6 @@ else:
     ok("(bootstrap pw file already cleared, skipping leak check)")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 2. /api/system + /api/system/hardware require auth
-# ─────────────────────────────────────────────────────────────────────────
 section("/api/system endpoints require auth")
 for endpoint in ("/api/system", "/api/system/hardware", "/api/system/gpu-visibility"):
     code, _ = http("GET", endpoint)
@@ -176,7 +173,6 @@ for endpoint in ("/api/system", "/api/system/hardware", "/api/system/gpu-visibil
         fail(f"GET {endpoint} unauthenticated returned {code} (expected 401/403)")
 
 
-# Rotate password to NEW for a working bearer: bootstrap login -> change-password -> login NEW.
 section("Rotate bootstrap password for downstream tests")
 code, old_token = login(OLD)
 if code != 200 or not old_token:
@@ -200,15 +196,22 @@ if code != 200 or not NEW_TOKEN:
 ok("login with NEW -> 200")
 AUTH_HEADER = {"Authorization": f"Bearer {NEW_TOKEN}"}
 
-# Re-test /api/system endpoints WITH auth.
+system_details = {}
 for endpoint in ("/api/system", "/api/system/hardware", "/api/system/gpu-visibility"):
-    code, _ = http("GET", endpoint, headers = AUTH_HEADER)
+    code, details = http("GET", endpoint, headers = AUTH_HEADER)
     if code == 200:
+        system_details[endpoint] = details
         ok(f"GET {endpoint} authenticated -> 200")
     else:
         fail(f"GET {endpoint} authenticated returned {code} (expected 200)")
 
-# Sections 5 + 7 below need a loaded model.
+system_backend = system_details.get("/api/system", {}).get("device_backend")
+hardware_backend = system_details.get("/api/system/hardware", {}).get("device_backend")
+if hardware_backend and hardware_backend == system_backend:
+    ok(f"Hardware reports the same device backend as System: {hardware_backend}")
+else:
+    fail(f"Hardware backend {hardware_backend!r} differs from System backend {system_backend!r}")
+
 section("Load the GGUF for /v1 tests")
 code, body = http(
     "POST",
@@ -228,19 +231,14 @@ if code != 200:
 ok(f"loaded {GGUF_REPO}")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 3. Auth state machine
-# ─────────────────────────────────────────────────────────────────────────
 section("Auth state machine")
 
-# OLD bootstrap pw must now be rejected.
 code, _ = login(OLD)
 if code == 401:
     ok("login with OLD bootstrap pw -> 401")
 else:
     fail(f"login with OLD returned {code} (expected 401)")
 
-# /api/auth/refresh requires a refresh-token body.
 code, _ = http("POST", "/api/auth/refresh")
 if code in (400, 422):
     ok(f"/api/auth/refresh without body -> {code}")
@@ -248,8 +246,7 @@ else:
     fail(f"/api/auth/refresh without body returned {code} (expected 400/422)")
 
 
-# Wrong-password burst: 401 until the per-IP bucket fills, then 429 with Retry-After.
-# Bucket can't be reset between tests, so assert the invariant, not a fixed transition index.
+# The per-IP bucket cannot be reset between tests, so assert the invariant, not a fixed index.
 def _login_with_headers(password: str) -> tuple[int, str | None]:
     """Like ``login`` but returns ``(status, retry_after_header)``."""
     url = f"{BASE}/api/auth/login"
@@ -289,11 +286,7 @@ else:
     ok(f"login burst -> 401x{codes.count(401)} then 429 with Retry-After={retry_after}")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 4. JWT-expiry rejection
-# ─────────────────────────────────────────────────────────────────────────
 section("JWT expiry")
-# Forge a JWT with exp=now-1 using the install's signing secret.
 # get_user_and_secret('unsloth') returns (salt, hash, jwt_secret, must_change_pw).
 try:
     sys.path.insert(
@@ -310,7 +303,6 @@ try:
             / "backend"
         ),
     )
-    # Best-effort import; not all installs ship the backend at this path.
     import jwt  # type: ignore[import-not-found]
     from auth import storage  # type: ignore[import-not-found]
 
@@ -337,9 +329,6 @@ except Exception as exc:
     ok(f"(skipped JWT-forge: {exc.__class__.__name__})")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 5. API key lifecycle E2E
-# ─────────────────────────────────────────────────────────────────────────
 section("API key lifecycle")
 
 code, body = http(
@@ -351,7 +340,7 @@ code, body = http(
 if code != 200 or not isinstance(body, dict):
     fail(f"POST /api/auth/api-keys -> {code}: {_shape(body)}")
 else:
-    # Flat "key" is the one-time bearer; the "api_key" sub-dict carries metadata.
+    # Flat "key" is the one-time bearer; "api_key" carries metadata.
     api_key = body.get("key")
     api_meta = body.get("api_key") if isinstance(body.get("api_key"), dict) else {}
     api_id = api_meta.get("id") or body.get("id")
@@ -359,7 +348,6 @@ else:
         fail(f"create-key missing key/id: {_shape(body)}")
     else:
         ok(f"created key id={api_id}")
-        # List must include this id.
         code, body = http("GET", "/api/auth/api-keys", headers = AUTH_HEADER)
         if code == 200 and isinstance(body, dict):
             ids = [k.get("id") for k in body.get("api_keys", body.get("keys", []))]
@@ -370,7 +358,6 @@ else:
         else:
             fail(f"GET /api/auth/api-keys -> {code}: {_shape(body)}")
 
-        # Use the key against /v1/chat/completions.
         code, body = http(
             "POST",
             "/v1/chat/completions",
@@ -388,7 +375,6 @@ else:
         else:
             fail(f"/v1/chat/completions with API key -> {code}: {_shape(body)}")
 
-        # Delete + verify rejection.
         code, _ = http(
             "DELETE",
             f"/api/auth/api-keys/{api_id}",
@@ -415,9 +401,6 @@ else:
             fail(f"deleted API key still works: {code}")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 6. Auth file-mode hardening (Linux only)
-# ─────────────────────────────────────────────────────────────────────────
 section("Auth file-mode hardening")
 import platform as _platform
 
@@ -443,12 +426,8 @@ else:
             audit(f"{path} mode={oct(actual_mode)} (expected {oct(expected_mode)})")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 7. Inference lifecycle gaps
-# ─────────────────────────────────────────────────────────────────────────
 section("Inference lifecycle")
 
-# /v1/models must list the loaded model.
 code, body = http("GET", "/v1/models", headers = AUTH_HEADER)
 if code == 200 and isinstance(body, dict):
     ids = [m.get("id") for m in body.get("data", [])]
@@ -459,13 +438,14 @@ if code == 200 and isinstance(body, dict):
 else:
     fail(f"/v1/models -> {code}: {_shape(body)}")
 
-# /v1/embeddings returns an embedding OR a structured 4xx (501 OK for non-embedding models).
+# 501 is OK for non-embedding models.
 code, body = http(
     "POST",
     "/v1/embeddings",
     body = {"model": GGUF_REPO, "input": "hello"},
     headers = AUTH_HEADER,
-    timeout = 30,
+    # The first request that forces a model load; ~24s on a healthy macOS runner.
+    timeout = 90,
 )
 if code == 200 and isinstance(body, dict) and body.get("data"):
     ok("/v1/embeddings -> 200 with data")
@@ -474,7 +454,6 @@ elif 400 <= code < 600 and code != 500:
 else:
     fail(f"/v1/embeddings -> {code} (expected 200 or 4xx/501)")
 
-# /v1/responses minimal request.
 code, body = http(
     "POST",
     "/v1/responses",
@@ -491,7 +470,7 @@ if code == 200 or 400 <= code < 500:
 else:
     fail(f"/v1/responses -> {code} (expected 200 or 4xx)")
 
-# Bogus variant must be rejected with 4xx. Backend currently 500s; surface as AUDIT until fixed.
+# Backend currently 500s; surface as AUDIT until fixed.
 code, _ = http(
     "POST",
     "/api/inference/load",
@@ -512,7 +491,6 @@ else:
     fail(f"bogus gguf_variant returned {code} (expected 4xx)")
 
 
-# Force-reload of the same repo: child PID must change.
 def _llama_pid() -> int | None:
     code, body = http("GET", "/api/inference/status", headers = AUTH_HEADER)
     if code != 200 or not isinstance(body, dict):
@@ -544,11 +522,8 @@ else:
         ok(f"force-reload -> 200 (PID change check skipped: {before_pid}/{after_pid})")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# 8. Endpoint-by-endpoint auth audit
-# ─────────────────────────────────────────────────────────────────────────
 section("Endpoint auth audit")
-# Pin the EXPECTED auth posture per route; a new unlisted route fails the audit.
+# A new unlisted route fails the audit.
 PUBLIC = {
     ("GET", "/api/health"),
     ("GET", "/api/auth/status"),
@@ -557,7 +532,6 @@ PUBLIC = {
     ("POST", "/api/auth/refresh"),
 }
 EXPECTED_AUTH_ENDPOINTS = [
-    # Auth-required (sample -- not exhaustive; covers the key surfaces)
     ("GET", "/api/inference/status"),
     ("GET", "/api/inference/models"),
     ("GET", "/v1/models"),
@@ -571,7 +545,7 @@ EXPECTED_AUTH_ENDPOINTS = [
 for method, path in EXPECTED_AUTH_ENDPOINTS:
     if (method, path) in PUBLIC:
         continue
-    # Don't actually shut Unsloth down: an unauthenticated call must 401/403 before the trigger fires.
+    # Unauthenticated on purpose: it must 401/403 before shutdown fires.
     if path == "/api/shutdown":
         code, _ = http(method, path)
         if code in (401, 403):
@@ -586,15 +560,12 @@ for method, path in EXPECTED_AUTH_ENDPOINTS:
         fail(f"{method} {path} unauthenticated returned {code} (expected 401/403)")
 for method, path in PUBLIC:
     code, _ = http(method, path)
-    if 200 <= code < 500:  # public endpoints: 200 or 4xx, never connection-refused
+    if 200 <= code < 500:
         ok(f"{method} {path} public -> {code}")
     else:
         fail(f"{method} {path} public returned unexpected {code}")
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# Summary
-# ─────────────────────────────────────────────────────────────────────────
 os.write(1, b"\n")
 if _warned:
     _emit(

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// Build the `unsloth start <agent>` command for the API-keys panel.
-// `unsloth start` reads UNSLOTH_STUDIO_URL (default 127.0.0.1:8888) and only
-// auto-mints a key for a loopback server, so the bare command is correct only for
-// the default local server. For a non-default port or tunnel/remote base, emit the
-// URL (plus a key for non-loopback) so the copy targets what the UI shows.
+// The bare `unsloth start` only targets 127.0.0.1:8888 and auto-mints keys for loopback, so other
+// servers need UNSLOTH_STUDIO_URL (and a key when non-loopback).
+
+import { NOT_AUTO_PICKED_AGENTS } from "./coding-agent-list.ts";
 
 const DEFAULT_STUDIO_PORT = "8888";
 const DEFAULT_AGENT = "claude";
@@ -24,22 +23,18 @@ export function quoteShellArg(value: string, os: AgentCommandOs): string {
   return os === "windows" ? `'${psSingle(value)}'` : `'${shSingle(value)}'`;
 }
 
-// URL.hostname brackets IPv6 literals (`new URL("http://[::1]:8888").hostname` is
-// "[::1]"), so strip the brackets before matching the bare "::1" loopback rules below.
+// URL.hostname keeps IPv6 brackets ("[::1]").
 export function normalizeHost(host: string): string {
   const lower = host.toLowerCase();
   return lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
 }
 
-// The bare `unsloth start` probes exactly http://127.0.0.1:8888, so only that literal
-// host earns the bare command. `localhost` can resolve to ::1 (and `::1` is never
-// probed), so both keep an explicit UNSLOTH_STUDIO_URL -- harmless when they alias
-// 127.0.0.1, correct when they don't.
+// Only 127.0.0.1 gets the bare command: localhost can resolve to ::1, which the CLI never probes.
 function isDefaultLocalHost(host: string): boolean {
   return host === "127.0.0.1";
 }
 
-// Match the CLI auto-mint rule (is_loopback_url): localhost, ::1, and all of 127.0.0.0/8.
+// Mirrors the CLI is_loopback_url rule: localhost, ::1, and 127.0.0.0/8.
 export function isLoopbackHost(host: string): boolean {
   if (host === "localhost" || host === "::1") return true;
   const octets = host.split(".");
@@ -64,19 +59,15 @@ export function buildAgentCommand(
   } catch {
     url = null;
   }
-  // Unknown base: fall back to the bare default-local command.
   if (!url) return bare;
 
   const host = normalizeHost(url.hostname);
   const loopback = isLoopbackHost(host);
-  // Default local server (http://127.0.0.1/localhost:8888): bare command
-  // auto-discovers it. The CLI's bare default probes plain HTTP, so an HTTPS
-  // loopback on the same port must keep its explicit UNSLOTH_STUDIO_URL.
+  // The bare default probes plain HTTP, so HTTPS loopback keeps an explicit URL.
   if (url.protocol === "http:" && isDefaultLocalHost(host) && url.port === DEFAULT_STUDIO_PORT) {
     return bare;
   }
 
-  // Non-default server: set the URL; non-loopback also needs an explicit key.
   let cmd = bare;
   if (!loopback && key) cmd += ` --api-key ${key}`;
 
@@ -112,8 +103,10 @@ export function buildAgentShellCommands(
   os: AgentCommandOs,
   agent: string,
   modelArgs: string,
+  // Fresh keys only: the CLI caches an explicit key per base, so a stale one overwrites a working one.
+  freshKey: string | null = null,
 ): AgentShellCommands {
-  const primaryBase = buildAgentCommand(base, null, os, agent);
+  const primaryBase = buildAgentCommand(base, freshKey, os, agent);
   return {
     primary: appendCommand(primaryBase, modelArgs),
     subagent: appendCommand(
@@ -127,4 +120,129 @@ export function buildAgentShellCommands(
     ],
     dryRun: `${buildAgentCommand(base, null, os, "claude")} --no-launch`,
   };
+}
+
+// `isGguf` below means GGUF or MLX: both serve /v1/messages and /v1/responses, transformers does not.
+export const GGUF_ONLY_AGENTS: readonly string[] = ["codex", "claude"];
+
+export function agentRunsOnActiveModel(
+  agent: string,
+  isGguf: boolean,
+): boolean {
+  return isGguf || !GGUF_ONLY_AGENTS.includes(agent);
+}
+
+// The non-GGUF reset target, since DEFAULT_AGENT is itself GGUF-only.
+export const UNIVERSAL_AGENT = "opencode";
+
+// Stays inside `offered`; null = nothing offered runs.
+export function fallbackAgent(
+  isGguf: boolean,
+  offered: readonly string[] = [],
+): string | null {
+  const runs = (agent: string) => agentRunsOnActiveModel(agent, isGguf);
+  if (offered.length === 0) {
+    return runs(DEFAULT_AGENT) ? DEFAULT_AGENT : UNIVERSAL_AGENT;
+  }
+  for (const preference of [DEFAULT_AGENT, UNIVERSAL_AGENT]) {
+    if (offered.includes(preference) && runs(preference)) {
+      return preference;
+    }
+  }
+  return offered.find(runs) ?? null;
+}
+
+export function pickCompatibleAgent(
+  detectedAgents: readonly string[],
+  currentAgent: string,
+  isGguf: boolean,
+  offered: readonly string[] = [],
+): string | null {
+  const preferred = detectedAgents.find(
+    (agent) =>
+      !NOT_AUTO_PICKED_AGENTS.has(agent) &&
+      agentRunsOnActiveModel(agent, isGguf),
+  );
+  if (preferred) {
+    return preferred;
+  }
+  return agentRunsOnActiveModel(currentAgent, isGguf)
+    ? null
+    : fallbackAgent(isGguf, offered);
+}
+
+// The server wins since only it sees swaps from other tabs; null from both is unknown, not false.
+export function resolveGgufCompatibility(
+  fromStore: boolean | null,
+  fromServer: boolean | null,
+): boolean | null {
+  return fromServer ?? fromStore;
+}
+
+// is_gguf defaults to False, so only a status naming a model is a verdict.
+export function statusGgufVerdict(
+  resident: string | null | undefined,
+  isGguf: boolean | null | undefined,
+  isMlx?: boolean | null,
+): boolean | null {
+  if (resident == null || isGguf == null) return null;
+  return isGguf || isMlx === true;
+}
+
+export function sameBaseModelId(a: string, b: string): boolean {
+  const base = (id: string) => id.trim().toLowerCase().split(":")[0];
+  return (
+    a.trim().toLowerCase() === b.trim().toLowerCase() || base(a) === base(b)
+  );
+}
+
+// Status and catalog polls run on separate timers, so a swap can reach one first.
+export function verdictDescribesModel(
+  resident: string | null | undefined,
+  named: string | null | undefined,
+): boolean {
+  if (resident == null || named == null) return true;
+  return sameBaseModelId(resident, named);
+}
+
+export interface StatusAnswer {
+  resident: string | null;
+  isGguf: boolean | null;
+}
+
+// Disagreeing polls stay unknown; the store is blind to the swap that caused the disagreement.
+export function compatibilityFromSources(
+  fromStore: boolean | null,
+  status: StatusAnswer | null,
+  namedModel: string | null,
+): boolean | null {
+  if (status === null) {
+    return fromStore;
+  }
+  if (!verdictDescribesModel(status.resident, namedModel)) {
+    return null;
+  }
+  return resolveGgufCompatibility(fromStore, status.isGguf);
+}
+
+// A root-loaded MLX resident keeps its root: any folder would reload it at another precision.
+export function pickAgentVariant(
+  available: ReadonlySet<string>,
+  choice: {
+    remembered: string | null;
+    preferred: string | null;
+    defaultVariant: string | null | undefined;
+    first: string | null;
+    keepRoot: boolean;
+  },
+): string | null {
+  const offered = (variant: string | null | undefined) =>
+    variant && available.has(variant) ? variant : null;
+  const remembered = offered(choice.remembered);
+  if (remembered || choice.keepRoot) {
+    return remembered;
+  }
+  return (
+    offered(choice.preferred) ?? offered(choice.defaultVariant) ?? choice.first
+  );
 }

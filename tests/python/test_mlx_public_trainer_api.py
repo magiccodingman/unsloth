@@ -12,13 +12,21 @@ import warnings
 
 import pytest
 
+
+def _shared_setup_1():
+    unsloth = _import_mlx_unsloth()
+    import mlx.core as mx
+
+    events = []
+    return events, mx, unsloth
+
+
 _MLX_SKIP_REASON = "MLX public trainer API is only active on the MLX backend"
 
 
 def _import_mlx_unsloth():
     """Import unsloth and skip when the current platform is not using MLX."""
-    # Skip before importing unsloth so non-MLX hosts missing optional GPU deps
-    # (e.g. bitsandbytes) skip cleanly instead of erroring at collection.
+    # Skip before importing unsloth so non-MLX hosts without GPU deps skip cleanly.
     if not (
         platform.system() == "Darwin"
         and platform.machine() == "arm64"
@@ -73,10 +81,7 @@ def test_non_mlx_exports_public_trainer_api_when_available():
     try:
         unsloth = importlib.import_module("unsloth")
     except ImportError as exc:
-        # Non-MLX import pulls the optional GPU stack (numpy/torch/unsloth-zoo,
-        # bitsandbytes/triton, and _gpu_init can re-raise missing deps as
-        # ImportError). Skip when any of it is unavailable rather than failing
-        # collection on CPU/ROCm/XPU review hosts.
+        # Non-MLX import pulls the optional GPU stack; skip rather than fail collection.
         pytest.skip(f"non-MLX import dependency unavailable: {exc}")
     if getattr(unsloth, "DEVICE_TYPE", None) == "mlx":
         pytest.skip("non-MLX export smoke test only runs on GPU/ROCm backends")
@@ -160,6 +165,16 @@ def test_mlx_training_arguments_prefer_canonical_max_seq_length():
     assert dict_args._unsloth_mlx_max_seq_length_explicit is True
 
 
+def test_mlx_training_arguments_accept_the_cuda_loraplus_name():
+    """loraplus_lr_ratio (the CUDA name) should drive MLX's lora_plus_ratio."""
+    unsloth = _import_mlx_unsloth()
+
+    assert unsloth.UnslothTrainingArguments(loraplus_lr_ratio = 16.0).lora_plus_ratio == 16.0
+    assert unsloth.UnslothTrainingArguments(loraplus_lr_ratio = None).lora_plus_ratio == 0.0
+    both = unsloth.UnslothTrainingArguments(lora_plus_ratio = 8.0, loraplus_lr_ratio = 16.0)
+    assert both.lora_plus_ratio == 8.0
+
+
 def test_mlx_training_arguments_preserve_explicit_positive_warmup_steps():
     """Explicit warmup_steps should take precedence over warmup_ratio."""
     unsloth = _import_mlx_unsloth()
@@ -188,6 +203,155 @@ def test_mlx_clear_gpu_memory_uses_metal_fallback(monkeypatch):
     unsloth.clear_gpu_memory()
 
     assert called == ["metal"]
+
+
+_GENERATION_STREAM_MODULES = (
+    "mlx_lm.generate",
+    "mlx_vlm.generate",
+    "mlx_vlm.generate.dispatch",
+    "mlx_vlm.generate.ar",
+    # A second stream since mlx-vlm 0.6.0, never wired-limited.
+    "mlx_vlm.speculative.common",
+)
+
+
+def _stub_generation_streams(monkeypatch, *names):
+    """Generation runs on mlx-lm's / mlx-vlm's own thread-local stream, not the default."""
+    for name in _GENERATION_STREAM_MODULES:
+        if name in names:
+            monkeypatch.setitem(
+                sys.modules,
+                name,
+                types.SimpleNamespace(generation_stream = name),
+            )
+        else:
+            monkeypatch.delitem(sys.modules, name, raising = False)
+
+
+@pytest.mark.parametrize("shape", ["core", "metal"])
+def test_mlx_clear_gpu_memory_drains_gpu_work_before_clearing(monkeypatch, shape):
+    """MLX does not pin a dropped output array, so drain before clearing."""
+    events, mx, unsloth = _shared_setup_1()
+    monkeypatch.setattr(
+        mx,
+        "synchronize",
+        lambda stream = None: events.append(f"synchronize:{'default' if stream is None else stream}"),
+    )
+    clear = lambda: events.append("clear_cache")
+    if shape == "core":
+        monkeypatch.setattr(mx, "clear_cache", clear)
+    else:
+        monkeypatch.delattr(mx, "clear_cache", raising = False)
+        metal = getattr(mx, "metal", None) or type("Metal", (), {})()
+        monkeypatch.setattr(mx, "metal", metal, raising = False)
+        monkeypatch.setattr(metal, "clear_cache", clear, raising = False)
+    _stub_generation_streams(
+        monkeypatch,
+        "mlx_lm.generate",
+        "mlx_vlm.generate.dispatch",
+    )
+
+    unsloth.clear_gpu_memory()
+
+    assert events == [
+        "synchronize:mlx_lm.generate",
+        "synchronize:mlx_vlm.generate.dispatch",
+        "synchronize:default",
+        "clear_cache",
+    ]
+
+
+def test_mlx_clear_gpu_memory_drains_only_the_streams_that_exist(monkeypatch):
+    events, mx, unsloth = _shared_setup_1()
+    monkeypatch.setattr(
+        mx,
+        "synchronize",
+        lambda stream = None: events.append(f"synchronize:{'default' if stream is None else stream}"),
+    )
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear_cache"))
+    _stub_generation_streams(monkeypatch, "mlx_lm.generate")
+
+    unsloth.clear_gpu_memory()
+
+    assert events == ["synchronize:mlx_lm.generate", "synchronize:default", "clear_cache"]
+
+
+def test_mlx_clear_gpu_memory_is_a_noop_without_cache_clearing(monkeypatch):
+    events, mx, unsloth = _shared_setup_1()
+    monkeypatch.setattr(mx, "synchronize", lambda *a, **k: events.append("synchronize"))
+    monkeypatch.delattr(mx, "clear_cache", raising = False)
+    monkeypatch.setattr(mx, "metal", type("Metal", (), {})(), raising = False)
+
+    unsloth.clear_gpu_memory()
+
+    assert events == []
+
+
+def _recording_synchronize(
+    monkeypatch,
+    mx,
+    events,
+    failing = (),
+):
+    def synchronize(stream = None):
+        if stream in failing:
+            raise RuntimeError("There is no Stream(gpu, 0) in current thread.")
+        events.append(f"synchronize:{'default' if stream is None else stream}")
+
+    monkeypatch.setattr(mx, "synchronize", synchronize)
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear_cache"))
+
+
+def test_mlx_clear_gpu_memory_still_clears_when_a_stream_cannot_be_drained(monkeypatch):
+    """empty_cache() routes here from finally arms, and a foreign stream raises."""
+    events, mx, unsloth = _shared_setup_1()
+    _recording_synchronize(monkeypatch, mx, events, failing = ("mlx_lm.generate",))
+    _stub_generation_streams(monkeypatch, "mlx_lm.generate")
+
+    unsloth.clear_gpu_memory()
+
+    assert events == ["synchronize:default", "clear_cache"]
+
+
+def test_mlx_clear_gpu_memory_drains_a_shared_stream_once(monkeypatch):
+    """mlx-vlm 0.6.x defines the stream once and re-exports it from every candidate."""
+    events, mx, unsloth = _shared_setup_1()
+    _recording_synchronize(monkeypatch, mx, events)
+    shared = types.SimpleNamespace(generation_stream = "shared")
+    for name in _GENERATION_STREAM_MODULES:
+        if name.startswith("mlx_vlm.generate"):
+            monkeypatch.setitem(sys.modules, name, shared)
+        else:
+            monkeypatch.delitem(sys.modules, name, raising = False)
+
+    unsloth.clear_gpu_memory()
+
+    assert events == ["synchronize:shared", "synchronize:default", "clear_cache"]
+
+
+def test_mlx_clear_gpu_memory_drains_the_speculative_stream(monkeypatch):
+    events, mx, unsloth = _shared_setup_1()
+    _recording_synchronize(monkeypatch, mx, events)
+    _stub_generation_streams(monkeypatch, "mlx_vlm.speculative.common")
+
+    unsloth.clear_gpu_memory()
+
+    assert events == [
+        "synchronize:mlx_vlm.speculative.common",
+        "synchronize:default",
+        "clear_cache",
+    ]
+
+
+def test_mlx_clear_gpu_memory_still_clears_without_synchronize(monkeypatch):
+    events, mx, unsloth = _shared_setup_1()
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear_cache"))
+    monkeypatch.delattr(mx, "synchronize", raising = False)
+    _stub_generation_streams(monkeypatch, "mlx_lm.generate")
+
+    unsloth.clear_gpu_memory()
+
+    assert events == ["clear_cache"]
 
 
 def test_mlx_training_arguments_preserve_explicit_epoch_training():
@@ -225,13 +389,14 @@ def test_mlx_training_arguments_warn_on_meaningful_inert_kwargs():
     """Unsupported TrainingArguments knobs should not be silently ignored."""
     unsloth = _import_mlx_unsloth()
 
-    with pytest.warns(RuntimeWarning, match = "push_to_hub.*save_strategy"):
+    with pytest.warns(RuntimeWarning, match = "push_to_hub") as caught:
         args = unsloth.UnslothTrainingArguments(
             save_strategy = "steps",
             push_to_hub = True,
             padding_free = False,
         )
 
+    assert "save_strategy" not in str(caught[0].message), "MLXTrainer honors save_strategy"
     assert args.save_strategy == "steps"
     assert args.push_to_hub is True
     assert args.padding_free is False
@@ -241,14 +406,15 @@ def test_mlx_training_arguments_reject_unknown_kwargs():
     """Unknown SFTConfig flags should fail instead of becoming inert attributes."""
     unsloth = _import_mlx_unsloth()
 
-    with pytest.raises(NotImplementedError, match = "assistant_only_loss"):
-        unsloth.UnslothTrainingArguments(assistant_only_loss = True)
+    with pytest.raises(NotImplementedError, match = "no_such_flag"):
+        unsloth.UnslothTrainingArguments(no_such_flag = True)
 
+    assert unsloth.UnslothTrainingArguments(assistant_only_loss = True).assistant_only_loss is True
     completion_args = unsloth.UnslothTrainingArguments(completion_only_loss = True)
     assert completion_args.completion_only_loss is True
 
 
-def test_mlx_training_arguments_reject_unsupported_object_flags():
+def test_mlx_training_arguments_keep_object_flags():
     """Object-style SFTConfig flags should not be silently dropped."""
     unsloth = _import_mlx_unsloth()
 
@@ -256,8 +422,7 @@ def test_mlx_training_arguments_reject_unsupported_object_flags():
         max_steps = 1
         assistant_only_loss = True
 
-    with pytest.raises(NotImplementedError, match = "assistant_only_loss"):
-        unsloth._coerce_mlx_training_args(ArgsObject())
+    assert unsloth._coerce_mlx_training_args(ArgsObject()).assistant_only_loss is True
 
     class CompletionArgsObject:
         max_steps = 1
@@ -296,10 +461,9 @@ def test_mlx_training_arguments_normalize_optim_and_object_aliases():
         warmup_ratio = 0.1
         warmup_steps = 0
 
-    with pytest.warns(RuntimeWarning, match = "save_strategy"):
-        args = unsloth._coerce_mlx_training_args(ArgsObject())
+    args = unsloth._coerce_mlx_training_args(ArgsObject())
 
-    assert args.optim == "adamw"
+    assert args.optim == "adamw_8bit"
     assert args.eval_steps == 0
     assert args.lr_scheduler_type == "cosine"
     assert args.max_seq_length == 321
@@ -316,7 +480,7 @@ def test_mlx_training_arguments_accept_supported_notebook_kwargs():
 
     with pytest.warns(
         RuntimeWarning,
-        match = "bf16.*dataset_kwargs.*gradient_checkpointing_kwargs.*save_strategy",
+        match = "bf16.*dataset_kwargs.*gradient_checkpointing_kwargs",
     ):
         args = unsloth.UnslothTrainingArguments(
             bf16 = True,
@@ -376,11 +540,10 @@ def test_mlx_training_arguments_honor_direct_no_save_strategy():
     """Direct kwargs should map save_strategy=no to save_steps=0."""
     unsloth = _import_mlx_unsloth()
 
-    with pytest.warns(RuntimeWarning, match = "save_strategy"):
-        args = unsloth.UnslothTrainingArguments(
-            save_strategy = "no",
-            save_steps = 500,
-        )
+    args = unsloth.UnslothTrainingArguments(
+        save_strategy = "no",
+        save_steps = 500,
+    )
 
     assert args.save_steps == 0
 
@@ -463,6 +626,31 @@ def test_mlx_trainer_preserves_explicit_dataset_order():
     assert implicit_streaming.args.dataset_order == "default"
     assert implicit_with_override.args.max_grad_norm == 1.0
     assert explicit_no_clip.args.max_grad_norm == 0.0
+
+
+def test_mlx_trainer_group_by_length_keeps_implicit_dataset_order():
+    """The implicit torch_randperm default must not conflict with group_by_length."""
+    unsloth = _import_mlx_unsloth()
+    from unsloth_zoo.mlx.trainer import _resolve_text_dataset_order
+
+    trainer = unsloth.UnslothTrainer(
+        model = _DummyModel(),
+        tokenizer = None,
+        train_dataset = [],
+        args = unsloth.UnslothTrainingArguments(max_steps = 1, group_by_length = True),
+    )
+    user_order = unsloth.UnslothTrainer(
+        model = _DummyModel(),
+        tokenizer = None,
+        train_dataset = [],
+        args = unsloth.UnslothTrainingArguments(
+            max_steps = 1, group_by_length = True, dataset_order = "torch_randperm"
+        ),
+    )
+
+    assert _resolve_text_dataset_order(trainer.args) == "length_grouped"
+    with pytest.raises(ValueError, match = "group_by_length=True conflicts"):
+        _resolve_text_dataset_order(user_order.args)
 
 
 def test_mlx_trainer_uses_model_context_length_when_implicit():
@@ -572,6 +760,141 @@ def test_mlx_trainer_uses_model_context_length_when_implicit():
     assert trainer_override.args.max_length == 654
     assert config_with_override.args.max_seq_length == 432
     assert config_with_override.args.max_length == 432
+
+
+def test_mlx_trainer_feeds_batched_formatting_func_one_row_batches():
+    unsloth = _import_mlx_unsloth()
+    rows = [{"problem": "Add 2 and 3.", "answer": "Five."}, {"problem": "Halve 8.", "answer": "4"}]
+
+    def batched(examples):
+        return [
+            f"Q: {examples['problem'][i]} A: {examples['answer'][i]}"
+            for i in range(len(examples["problem"]))
+        ]
+
+    def batched_zip(examples):
+        return [f"Q: {q} A: {a}" for q, a in zip(examples["problem"], examples["answer"])]
+
+    def per_row(example):
+        return f"Q: {example['problem']} A: {example['answer']}"
+
+    def batched_turns(examples):
+        turns = examples["turns"]
+        texts = []
+        for conversation in turns if isinstance(turns[0], list) else [turns]:
+            system = conversation.pop(0) if conversation[0].startswith("sys:") else "sys:default"
+            texts.append(" ".join([system, *conversation]))
+        return texts
+
+    def per_row_skip_blank(example):
+        return example["problem"].strip() if example["problem"] else []
+
+    def per_row_slice(example):
+        return example["problem"][:5]
+
+    def per_row_messages(example):
+        return [
+            {"role": "user", "content": example["problem"]},
+            {"role": "assistant", "content": example["answer"]},
+        ]
+
+    def per_row_dict(example):
+        return {"text": example["problem"]}
+
+    def per_row_filter(example):
+        return [example["problem"], "Done."] if example["keep"] else None
+
+    def batched_pop(examples):
+        return [text.strip() for text in examples.pop("problem")]
+
+    def per_row_last(example):
+        return str(ord(example["answer"][-1]))
+
+    class OnePass:
+        def __init__(self):
+            self.rows = iter(rows)
+
+        def __iter__(self):
+            return self.rows
+
+    def formatting_func(func, dataset = rows):
+        return unsloth.UnslothTrainer(
+            model = _DummyModel(),
+            tokenizer = None,
+            train_dataset = dataset,
+            formatting_func = func,
+            args = unsloth.UnslothTrainingArguments(max_steps = 1),
+        ).formatting_func
+
+    def formatted(func, examples):
+        wrapped = formatting_func(func)
+        return [wrapped(example) for example in examples]
+
+    expected = [["Q: Add 2 and 3. A: Five."], ["Q: Halve 8. A: 4"]]
+    assert formatted(batched, rows) == expected
+    assert formatted(batched_zip, rows) == expected
+    shapes = []
+
+    def batched_spy(example):
+        shapes.append(type(example["problem"]))
+        return batched(example) if shapes[-1] is list else ["raw"]
+
+    assert formatted(batched_spy, rows) == expected
+    assert shapes == [str, list, list]
+    empty_first = [{"problem": "", "answer": ""}, *rows]
+    assert formatted(batched, empty_first) == [[], *expected]
+    assert formatted(per_row_skip_blank, empty_first[:2]) == [[], "Add 2 and 3."]
+    turn_rows = [{"turns": ["sys:fr", "hi", "yo"]}, {"turns": ["sys:en", "a", "b"]}]
+    assert formatted(batched_turns, turn_rows) == [["sys:fr hi yo"], ["sys:en a b"]]
+    import io
+    from PIL import Image
+
+    png = io.BytesIO()
+    Image.new("RGB", (1, 1)).save(png, "PNG")
+
+    def per_row_image(example):
+        example["image"].verify()
+        return {"text": example["caption"]}
+
+    image_rows = [{"image": Image.open(io.BytesIO(png.getvalue())), "caption": "dot"}]
+    assert formatted(per_row_image, image_rows) == [{"text": "dot"}]
+    for func in (per_row, per_row_slice, per_row_dict, per_row_messages):
+        assert formatted(func, rows) == [func(row) for row in rows]
+    cyclic = {**rows[0], "meta": {}}
+    cyclic["meta"]["self"] = cyclic
+    assert formatted(per_row, [cyclic]) == [per_row(cyclic)]
+    filter_rows = [{"problem": "Skip.", "keep": False}, {"problem": "Halve 8.", "keep": True}]
+    assert formatted(per_row_filter, filter_rows) == [None, ["Halve 8.", "Done."]]
+    assert formatted(batched_pop, [dict(row) for row in rows]) == [["Add 2 and 3."], ["Halve 8."]]
+    wrapped = formatting_func(per_row_last)
+    with pytest.raises(IndexError):
+        wrapped({"answer": ""})
+    assert wrapped(rows[0]) == "46"
+    wrapped = formatting_func(batched)
+    with pytest.raises(KeyError):
+        wrapped({"problem": "No answer."})
+    assert wrapped(rows[1]) == ["Q: Halve 8. A: 4"]
+
+    def batched_initials(examples):
+        return [answer[0] for answer in examples["answer"]]
+
+    wrapped = formatting_func(batched_initials)
+    with pytest.raises(TypeError):
+        wrapped({"answer": 5})
+    assert wrapped(rows[0]) == ["F"]
+
+    def per_row_validated(example):
+        if not example["problem"]:
+            raise ValueError("empty problem")
+        return example["problem"] + example["answer"]
+
+    wrapped = formatting_func(per_row_validated)
+    with pytest.raises(ValueError):
+        wrapped({"problem": "", "answer": "x"})
+    assert wrapped(rows[1]) == "Halve 8.4"
+    one_pass = OnePass()
+    formatting_func(batched, one_pass)
+    assert list(one_pass) == rows
 
 
 def test_mlx_trainer_processing_class_overrides_explicit_none_tokenizer():
@@ -778,20 +1101,20 @@ def test_mlx_trainer_rejects_custom_data_collator():
         )
 
 
-def test_mlx_trainer_rejects_text_completion_only_loss():
-    """Text MLX training should not silently ignore completion_only_loss=True."""
+def test_mlx_trainer_allows_text_completion_only_loss():
     unsloth = _import_mlx_unsloth()
 
-    with pytest.raises(NotImplementedError, match = "completion_only_loss=True"):
-        unsloth.UnslothTrainer(
-            model = _DummyModel(),
-            tokenizer = None,
-            train_dataset = [],
-            args = unsloth.UnslothTrainingArguments(
-                max_steps = 1,
-                completion_only_loss = True,
-            ),
-        )
+    trainer = unsloth.UnslothTrainer(
+        model = _DummyModel(),
+        tokenizer = None,
+        train_dataset = [],
+        args = unsloth.UnslothTrainingArguments(
+            max_steps = 1,
+            completion_only_loss = True,
+        ),
+    )
+
+    assert trainer.args.completion_only_loss is True
 
 
 def test_mlx_trainer_allows_vlm_completion_only_loss():
@@ -826,8 +1149,8 @@ def test_mlx_trainer_accepts_trl_style_positional_args():
         tokenizer = None,
     )
 
-    assert trainer.args is args
     assert trainer.args.output_dir == "trl-outputs"
+    assert trainer.args.max_steps == 2
     assert trainer.train_dataset == []
 
 
@@ -920,8 +1243,7 @@ def test_mlx_compatibility_shims_are_installed():
     assert issubclass(trl.SFTConfig, unsloth.UnslothTrainingArguments)
     assert trainer_module.UnslothTrainer is unsloth.UnslothTrainer
     assert trainer_module.UnslothVisionDataCollator is unsloth.UnslothVisionDataCollator
-    # chat_templates now wraps the zoo function (issue #2693), so the re-export
-    # is no longer the same object; functools.wraps records the original.
+    # chat_templates wraps the zoo function, so compare via functools.wraps' __wrapped__.
     assert (
         getattr(
             chat_templates.train_on_responses_only,
@@ -993,9 +1315,6 @@ def test_mlx_trl_star_import_exports_public_shims():
 
 
 def test_mlx_rl_trainers_stub_with_clear_error(monkeypatch):
-    """GRPO/DPO/ORPO trainers have no MLX path, so the shim retargets the ones trl
-    exposes to a clear NotImplementedError instead of a confusing CUDA crash, and
-    never invents trainers trl does not have."""
     unsloth = _import_mlx_unsloth()
     trl = types.ModuleType("trl")
     trl.__path__ = ["real-trainer-package"]
@@ -1004,34 +1323,28 @@ def test_mlx_rl_trainers_stub_with_clear_error(monkeypatch):
         def __init__(self, *args, **kwargs):
             raise AssertionError("the real torch/CUDA trainer must not run on MLX")
 
-    trl.GRPOTrainer = _RealTrainer
-    trl.DPOTrainer = _RealTrainer
+    trl.PPOTrainer = _RealTrainer
     monkeypatch.setitem(sys.modules, "trl", trl)
 
     unsloth._install_mlx_trl_sft_shim()
 
-    for name in ("GRPOTrainer", "DPOTrainer"):
+    for name in ("PPOTrainer",):
         assert getattr(trl, name) is not _RealTrainer
         with pytest.raises(NotImplementedError) as exc:
             getattr(trl, name)(model = None, args = None)
         assert "MLX" in str(exc.value) and name in str(exc.value)
-    # trainers trl never exposed must not be invented
-    assert not hasattr(trl, "PPOTrainer")
-    # idempotent: a second install keeps the same stub
-    stub = trl.GRPOTrainer
+    assert not hasattr(trl, "RewardTrainer")
+    stub = trl.PPOTrainer
     unsloth._install_mlx_trl_sft_shim()
-    assert trl.GRPOTrainer is stub
+    assert trl.PPOTrainer is stub
 
 
 def test_mlx_rl_trainer_stub_is_lazy_import_safe(monkeypatch):
-    """Stubbing unsupported trl trainers must not resolve them: trl lazy-imports
-    pull torch, so on a torch-free MLX install a getattr probe would crash
-    `import unsloth`. The shim reads __all__/vars metadata and never triggers
-    trl's __getattr__ for a trainer it is about to replace."""
+    """Unsupported trl trainers must be stubbed without getattr, since trl's lazy import pulls in torch."""
     unsloth = _import_mlx_unsloth()
     trl = types.ModuleType("trl")
     trl.__path__ = ["real-trainer-package"]
-    trl.__all__ = ["SFTTrainer", "SFTConfig", "GRPOTrainer", "DPOTrainer"]
+    trl.__all__ = ["SFTTrainer", "SFTConfig", "RLOOTrainer", "GKDTrainer"]
     resolved = []
 
     def _lazy_getattr(name):
@@ -1041,11 +1354,10 @@ def test_mlx_rl_trainer_stub_is_lazy_import_safe(monkeypatch):
     trl.__getattr__ = _lazy_getattr
     monkeypatch.setitem(sys.modules, "trl", trl)
 
-    unsloth._install_mlx_trl_sft_shim()  # must not raise despite the lazy trl
+    unsloth._install_mlx_trl_sft_shim()
 
-    # trainers declared in __all__ are stubbed WITHOUT ever resolving the real one
     assert resolved == []
-    for name in ("GRPOTrainer", "DPOTrainer"):
+    for name in ("RLOOTrainer", "GKDTrainer"):
         with pytest.raises(NotImplementedError):
             getattr(trl, name)(model = None)
 
@@ -1064,7 +1376,6 @@ def test_mlx_stubs_trl_trainers_outside_fixed_set(monkeypatch):
     with pytest.raises(NotImplementedError) as exc:
         trl.RLOOTrainer(model = None)
     assert "MLX" in str(exc.value) and "RLOOTrainer" in str(exc.value)
-    # SFT stays usable; only non-SFT trainers are stubbed
     assert trl.SFTTrainer is unsloth.UnslothTrainer
 
 
@@ -1091,11 +1402,9 @@ def test_mlx_sftconfig_alias_keeps_trl_epoch_default(monkeypatch):
 
     unsloth._install_mlx_trl_sft_shim()
 
-    # no explicit length -> TRL epoch default (3 epochs, step cap disabled)
     cfg = trl.SFTConfig(output_dir = "mlx-out")
     assert cfg.num_train_epochs == 3
     assert cfg.max_steps == -1
-    # explicit step / epoch counts stay exactly as written
     assert trl.SFTConfig(output_dir = "mlx-out", max_steps = 17).max_steps == 17
     assert trl.SFTConfig(output_dir = "mlx-out", num_train_epochs = 2).num_train_epochs == 2
 
@@ -1224,10 +1533,8 @@ def test_mlx_torch_cuda_compatibility_shim():
     assert cuda_stats.name == stats.name
     assert cuda_stats.total_memory == stats.total_memory
     assert torch.cuda.get_device_name(0) == stats.name
-    assert torch.cuda.max_memory_reserved() == int(used * 1024 * 1024 * 1024)
+    assert round(torch.cuda.max_memory_reserved() / 1024**3, 3) == used
     assert torch.cuda.max_memory_allocated() == torch.cuda.max_memory_reserved()
-    # current (non-max) APIs report live active memory, not the peak high-water
-    # mark, and never exceed it.
     assert 0 <= torch.cuda.memory_reserved() <= torch.cuda.max_memory_reserved()
     assert torch.cuda.memory_allocated() == torch.cuda.memory_reserved()
     assert torch.cuda.device_count() == 1
@@ -1253,3 +1560,17 @@ def test_mlx_torch_cuda_compatibility_shim():
     batch = BatchEncoding({"input_ids": tensor})
     assert batch.to("cuda") is batch
     assert batch.to(device = "cuda") is batch
+
+
+def test_mlx_torch_cuda_current_memory_never_exceeds_peak():
+    _import_mlx_unsloth()
+    torch = pytest.importorskip("torch")
+    import mlx.core as mx
+
+    held = mx.ones((64 * 1024,))
+    mx.eval(held)
+    assert 0 < torch.cuda.memory_reserved() <= torch.cuda.max_memory_reserved()
+    assert torch.cuda.max_memory_allocated() >= mx.get_peak_memory()
+
+    torch.cuda.reset_peak_memory_stats()
+    assert 0 < torch.cuda.memory_reserved() <= torch.cuda.max_memory_reserved()

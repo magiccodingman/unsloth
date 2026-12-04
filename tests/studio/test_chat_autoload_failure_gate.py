@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""A failed auto-load of a cached model must not become a Hub download.
-
-Runs the real ``autoLoadSmallestModel`` from chat-adapter.ts under node with the module boundary
-stubbed, so these assert behaviour, not source text. The sweep's catches are parameterless, so a
-cached repo whose load rejected fell through to fetching an unrelated default model.
-"""
+"""A failed cached auto-load must not fall through to a Hub download of an unrelated default model."""
 
 import json
 import os
@@ -30,13 +25,143 @@ def _source_path(relative_path: str) -> Path:
 
 
 ADAPTER = _source_path("studio/frontend/src/features/chat/api/chat-adapter.ts")
+# Inlined, not stubbed: this gate keeps a refresh from publishing a mid-replacement status.
+WAIT_GATE = _source_path("studio/frontend/src/features/chat/lib/server-model-wait.ts")
+
+
+def _wait_gate_source() -> str:
+    """The gate module with its two ponyfill imports dropped; PONYFILLS supplies those."""
+    gate = "\n".join(
+        line
+        for line in WAIT_GATE.read_text(encoding = "utf-8").splitlines()
+        if not line.startswith(
+            (
+                "import ",
+                "  disposableTimeoutSignal,",
+                "  pollSignal,",
+                "  type PollSignal,",
+                '} from "@/features/hub',
+            )
+        )
+    ).replace(": PollSignal", "")
+    assert "export function beginServerModelWait(" in gate
+    return gate
+
+
+# Inlined, not copied: it builds the llama-server half of the /load payload these scenarios assert on.
+LOAD_REQUEST = _source_path("studio/frontend/src/features/chat/lib/load-request.ts")
+
+
+def _load_request_source() -> str:
+    """The load-request module with its imports dropped; PREAMBLE supplies serverTuningLoadPayload."""
+    source = "\n".join(
+        line
+        for line in LOAD_REQUEST.read_text(encoding = "utf-8").splitlines()
+        if not line.startswith(
+            ("import ", "  type ServerTuningValues,", "  serverTuningLoadPayload,", "} from ")
+        )
+    )
+    assert "export function llamaServerLoadFields(" in source
+    return source
+
+
+# Inlined, not stubbed: auto-load admits another cache's snapshot rows by this picker rule.
+LOCAL_PATH = _source_path("studio/frontend/src/lib/local-path.ts")
+LOCAL_CACHE_SNAPSHOT = _source_path(
+    "studio/frontend/src/features/model-picker/inventory/local-cache-snapshot.ts"
+)
+
+
+# Inlined, not stubbed: the fallback toast and the record gate are what #18002 scenarios assert on.
+AUTO_LOAD_REMEMBERED = _source_path(
+    "studio/frontend/src/features/chat/utils/auto-load-remembered.ts"
+)
+
+
+def _auto_load_remembered_source() -> str:
+    source = AUTO_LOAD_REMEMBERED.read_text(encoding = "utf-8")
+    assert "export function rememberedMissNote(" in source
+    return source
+
+
+def _local_cache_snapshot_source() -> str:
+    """looksLikeLocalPath and isOtherCacheSnapshot, as shipped."""
+    path_source = "\n".join(
+        line
+        for line in LOCAL_PATH.read_text(encoding = "utf-8").splitlines()
+        if not line.startswith("import ")
+    )
+    assert "export function looksLikeLocalPath(" in path_source
+    match = re.search(
+        r"^export function isOtherCacheSnapshot\(.*?^}\n",
+        LOCAL_CACHE_SNAPSHOT.read_text(encoding = "utf-8"),
+        re.S | re.M,
+    )
+    assert (
+        match
+    ), "isOtherCacheSnapshot is no longer a top-level function in local-cache-snapshot.ts"
+    return path_source + "\n" + match.group(0)
+
+
+# Inlined, not stubbed: every Chat only MLX gate in auto-load asks this rule, and a hand copy
+# drifted once already (it ignored the mlx_inference argument added in #19040).
+PER_MODEL_CONFIG = _source_path(
+    "studio/frontend/src/features/model-picker/model-config/per-model-config.ts"
+)
+
+
+def _is_served_by_mlx_source() -> str:
+    """NO_MLX_REASONS and isServedByMlx, as shipped."""
+    source = PER_MODEL_CONFIG.read_text(encoding = "utf-8")
+    parts = []
+    for pattern, what in (
+        (r"^const NO_MLX_REASONS = new Set\(\[.*?^\]\);\n", "const NO_MLX_REASONS"),
+        (r"^export function isServedByMlx\(.*?^}\n", "function isServedByMlx"),
+    ):
+        match = re.search(pattern, source, re.S | re.M)
+        assert match, f"{what} is no longer top-level in per-model-config.ts"
+        parts.append(match.group(0))
+    return "\n".join(parts)
+
+
+# Short so no scenario waits out the real 30s cap; the shipped value is asserted in
+# tests/studio/test_chat_mount_cli_load_adoption.py.
+PONYFILLS = """
+export function disposableTimeoutSignal(_ms: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
+    1200,
+  );
+  return { signal: controller.signal, dispose: () => clearTimeout(timer) };
+}
+export function pollSignal(parent: AbortSignal, ms: number) {
+  const timeout = disposableTimeoutSignal(ms);
+  const controller = new AbortController();
+  const abort = (reason: unknown) => {
+    if (!controller.signal.aborted) controller.abort(reason);
+  };
+  const onParent = () => abort(parent.reason);
+  const onTimeout = () => abort(timeout.signal.reason);
+  parent.addEventListener("abort", onParent, { once: true });
+  timeout.signal.addEventListener("abort", onTimeout, { once: true });
+  if (parent.aborted) onParent();
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      parent.removeEventListener("abort", onParent);
+      timeout.signal.removeEventListener("abort", onTimeout);
+      timeout.dispose();
+    },
+  };
+}
+"""
 TEMP = WORKDIR / "temp" / "chat_autoload_failure_gate"
 DEFAULT_MODEL = "unsloth/gemma-4-E2B-it-GGUF"
 GEMMA_REPO = "unsloth/gemma-4-26B-A4B-it-qat-GGUF"
 LOCAL_GGUF_PATH = "/home/john-doe/models/qwen3-1.7b-instruct-q4_k_m.gguf"
 
-# Stubs for everything autoLoadSmallestModel imports; each scenario supplies the cache inventory
-# and how /validate and /load answer per model_path.
+# Stubs for autoLoadSmallestModel's imports; scenarios supply inventory and /validate, /load replies.
 PREAMBLE = """
 type LastLocalModelKind = "gguf" | "model";
 type GgufVariantDetail = {
@@ -61,6 +186,16 @@ export type Scenario = {
   tokenDecision: string | null;
   /** false = the backend platform probe has not landed yet. */
   platformFetched: boolean;
+  /** true = the backend answered but deferred hardware detection. */
+  detectionDeferred: boolean;
+  /** /api/health mlx_inference; unset is an older backend. */
+  mlxInference?: boolean | null;
+  /** What a detectHardware read measures; unset keeps chatOnly. */
+  detectedChatOnly?: boolean;
+  /** Health reads after the detectHardware read before the verdict lands (a busy host). */
+  detectionReads?: number;
+  /** The detectHardware read never answers; the user stops the send shortly after. */
+  stallHealth?: boolean;
   variants: Record<string, any>;
   lastLoaded: any;
   validate: (payload: any) => any;
@@ -68,6 +203,9 @@ export type Scenario = {
   /** How the Hub download manager answers the default-model request:
    *  "complete" (default), "cancelled", "failed", "busy", or "conflict". */
   download: (request: any) => string;
+  // Which backend the host serves with, and what the record holds: both decide the ask.
+  platform?: { deviceType: string; chatOnlyReason: string | null };
+  config?: Record<string, unknown>;
 };
 
 // The stored-arguments hydration the auto-load runs before it calls /load. Neutral
@@ -92,6 +230,35 @@ export function sanitizeStoredExtraArgs(
   _limits?: any,
 ): string[] {
   return [...tokens];
+}
+
+// Neutral recommended sampling: these scenarios see only what the auto-load itself set.
+export const RECOMMENDED_SAMPLING_KEYS = [
+  "temperature",
+  "topP",
+  "topK",
+  "minP",
+  "presencePenalty",
+  "maxTokens",
+] as const;
+export function mergeBackendRecommendedInference({ current }: any): any {
+  return current;
+}
+export function recommendedValuesForPick(
+  _values: any,
+  _presetSource: any,
+  _presetEditedKeys: any,
+): any {
+  return null;
+}
+export function resolveQwenThinkingParams(
+  _checkpoint: string,
+  _thinkingOn: boolean,
+): any {
+  return null;
+}
+export function chatOwnedSamplingKeys(): string[] {
+  return [];
 }
 
 // The llama-server tuning group, mirroring
@@ -123,6 +290,10 @@ export function clearedServerTuningState(): any {
     cacheRam: null,
     loadedCacheRam: null,
   };
+}
+export function committedMlxServerTuningState(values: any): any {
+  const cacheRam = values?.cacheRam ?? null;
+  return { ...clearedServerTuningState(), cacheRam, loadedCacheRam: cacheRam };
 }
 export function committedServerTuningState(values: any, isDiffusion = false): any {
   if (isDiffusion) {
@@ -162,9 +333,30 @@ const GPU_LAYERS_AUTO = -1;
 // The sliced region now includes the queue-specific empty-model resolver and
 // visible-state snapshot helpers, so their imported contracts must exist even
 // though these scenarios call autoLoadSmallestModel directly.
+let STATUS_CALLS = 0;
 async function getInferenceStatus() {
-  return { active_model: null };
+  const call = STATUS_CALLS++;
+  if (call < (SCENARIO.statusFailures ?? 0)) {
+    throw new Error("status unavailable");
+  }
+  const loading = SCENARIO.serverLoading ?? [];
+  const clearsAfter = SCENARIO.serverLoadingClearsAfter ?? null;
+  const settled = clearsAfter !== null && call >= clearsAfter;
+  // A replacement keeps the outgoing model resident and reported until the
+  // incoming one lands, so status names both at once.
+  const resident = SCENARIO.serverResident ?? null;
+  const active = settled ? (loading[0] ?? resident) : resident;
+  return {
+    active_model: active,
+    model_identifier: active,
+    loading: settled ? [] : loading,
+  };
 }
+// Defined above the sliced region in chat-adapter.ts, so the slice would call a
+// name the harness lacks. Reached only when the lease is already held, which no
+// scenario here does.
+async function waitForModelReady(_signal?: any) {}
+const window: any = { location: { href: "http://localhost/chat" } };
 function isExternalModelId(value: unknown) {
   return typeof value === "string" && value.startsWith("external::");
 }
@@ -178,6 +370,10 @@ function isExternalModelId(value: unknown) {
 function resolvePreserveThinkingOnLoad(resp: any) {
   return Boolean(resp?.supports_preserve_thinking && resp?.preserve_thinking_default);
 }
+// Verbatim from lib/speculative-modes.ts, so a load asks for the mode production would.
+function resolveSpeculativeType(chosen: string | null, standing: string, isMlx: boolean) {
+  return chosen ?? (isMlx && standing === "ngram" ? "auto" : standing);
+}
 
 function resolveInferenceCheckpointId(status: any) {
   return status.active_model
@@ -187,20 +383,71 @@ function resolveInferenceCheckpointId(status: any) {
 function snapshotQueuedChatRunSettings(state: any) {
   return { ...state, params: { ...state.params } };
 }
+// Mirrored rather than stubbed to constants, so a scenario that pins is not auto-answered.
+function loadedContextFields(resp: any) {
+  if (!resp) {
+    return {
+      loadedContextLength: null, maxContextLength: null,
+      nativeContextLength: null, loadedIsGguf: null,
+      loadedContextEnforced: null,
+    };
+  }
+  const isGguf = resp.is_gguf ?? false;
+  const loaded = resp.context_length ?? null;
+  // !is_mlx as well: MLX sizes its own window, so it reports one without a native.
+  if (!isGguf && !resp.is_mlx && resp.native_context_length == null) {
+    return {
+      loadedContextLength: null, maxContextLength: null,
+      nativeContextLength: null, loadedIsGguf: false,
+      loadedContextEnforced: null,
+    };
+  }
+  return {
+    loadedContextLength: loaded,
+    maxContextLength: resp.max_context_length ?? loaded,
+    nativeContextLength: resp.native_context_length ?? null,
+    loadedIsGguf: isGguf,
+    loadedContextEnforced: isGguf ? true : (resp.context_length_enforced ?? null),
+  };
+}
+function retainedContextPin(args: any) {
+  if (args.isGguf) {
+    return args.gpuMemoryMode === "manual" && args.gpuLayers < 0
+      ? ((args.requestedContextLength ?? 0) > 0 ? args.requestedContextLength : null)
+      : null;
+  }
+  if (args.isMlx) {
+    return (args.requestedContextLength ?? 0) > 0 ? args.requestedContextLength : null;
+  }
+  return null;
+}
 
 function makeStore(): any {
   const state: any = {
     hfToken: null,
-    params: { maxSeqLength: 4096, checkpoint: "" },
+    // The visible selection the queued resolver reads; external means the turn
+    // has to resolve a local model of its own.
+    params: { maxSeqLength: 4096, checkpoint: SCENARIO?.visibleCheckpoint ?? "" },
     activeGgufVariant: null,
     activePresetSource: null,
     gpuMemoryMode: "auto",
     selectedGpuIds: null,
     models: [],
+    modelLoading: false,
+    activeThreadEpoch: 0,
+    queuedSettingsEpoch: 0,
+    contextUsage: null,
+    contextUsageByThreadId: {},
     setCheckpoint: () => {},
     setModelRequiresTrustRemoteCode: () => {},
     setParams: (p: any) => { state.params = p; },
     setModels: (m: any[]) => { state.models = m; },
+    beginModelLoading: () => {
+      if (state.modelLoading) return null;
+      state.modelLoading = true;
+      return { id: 1 };
+    },
+    endModelLoading: () => { state.modelLoading = false; },
   };
   return state;
 }
@@ -218,20 +465,20 @@ let STORE: any = makeStore();
 // rather than complete-by-luck.
 // Imported by chat-adapter.ts from ../lib/mlx-runtime-state. Mirrors the real
 // one rather than returning {}: a non-MLX response retires the verdict but
-// leaves mlxKvBits absent, and a scenario that saw an empty object would keep
+// leaves mlxKvQuant absent, and a scenario that saw an empty object would keep
 // a stale width alive and pass for the wrong reason.
 function mlxRuntimeStateFrom(resp: any) {
   if (resp?.is_mlx !== true) {
     return {
-      loadedMlxKvBitsRequested: null,
+      loadedMlxKvQuantRequested: null,
       mlxKvQuantReason: null,
       chatTemplateOverrideReason: null,
       mlxKvQuantNote: null,
     };
   }
   return {
-    mlxKvBits: resp.mlx_kv_bits_requested ?? null,
-    loadedMlxKvBitsRequested: resp.mlx_kv_bits_requested ?? null,
+    mlxKvQuant: resp.mlx_kv_quant_requested ?? null,
+    loadedMlxKvQuantRequested: resp.mlx_kv_quant_requested ?? null,
     mlxKvQuantReason: resp.mlx_kv_quant_reason ?? null,
     chatTemplateOverrideReason: resp.chat_template_override_reason ?? null,
     mlxKvQuantNote: resp.mlx_kv_quant_note ?? null,
@@ -252,15 +499,34 @@ function loadFallbackNotice(
   baseTitle: string,
   cpuFallbackReason: any,
   mmprojFallbackReason: any,
+  offloadNotice?: any,
 ) {
   const parts: string[] = [];
   if (cpuFallbackReason) parts.push(`cpu:${cpuFallbackReason}`);
+  else if (offloadNotice) parts.push(`offload:${offloadNotice.titleSuffix}`);
   if (mmprojFallbackReason) parts.push(`mmproj:${mmprojFallbackReason}`);
   return {
     title: parts.length > 0 ? `${baseTitle} (${parts.join(", ")})` : baseTitle,
     description: parts.length > 0 ? parts.join(" ") : undefined,
     degraded: parts.length > 0,
   };
+}
+// Defined beside chat-adapter.ts's imports, outside the sliced region: toasts and resyncs the models a
+// load unloaded to make room, which no scenario here asserts on.
+function reportEvicted(_loadResp: any) {}
+// From ../lib/partial-offload: the auto-load success toast reports a layer split through them.
+// Real semantics are tested in studio/frontend/tests/partial-offload.test.ts.
+function offloadCountsFrom(response: any) {
+  return { offloaded: response?.offloaded_layers, total: response?.offload_total_layers };
+}
+function offloadWarning(counts: any) {
+  const { offloaded, total } = counts ?? {};
+  if (typeof offloaded !== "number" || typeof total !== "number") return null;
+  if (total <= 0 || offloaded >= total) return null;
+  return { titleSuffix: ", partly on CPU", description: `${offloaded} of ${total}` };
+}
+function expertSpillNote(_counts: any) {
+  return null;
 }
 async function prepareHfTokenForUse(token: any) {
   EVENTS.push({ kind: "prepareHfToken" });
@@ -304,7 +570,10 @@ function syncModelCapabilities(modelId: string, resp: any) {
 }
 const useChatRuntimeStore = {
   getState: () => STORE,
-  setState: (_p: any) => {},
+  // Recorded, not discarded: a scenario asserting on them has nowhere else to read them.
+  setState: (p: any) => {
+    Object.assign(STORE, typeof p === "function" ? p(STORE) : p);
+  },
 };
 
 function createLoadingToastIcon() { return null; }
@@ -322,6 +591,8 @@ const toast: any = Object.assign(
       return "toast-id";
     },
     success: (msg: string) => EVENTS.push({ kind: "toast.success", msg }),
+    warning: (msg: string, opts?: any) =>
+      EVENTS.push({ kind: "toast.warning", msg, description: opts?.description }),
     error: (msg: string, opts?: any) =>
       EVENTS.push({ kind: "toast.error", msg, description: opts?.description }),
     dismiss: () => EVENTS.push({ kind: "toast.dismiss" }),
@@ -333,7 +604,13 @@ function mmprojFallbackMessage(reason: string) {
   return `mmproj fallback: ${reason}`;
 }
 
-async function tryAdoptServerActiveModel() { return false; }
+async function tryAdoptServerActiveModel(options: any) {
+  // Record adoption without reproducing store hydration.
+  const id = options?.status?.active_model;
+  if (!id) return false;
+  EVENTS.push({ kind: "adoptServerModel", id });
+  return true;
+}
 function resolveSpeculativeSettingsForLoad() {
   return { speculativeType: null, specDraftNMax: 0 };
 }
@@ -341,24 +618,55 @@ function readLastLocalModelLoad() { return SCENARIO.lastLoaded; }
 function recordLastLocalModelLoad(x: any) {
   EVENTS.push({ kind: "recordLastLocal", id: x.id, modelKind: x.kind });
 }
-function resolveInitialConfig(_id: string, _variant: any) {
+function normalizeMaxSeqLength(value: any) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+function resolveInitialConfig(id: string, variant: any) {
+  EVENTS.push({ kind: "resolveInitialConfig", id, variant });
   return { config: {
     customContextLength: null, maxSeqLength: null, gpuMemoryMode: null,
     gpuLayers: null, nCpuMoe: null, selectedGpuIds: undefined,
     speculativeType: null, specDraftNMax: null, chatTemplateOverride: null,
     kvCacheDtype: null, tensorParallel: false,
+    ...(SCENARIO.config ?? {}),
   } };
 }
-function resolveLoadMaxSeqLength(args: any) { return args.maxSeqLength ?? 0; }
-function resolveFitMaxSeqLength(..._a: any[]) { return 0; }
 // Mirrors the real predicate rather than returning a constant: the sliced region
 // stores its result as the load's context pin, so a stub that always answered null
 // would make every autoload scenario here agree with a bug in it. It takes the
 // user's own Context Length (config.customContextLength above), never the n_ctx
 // that went on the wire, which is Auto-resolved on a same-model reload.
 function resolveExplicitCtxPin(n: any) { return n && n > 0 ? n : null; }
+// Mirrors the real resolution: the pin, else the sentinel for a self-sizing backend and
+// the app default for one that does not, which is what these off-Mac scenarios send.
+function resolveLoadMaxSeqLength(args: any) {
+  return (
+    args.customContextLength ??
+    args.pinnedMaxSeqLength ??
+    (args.isGguf || args.isMlx ? 0 : args.defaultMaxSeqLength)
+  );
+}
+// The window reported, never the request: the sentinel is below the control's minimum.
+function loadedContextForParams(reported: any, requested: number, previous: number) {
+  return reported ?? (requested > 0 ? requested : previous);
+}
+function resolveFitMaxSeqLength(
+  isGguf: any, gpuMemoryMode: string, gpuLayers: number, pin: number | null, fallback: number,
+) {
+  if (!isGguf || gpuMemoryMode !== "manual" || gpuLayers >= 0) return fallback;
+  return pin && pin > 0 ? pin : 0;
+}
+function localMaxTokensCeiling(loadedContextLength: number | null, fallback: number) {
+  return Math.max(64, loadedContextLength ?? fallback);
+}
+function replayMaxTokensCap(loadedContextLength: number | null | undefined) {
+  return loadedContextLength == null ? undefined : Math.max(64, loadedContextLength);
+}
+function unreportedWindowMaxTokens(g: boolean, held: number) { return g ? held : 4096; }
+function resolveManualAutoCtxPin(..._a: any[]) { return null; }
 async function ensureGpuDeviceCache() {}
 function reconcilePersistedGpuIds(ids: any) { return ids; }
+function reconcileTensorSplit(..._a: any[]) { return null; }
 function saveSpeculativeType(_x: any) {}
 function persistGpuMemoryModeOnLoad(..._a: any[]) {}
 function reasoningCapsFromLoad(_x: any) { return {}; }
@@ -389,14 +697,58 @@ function isHiddenModelId(..._a: any[]) { return false; }
 // picker hides every other local format there, so a background pick must too.
 const usePlatformStore = {
   getState: () => ({
-    deviceType: SCENARIO.deviceType ?? "linux",
+    deviceType: SCENARIO.platform?.deviceType ?? SCENARIO.deviceType ?? "linux",
+    chatOnlyReason: SCENARIO.platform?.chatOnlyReason ?? null,
+    mlxInference: SCENARIO.mlxInference ?? null,
     // Server-reported unless a scenario says the probe has not landed.
     fetched: SCENARIO.platformFetched !== false,
     isChatOnly: () => SCENARIO.chatOnly === true,
+    detectionDeferred: SCENARIO.detectionDeferred === true,
+    capabilitiesUnknown: () =>
+      SCENARIO.platformFetched === false || SCENARIO.detectionDeferred === true,
   }),
 };
+// A detectHardware read starts detection; it lands after detectionReads more health reads (0 = within
+// that read's own wait). detectedChatOnly is what the host turns out to be.
+let DETECTION_READS_LEFT = -1;
+async function fetchDeviceType(options?: any) {
+  if (options?.detectHardware) {
+    EVENTS.push({ kind: "detectHardware" });
+    if (SCENARIO.stallHealth) {
+      setTimeout(() => (globalThis as any).__stopSend?.(), 50);
+      return new Promise(() => {});
+    }
+    SCENARIO.detectionDeferred = false;
+    DETECTION_READS_LEFT = SCENARIO.detectionReads ?? 0;
+  } else if (DETECTION_READS_LEFT > 0) {
+    EVENTS.push({ kind: "healthRead" });
+    DETECTION_READS_LEFT -= 1;
+  }
+  if (DETECTION_READS_LEFT === 0) {
+    SCENARIO.platformFetched = true;
+    if (SCENARIO.detectedChatOnly !== undefined) SCENARIO.chatOnly = SCENARIO.detectedChatOnly;
+    DETECTION_READS_LEFT = -1;
+  } else if (DETECTION_READS_LEFT > 0) {
+    // Still detecting: the reply is provisional, so the verdict stays unmeasured.
+    SCENARIO.platformFetched = false;
+  }
+  return SCENARIO.platform?.deviceType ?? SCENARIO.deviceType ?? "linux";
+}
 function isMlxId(value: string) {
   return typeof value === "string" && value.toLowerCase().includes("mlx");
+}
+function localRowIsMlx(row: any) {
+  return (
+    row?.source === "omlx" ||
+    [row?.id, row?.display_name, row?.model_id, row?.path].some((name) => isMlxId(name ?? ""))
+  );
+}
+function cachedRepoIsMlx(repo: any) {
+  return (
+    isMlxId(repo?.repo_id) ||
+    String(repo?.library_name ?? "").toLowerCase() === "mlx" ||
+    (repo?.tags ?? []).some((tag: string) => tag.toLowerCase() === "mlx")
+  );
 }
 
 // --- Hub download manager -------------------------------------------------
@@ -523,8 +875,8 @@ async function loadModel(payload: any) {
     kind: "loadModel",
     model_path: payload.model_path,
     gguf_variant: payload.gguf_variant ?? null,
-    // GGUF sources send 0; a Transformers source sends the safetensors length.
-    max_seq_length: payload.max_seq_length,
+    // GGUF and self-sizing sources send 0; a Transformers one the safetensors length.
+    max_seq_length: payload.max_seq_length ?? null,
     rejected: result instanceof Error,
   });
   if (result instanceof Error) throw result;
@@ -535,6 +887,13 @@ async function loadModel(payload: any) {
 // studio/frontend/src/features/chat/lib/speech-only-status.ts. Real logic rather than a
 // neutral stub: a stub that always answered false would keep every scenario green if the
 // queued path's guard were removed.
+// No scenario serves a translation model, so both read as "not one".
+export function isTranslationOnlyRepo(_id: any): boolean {
+  return false;
+}
+export function isTranslationHeldSlot(_active: any, _selection: any): boolean {
+  return false;
+}
 export function isSpeechOnlyStatus(status: any): boolean {
   return (
     Boolean(status?.is_audio) &&
@@ -585,6 +944,23 @@ SCENARIO_HELPERS = """
       size_bytes: 1_100_000_000,
       capabilities: { can_chat: true, requires_variant: false },
     };
+    const EXTERNAL = "external::openai/gpt-5";
+    // A safetensors repo, which MLX serves on a Mac and transformers everywhere else.
+    const QWEN = {
+      repo_id: "unsloth/Qwen3.5-4B",
+      load_id: "unsloth/Qwen3.5-4B",
+      cache_path: "/home/john-doe/.cache/huggingface/hub/models--unsloth--Qwen3.5-4B",
+      size_bytes: 8000000000,
+    };
+    const MAC = { deviceType: "mac", chatOnlyReason: null };
+    // What a self-sizing backend answers: the window it resolved, not the request.
+    const SERVED = (n) => (payload) => ({
+      model: payload.model_path,
+      is_gguf: false,
+      context_length: n,
+      native_context_length: 262144,
+      max_context_length: 262144,
+    });
     const scenario = (over) => ({
       ggufRepos: [],
       modelRepos: [],
@@ -597,6 +973,11 @@ SCENARIO_HELPERS = """
       platformFetched: true,
       variants: {},
       lastLoaded: null,
+      serverLoading: [],
+      serverResident: null,
+      statusFailures: 0,
+      serverLoadingClearsAfter: null,
+      visibleCheckpoint: "",
       validate: VALIDATE_OK,
       load: LOADED,
       download: () => "complete",
@@ -615,7 +996,7 @@ def _require_node():
             ["node", "--experimental-strip-types", "--version"],
             capture_output = True,
             text = True,
-            # A cold Windows runner is slow to start node; an impatient probe would fail the gate.
+            # A cold Windows runner is slow to start node.
             timeout = 60,
         )
     except (OSError, subprocess.SubprocessError):
@@ -644,41 +1025,39 @@ def _build_harness(run_dir: Path):
     ), "could not locate the auto-load region in chat-adapter.ts"
     body = "\n".join(lines[start:end])
     assert "async function autoLoadSmallestModel" in body
-    # Anything the adapter imports and the sliced region uses has to exist in the
-    # preamble. Otherwise it is a bare ReferenceError at runtime, the retry loop
-    # catches it and scores it as a failed load, and the scenario fails as a
-    # wrong-model assertion that says nothing about the real cause. That is what
-    # #7699 did by adding a syncModelCapabilities call here.
+    # Every import the sliced region uses must exist in the preamble, or the ReferenceError is
+    # swallowed as a failed load and surfaces as a misleading wrong-model assertion.
     imported = set()
     source = "\n".join(lines)
-    # Default and namespace forms bind a name too, and it is the same
-    # ReferenceError when the harness lacks it. chat-adapter.ts has none today,
-    # so this is for the first one somebody adds.
+    # Default and namespace imports bind names too.
     for match in re.finditer(
         r"^import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s*(?:,|from)", source, re.M
     ):
         imported.add(match.group(1))
-    # The optional prefix is the mixed form, `import def, { named } from`, whose
-    # braces a `^import\s+\{` anchor would skip entirely.
+    # The optional prefix handles mixed `import def, { named } from`.
     for match in re.finditer(
         r"^import\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s+from", source, re.M
     ):
         for spec in match.group(1).split(","):
             spec = spec.strip()
-            # `import { type Foo }` is erased at runtime, so it can never be a
-            # ReferenceError and must not be demanded of the harness.
+            # `import { type Foo }` is erased at runtime.
             if not spec or spec.startswith("type "):
                 continue
             name = spec.split(" as ")[-1].strip()
             if name:
                 imported.add(name)
-    # Any mention, not just a call. useChatRuntimeStore, toast and GPU_LAYERS_AUTO
-    # are all used in this region without a following paren, and each would be the
-    # same ReferenceError; they pass today only because the preamble happens to
-    # define them. Comments are stripped first so a name discussed in prose does
-    # not count as a use.
+    # Any mention, not just a call; comments are stripped first.
     code = re.sub(r"/\*.*?\*/", "", body, flags = re.S)
     code = re.sub(r"//[^\n]*", "", code)
+    preamble = (
+        PREAMBLE
+        + PONYFILLS
+        + _wait_gate_source()
+        + _load_request_source()
+        + _local_cache_snapshot_source()
+        + _is_served_by_mlx_source()
+        + _auto_load_remembered_source()
+    )
     missing = sorted(
         name
         for name in imported
@@ -686,7 +1065,7 @@ def _build_harness(run_dir: Path):
         and not re.search(
             rf"^(?:export\s+)?(?:async\s+)?"
             rf"(?:function\s+|const\s+|let\s+|var\s+|class\s+){re.escape(name)}\b",
-            PREAMBLE,
+            preamble,
             re.M,
         )
     )
@@ -696,34 +1075,72 @@ def _build_harness(run_dir: Path):
         "wrong-model assertions rather than saying what is actually missing."
     )
     (run_dir / "harness.ts").write_text(
-        "// @ts-nocheck\n" + PREAMBLE + "\n" + body + "\nexport { autoLoadSmallestModel };\n",
+        "// @ts-nocheck\n"
+        + preamble
+        + "\n"
+        + body
+        + "\nexport { autoLoadSmallestModel, resolveQueuedEmptyLocalModel };\n"
+        + "export function storeState() { return STORE; }\n",
         encoding = "utf-8",
     )
 
 
-def _run(scenario_expr: str) -> dict:
+def _run(
+    scenario_expr: str,
+    prelude: str = "",
+    *,
+    queued: bool = False,
+) -> dict:
     _require_node()
-    # Its own directory per invocation: a shared file lets one runner read another's rewrite.
+    # Own directory per invocation so runners do not read each other's rewrite.
     TEMP.mkdir(parents = True, exist_ok = True)
     run_dir = Path(tempfile.mkdtemp(prefix = "run", dir = TEMP))
     _build_harness(run_dir)
+    # The real send path always supplies an abort signal.
+    entry = (
+        "resolveQueuedEmptyLocalModel(signal)"
+        if queued
+        else "autoLoadSmallestModel({ abortSignal: signal })"
+    )
     script = (
         textwrap.dedent(
             """
         // @ts-nocheck
-        import { autoLoadSmallestModel, setScenario, EVENTS } from "./harness.ts";
+        import {
+          autoLoadSmallestModel,
+          resolveQueuedEmptyLocalModel,
+          setScenario,
+          EVENTS,
+          storeState,
+        } from "./harness.ts";
         """
         )
         + SCENARIO_HELPERS
+        + textwrap.dedent(prelude)
         + textwrap.dedent(
             f"""
         setScenario({scenario_expr});
-        // The real send path always supplies one, so the signal plumbing is
-        // exercised by every scenario.
-        const result = await autoLoadSmallestModel({{
-          abortSignal: new AbortController().signal,
-        }});
-        console.log(JSON.stringify({{ result, events: EVENTS }}));
+        const run = new AbortController();
+        const signal = run.signal;
+        globalThis.__stopSend = () => run.abort(new DOMException("Stopped", "AbortError"));
+        let result;
+        try {{
+          result = await {entry};
+        }} catch (error) {{
+          result = {{ thrown: error?.name ?? String(error) }};
+        }}
+        const s = storeState();
+        console.log(JSON.stringify({{
+          result,
+          events: EVENTS,
+          store: {{
+            maxSeqLength: s.params?.maxSeqLength ?? null,
+            maxTokens: s.params?.maxTokens ?? null,
+            customContextLength: s.customContextLength ?? null,
+            loadedCustomContextLength: s.loadedCustomContextLength ?? null,
+            loadedContextLength: s.loadedContextLength ?? null,
+          }},
+        }}));
         """
         )
     )
@@ -733,8 +1150,7 @@ def _run(scenario_expr: str) -> dict:
         cwd = str(run_dir),
         capture_output = True,
         text = True,
-        # Explicit: text alone decodes with the Windows ANSI code page, which
-        # mangles the non-ASCII toast copy node emits as UTF-8.
+        # Explicit UTF-8: the Windows ANSI code page mangles non-ASCII toast copy.
         encoding = "utf-8",
         timeout = 60,
         env = dict(os.environ, NODE_NO_WARNINGS = "1"),
@@ -960,9 +1376,7 @@ def test_a_rejected_validation_still_lets_a_later_cached_model_load():
     assert _toasts(out, "toast.error") == []
 
 
-# --- #7374: a model already on disk must be found before anything is fetched ---
-
-
+# #7374: a model already on disk must be found before anything is fetched.
 def test_an_indexed_local_gguf_loads_instead_of_downloading_the_default():
     """The reported bug. The user has a GGUF in their models dir, but the cascade
     only read the two managed-cache lists, so Send fetched a model instead."""
@@ -982,14 +1396,12 @@ def test_a_local_model_wins_over_the_default_even_when_the_cache_is_empty():
 
 
 def test_the_smallest_on_device_model_wins_across_inventories():
-    """Cached and local rows compete in one size-ordered cascade, not one list
-    then the other."""
+    """Cached and local rows compete in one size-ordered cascade, not one list and then the other."""
     out = _run(
         "scenario({ ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS },"
         " localModels: [LOCAL_GGUF] })"
     )
 
-    # LOCAL_GGUF is 1.1 GB, GEMMA is 15.8 GB.
     assert _loaded_paths(out) == [LOCAL_GGUF_PATH]
 
 
@@ -1009,17 +1421,14 @@ def test_an_inventory_failure_never_reads_as_an_empty_device(inventory):
 
 @pytest.mark.parametrize("broken", ["ggufRepos", "modelRepos", "localModels"])
 def test_one_broken_inventory_still_loads_a_model_another_one_found(broken):
-    """A failure is one unknown source, not a verdict on the other two.
-    Promise.all rejected the batch, discarding lists that had already arrived,
-    so a broken local scan left a loadable model unused."""
-    # Put the model in a source that is not the one being broken.
+    """A failure is one unknown source, not a verdict on the other two; Promise.all rejected the
+    whole batch and discarded lists already received, leaving a loadable model unused."""
     holder = "localModels" if broken != "localModels" else "ggufRepos"
     rows = "[LOCAL_GGUF]" if holder == "localModels" else "[GEMMA]"
     extra = "" if holder == "localModels" else ", variants: { [GEMMA.repo_id]: GEMMA_VARIANTS }"
     out = _run(f"scenario({{ {broken}: 'throw', {holder}: {rows}{extra} }})")
 
     assert out["result"]["loaded"] is True
-    # Still fails closed on the part it cannot see: no default is fetched.
     assert _downloads_started(out) == []
     assert DEFAULT_MODEL not in _loaded_paths(out)
 
@@ -1035,7 +1444,6 @@ def test_a_local_row_the_picker_would_hide_is_never_auto_loaded():
     )
     out = _run(f"scenario({{ localModels: [{hidden}] }})")
 
-    # Nothing loadable on device, so the default download is the correct answer.
     assert _loaded_paths(out) == [DEFAULT_MODEL]
     assert _downloads_started(out) == [DEFAULT_MODEL]
 
@@ -1051,7 +1459,166 @@ def test_the_remembered_local_model_is_tried_before_a_smaller_one():
     assert _loaded_paths(out) == [LOCAL_GGUF_PATH]
 
 
-# --- the default download is a managed, cancellable job ---
+# #18002: a stand-in for a last used model that failed must say so and must not replace it.
+def test_a_failed_last_used_model_is_kept_and_named_on_the_fallback():
+    out = _run(
+        "scenario({ ggufRepos: [1, 2].map((i) => ({ ...GEMMA, repo_id: `r${i}`,"
+        " load_id: `r${i}`, size_bytes: i })),"
+        " variants: { r1: GEMMA_VARIANTS, r2: GEMMA_VARIANTS },"
+        " lastLoaded: { id: 'r2', kind: 'gguf', ggufVariant: 'UD-Q4_K_XL' },"
+        " load: (p) => p.model_path === 'r2' ? new Error(OOM) : LOADED(p) })"
+    )
+
+    assert _loaded_paths(out) == ["r2", "r1"]
+    assert out["result"]["loaded"] is True
+    assert [e for e in out["events"] if e["kind"] == "recordLastLocal"] == []
+    assert _toasts(out, "toast.success") == []
+    [warning] = _toasts(out, "toast.warning")
+    assert warning["msg"] == "Loaded r1 (UD-Q4_K_XL)"
+    assert warning["description"].startswith(
+        "Your last used model r2 (UD-Q4_K_XL) did not load: Failed to load model: "
+        "llama-server was stopped by the operating system"
+    )
+    assert _toasts(out, "toast.error") == []
+
+
+def test_a_last_used_model_that_loads_is_still_recorded_without_a_warning():
+    """Control for the test above: the healthy path keeps its plain success and record."""
+    out = _run(
+        "scenario({ ggufRepos: [1, 2].map((i) => ({ ...GEMMA, repo_id: `r${i}`,"
+        " load_id: `r${i}`, size_bytes: i })),"
+        " variants: { r1: GEMMA_VARIANTS, r2: GEMMA_VARIANTS },"
+        " lastLoaded: { id: 'r2', kind: 'gguf', ggufVariant: 'UD-Q4_K_XL' } })"
+    )
+
+    assert _loaded_paths(out) == ["r2"]
+    assert [e["id"] for e in out["events"] if e["kind"] == "recordLastLocal"] == ["r2"]
+    assert _toasts(out, "toast.warning") == []
+
+
+def test_a_failed_last_used_model_in_another_cache_is_still_named_and_kept():
+    out = _run(
+        "(() => { const snap = (repo, size) => {"
+        " const p = `/mnt/old/hub/models--${repo.replace('/', '--')}/snapshots/abc`;"
+        " return { id: p, load_id: p, path: p, model_id: repo, source: 'hf_cache',"
+        " active_cache: false, model_format: 'gguf', size_bytes: size,"
+        " capabilities: { can_chat: true, requires_variant: true } }; };"
+        " const big = snap('unsloth/gemma-4-26B-A4B-it-GGUF', 2);"
+        " const small = snap('unsloth/gemma-4-E2B-it-GGUF', 1);"
+        " return scenario({ ggufRepos: 'throw', modelRepos: 'throw', localModels: [small, big],"
+        " variants: { [big.path]: GEMMA_VARIANTS, [small.path]: GEMMA_VARIANTS },"
+        " lastLoaded: { id: 'unsloth/gemma-4-26B-A4B-it-GGUF', kind: 'gguf', ggufVariant: 'UD-Q4_K_XL' },"
+        " load: (p) => p.model_path === big.path ? new Error(OOM) : LOADED(p) }); })()"
+    )
+
+    big = "/mnt/old/hub/models--unsloth--gemma-4-26B-A4B-it-GGUF/snapshots/abc"
+    small = "/mnt/old/hub/models--unsloth--gemma-4-E2B-it-GGUF/snapshots/abc"
+    assert _loaded_paths(out) == [big, small]
+    assert [e for e in out["events"] if e["kind"] == "recordLastLocal"] == []
+    [warning] = _toasts(out, "toast.warning")
+    assert warning["msg"] == "Loaded unsloth/gemma-4-E2B-it-GGUF (UD-Q4_K_XL)"
+    assert warning["description"].startswith(
+        "Your last used model unsloth/gemma-4-26B-A4B-it-GGUF (UD-Q4_K_XL) did not load: Failed to load model"
+    )
+
+
+def test_an_exact_last_used_row_outranks_a_snapshot_matched_by_repo_id():
+    out = _run(
+        "(() => { const R = 'unsloth/gemma-4-26B-A4B-it-GGUF';"
+        " const p = `/mnt/old/hub/models--${R.replace('/', '--')}/snapshots/old`;"
+        " const v = (q, size) => ({ quant: q, filename: `${q}/m-${q}.gguf`, downloaded: true, size_bytes: size });"
+        " return scenario({ ggufRepos: [{ ...GEMMA, repo_id: R, load_id: R, size_bytes: 30 }],"
+        " localModels: [{ id: p, load_id: p, path: p, model_id: R, source: 'hf_cache',"
+        " active_cache: false, model_format: 'gguf', size_bytes: 10,"
+        " capabilities: { can_chat: true, requires_variant: true } }],"
+        " variants: { [R]: { variants: [v('Q4_K_M', 10), v('Q8_0', 20)] }, [p]: { variants: [v('Q4_K_M', 10)] } },"
+        " lastLoaded: { id: R, kind: 'gguf', ggufVariant: 'Q8_0' } }); })()"
+    )
+
+    loads = [
+        (e["model_path"], e["gguf_variant"]) for e in out["events"] if e["kind"] == "loadModel"
+    ]
+    assert loads == [("unsloth/gemma-4-26B-A4B-it-GGUF", "Q8_0")]
+
+
+def test_a_repo_id_snapshot_is_not_retried_when_the_exact_last_used_row_failed():
+    out = _run(
+        "(() => { const R = 'unsloth/gemma-4-26B-A4B-it-GGUF';"
+        " const p = `/mnt/old/hub/models--${R.replace('/', '--')}/snapshots/old`;"
+        " const v = (q, size) => ({ quant: q, filename: `${q}/m-${q}.gguf`, downloaded: true, size_bytes: size });"
+        " return scenario({ ggufRepos: [{ ...GEMMA, repo_id: R, load_id: R, size_bytes: 30 },"
+        " { ...GEMMA, repo_id: 'small', load_id: 'small', size_bytes: 5 }],"
+        " localModels: [{ id: p, load_id: p, path: p, model_id: R, source: 'hf_cache',"
+        " active_cache: false, model_format: 'gguf', size_bytes: 10,"
+        " capabilities: { can_chat: true, requires_variant: true } }],"
+        " variants: { [R]: { variants: [v('Q4_K_M', 10), v('Q8_0', 20)] }, [p]: { variants: [v('Q4_K_M', 10)] },"
+        " small: { variants: [v('Q4_K_M', 5)] } },"
+        " lastLoaded: { id: R, kind: 'gguf', ggufVariant: 'Q8_0' },"
+        " load: (x) => x.model_path === 'small' ? LOADED(x) : new Error(OOM) }); })()"
+    )
+
+    assert _loaded_paths(out) == [
+        "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "small",
+    ]
+    assert out["result"]["loaded"] is True
+
+
+def test_a_repo_id_snapshot_loads_by_path_but_keeps_the_repo_settings_and_record():
+    out = _run(
+        "(() => { const R = 'unsloth/gemma-4-26B-A4B-it-GGUF';"
+        " const p = `/mnt/old/hub/models--${R.replace('/', '--')}/snapshots/old`;"
+        " return scenario({ ggufRepos: 'throw', modelRepos: 'throw',"
+        " localModels: [{ id: p, load_id: p, path: p, model_id: R, source: 'hf_cache',"
+        " active_cache: false, model_format: 'gguf', size_bytes: 10,"
+        " capabilities: { can_chat: true, requires_variant: true } }],"
+        " variants: { [p]: GEMMA_VARIANTS },"
+        " lastLoaded: { id: R, kind: 'gguf', ggufVariant: 'UD-Q4_K_XL' } }); })()"
+    )
+
+    repo = "unsloth/gemma-4-26B-A4B-it-GGUF"
+    assert _loaded_paths(out) == [
+        "/mnt/old/hub/models--unsloth--gemma-4-26B-A4B-it-GGUF/snapshots/old"
+    ]
+    assert [e["id"] for e in out["events"] if e["kind"] == "resolveInitialConfig"] == [repo]
+    assert [e["id"] for e in out["events"] if e["kind"] == "recordLastLocal"] == [repo]
+    assert _toasts(out, "toast.success")[0]["msg"] == f"Loaded {repo} (UD-Q4_K_XL)"
+
+
+def test_a_snapshot_remembered_by_its_path_keeps_its_path_keyed_settings():
+    out = _run(
+        "(() => { const R = 'unsloth/gemma-4-26B-A4B-it-GGUF';"
+        " const p = `/mnt/old/hub/models--${R.replace('/', '--')}/snapshots/old`;"
+        " return scenario({ ggufRepos: 'throw', modelRepos: 'throw',"
+        " localModels: [{ id: p, load_id: p, path: p, model_id: R, source: 'hf_cache',"
+        " active_cache: false, model_format: 'gguf', size_bytes: 10,"
+        " capabilities: { can_chat: true, requires_variant: true } }],"
+        " variants: { [p]: GEMMA_VARIANTS },"
+        " lastLoaded: { id: p, kind: 'gguf', ggufVariant: 'UD-Q4_K_XL' } }); })()"
+    )
+
+    path = "/mnt/old/hub/models--unsloth--gemma-4-26B-A4B-it-GGUF/snapshots/old"
+    assert _loaded_paths(out) == [path]
+    assert [e["id"] for e in out["events"] if e["kind"] == "resolveInitialConfig"] == [path]
+    assert [e["id"] for e in out["events"] if e["kind"] == "recordLastLocal"] == [path]
+    assert (
+        _toasts(out, "toast.success")[0]["msg"]
+        == "Loaded unsloth/gemma-4-26B-A4B-it-GGUF (UD-Q4_K_XL)"
+    )
+
+
+def test_without_a_last_used_model_a_fallback_is_recorded_as_before():
+    out = _run(
+        "scenario({ ggufRepos: [1, 2].map((i) => ({ ...GEMMA, repo_id: `r${i}`,"
+        " load_id: `r${i}`, size_bytes: i })),"
+        " variants: { r1: GEMMA_VARIANTS, r2: GEMMA_VARIANTS },"
+        " load: (p) => p.model_path === 'r1' ? new Error(OOM) : LOADED(p) })"
+    )
+
+    assert _loaded_paths(out) == ["r1", "r2"]
+    assert [e["id"] for e in out["events"] if e["kind"] == "recordLastLocal"] == ["r2"]
+    assert _toasts(out, "toast.warning") == []
 
 
 def test_the_default_model_is_fetched_through_the_download_manager():
@@ -1060,7 +1627,6 @@ def test_the_default_model_is_fetched_through_the_download_manager():
     out = _run("scenario({})")
 
     assert _downloads_started(out) == [DEFAULT_MODEL]
-    # The bytes land before the load is attempted.
     kinds = [event["kind"] for event in out["events"]]
     assert kinds.index("download.start") < kinds.index("loadModel")
     assert _loaded_paths(out) == [DEFAULT_MODEL]
@@ -1113,7 +1679,6 @@ def test_a_chat_only_install_never_auto_loads_a_format_it_cannot_run():
     assert "st" not in _loaded_paths(out)
     assert _loaded_paths(out) == [DEFAULT_MODEL]
 
-    # The same row is fair game on a full install.
     out = _run(f"scenario({{ chatOnly: false, localModels: [{safetensors}] }})")
     assert _loaded_paths(out) == ["st"]
 
@@ -1127,13 +1692,51 @@ def test_a_mac_chat_only_install_still_auto_loads_a_local_mlx_model():
     assert _loaded_paths(out) == ["/models/mlx"]
 
 
-# --- review fixes on the on-device cascade ---
+_QWEN_MLX = "mlx-community/Qwen2.5-0.5B-Instruct-4bit"
+_TAGGED_MLX = "FluidVoice-Labs/Qwen3.5-9B-4bit"
+
+
+@pytest.mark.parametrize(
+    "repo_id, extra",
+    # The second is MLX by its card alone, as the Downloaded picker reads it.
+    [(_QWEN_MLX, ""), (_TAGGED_MLX, ", tags: ['mlx']"), (_TAGGED_MLX, ", library_name: 'mlx'")],
+)
+def test_a_chat_only_mac_that_serves_mlx_auto_loads_its_cached_mlx_repo(repo_id, extra):
+    """Its only model is a cached MLX repo, so it loads instead of downloading the default GGUF."""
+    repo = f"{{ repo_id: '{repo_id}', load_id: '{repo_id}', size_bytes: 1{extra} }}"
+    out = _run(
+        f"scenario({{ chatOnly: true, deviceType: 'mac', mlxInference: true, modelRepos: [{repo}] }})"
+    )
+    assert _loaded_paths(out) == [repo_id]
+
+
+@pytest.mark.parametrize("mlx_inference, loads_it", [("true", True), ("false", False)])
+def test_a_chat_only_mac_auto_loads_an_omlx_folder_with_a_plain_name(mlx_inference, loads_it):
+    """The Hub marks an oMLX folder MLX by its source; a plain name must not send auto-load to the
+    default GGUF download instead."""
+    omlx = (
+        "{ ...LOCAL_GGUF, id: 'Qwen3-8B-4bit', display_name: 'Qwen3-8B-4bit',"
+        " load_id: '/omlx/Qwen3-8B-4bit', path: '/omlx/Qwen3-8B-4bit',"
+        " model_format: 'safetensors', source: 'omlx' }"
+    )
+    out = _run(
+        f"scenario({{ chatOnly: true, deviceType: 'mac', mlxInference: {mlx_inference},"
+        f" localModels: [{omlx}] }})"
+    )
+    assert _loaded_paths(out) == (["/omlx/Qwen3-8B-4bit"] if loads_it else [DEFAULT_MODEL])
+
+
+def test_a_chat_only_mac_without_mlx_skips_its_cached_mlx_repo():
+    repo = f"{{ repo_id: '{_QWEN_MLX}', load_id: '{_QWEN_MLX}', size_bytes: 1 }}"
+    out = _run(
+        f"scenario({{ chatOnly: true, deviceType: 'mac', mlxInference: false, modelRepos: [{repo}] }})"
+    )
+    assert _loaded_paths(out) == [DEFAULT_MODEL]
 
 
 def test_an_image_generation_row_is_never_auto_loaded_for_chat():
-    """Diffusion rows carry an image/video task while can_chat stays true on
-    file format alone. The picker routes them to the Images page on click; a
-    background load has no routing step, so it has to skip them."""
+    """Diffusion rows carry an image or video task while can_chat stays true on file format alone;
+    the picker routes them to Images on click, so a background load must skip them."""
     for task in ("text-to-image", "text-to-video", "image-diffusion-unsupported"):
         rows = (
             f"{{ ...LOCAL_GGUF, id: 'img', load_id: 'img', path: 'img', task: '{task}',"
@@ -1243,7 +1846,6 @@ def test_a_mixed_cached_repo_is_attempted_once_not_twice():
     )
 
     assert _loaded_paths(out) == [GEMMA_REPO]
-    # The GGUF row is the one the backend will actually resolve, so it survives.
     assert [event["gguf_variant"] for event in out["events"] if event["kind"] == "loadModel"] == [
         "UD-Q4_K_XL"
     ]
@@ -1320,17 +1922,14 @@ def test_a_download_that_survives_a_failed_cancel_is_not_loaded():
 
 
 def test_a_failed_cancel_does_not_latch_the_toast_action_off():
-    """The retry latch must clear once the request settles, or every later
-    Cancel click is swallowed."""
+    """The retry latch must clear once the request settles, or every later Cancel click is swallowed."""
     src = (WORKDIR / "studio/frontend/src/features/chat/api/chat-adapter.ts").read_text(
         encoding = "utf-8"
     )
     helper = src.split("async function ensureDefaultModelDownloaded", 1)[1]
     helper = helper.split("async function autoLoadSmallestModel", 1)[0]
-    # In flight only, cleared when the request settles.
     assert 'if (cancelInFlight || active.state === "cancelling") return true;' in helper
     assert "cancelInFlight = false;\n    });" in helper
-    # The subscription fires the deferred attempt once; retries come from clicks.
     assert "if (!cancelEverIssued) issueCancel();" in helper
 
 
@@ -1464,10 +2063,78 @@ def test_a_provisional_platform_does_not_hide_cached_non_gguf_rows():
     assert _loaded_paths(out) == ["org/st"]
 
 
+def test_a_deferred_hardware_verdict_does_not_hide_cached_non_gguf_rows():
+    """Deferred detection reports a provisional chat_only, not a measurement: autoload measures it
+    first, and a host that turns out to have a GPU backend still loads the cached non-GGUF repo."""
+    out = _run(
+        "scenario({ chatOnly: true, detectedChatOnly: false, platformFetched: true,"
+        " detectionDeferred: true,"
+        " modelRepos: [{ repo_id: 'org/st', load_id: 'org/st', size_bytes: 1 }] })"
+    )
+    assert [e for e in out["events"] if e["kind"] == "detectHardware"] == [
+        {"kind": "detectHardware"}
+    ]
+    assert _loaded_paths(out) == ["org/st"]
+
+
+def test_a_deferred_verdict_on_a_chat_only_host_falls_back_to_the_default_gguf():
+    """Measured chat-only: the cached non-GGUF repo is skipped and the default GGUF loads, as when
+    detection ran at startup, instead of a refused load ending the autoload with an error."""
+    out = _run(
+        "scenario({ chatOnly: true, detectedChatOnly: true, platformFetched: true,"
+        " detectionDeferred: true,"
+        " modelRepos: [{ repo_id: 'org/st', load_id: 'org/st', size_bytes: 1 }],"
+        " load: (p) => p.model_path === 'org/st'"
+        " ? new Error('Chat-only install: this model needs a GPU backend; load a GGUF model.')"
+        " : LOADED(p) })"
+    )
+    assert "org/st" not in _loaded_paths(out)
+    assert _loaded_paths(out) == [DEFAULT_MODEL]
+    assert out["result"]["loaded"] is True
+
+
+def test_a_deferred_verdict_that_outlasts_the_health_wait_is_still_awaited():
+    """On a busy host detection outlasts the health read's own wait: autoload keeps reading until the
+    verdict lands instead of trying the cached non-GGUF repo on the still-unknown one."""
+    out = _run(
+        "scenario({ chatOnly: true, detectedChatOnly: true, detectionReads: 3,"
+        " platformFetched: true, detectionDeferred: true,"
+        " modelRepos: [{ repo_id: 'org/st', load_id: 'org/st', size_bytes: 1 }],"
+        " load: (p) => p.model_path === 'org/st'"
+        " ? new Error('Chat-only install: this model needs a GPU backend; load a GGUF model.')"
+        " : LOADED(p) })"
+    )
+    assert [e["kind"] for e in out["events"] if e["kind"] in ("detectHardware", "healthRead")] == [
+        "detectHardware",
+        "healthRead",
+        "healthRead",
+        "healthRead",
+    ]
+    assert "org/st" not in _loaded_paths(out)
+    assert _loaded_paths(out) == [DEFAULT_MODEL]
+
+
+def test_a_stalled_health_read_does_not_outlive_a_stopped_send():
+    out = _run(
+        "scenario({ chatOnly: true, platformFetched: true, detectionDeferred: true, stallHealth: true,"
+        " modelRepos: [{ repo_id: 'org/st', load_id: 'org/st', size_bytes: 1 }] })"
+    )
+    assert out["result"] == {"thrown": "AbortError"}
+    assert _loaded_paths(out) == []
+
+
+def test_a_deferred_verdict_with_only_gguf_cached_does_not_detect_hardware():
+    """A GGUF-only cache runs anywhere, so autoload keeps the idle path free of the hardware probe."""
+    out = _run(
+        "scenario({ chatOnly: true, platformFetched: true, detectionDeferred: true,"
+        " ggufRepos: [{ repo_id: 'org/g-GGUF', size_bytes: 1 }] })"
+    )
+    assert [e for e in out["events"] if e["kind"] == "detectHardware"] == []
+
+
 def test_a_cached_adapter_repo_is_never_auto_loaded():
-    """A cached LoRA has no weights of its own: /load fetches the base from the
-    Hub when it is not cached, which is why the local twin is dropped too.
-    Adapters are tiny, so the size order puts one first."""
+    """A cached LoRA has no weights of its own: /load fetches the base from the Hub when uncached,
+    which is why the local twin is dropped too; the size order would put it first."""
     out = _run(
         "scenario({ modelRepos: [{ repo_id: 'org/lora', load_id: 'org/lora',"
         " size_bytes: 40000000, model_format: 'adapter',"
@@ -1475,7 +2142,6 @@ def test_a_cached_adapter_repo_is_never_auto_loaded():
     )
 
     assert "org/lora" not in _loaded_paths(out)
-    # Nothing loadable on device, so the default download is the correct answer.
     assert _loaded_paths(out) == [DEFAULT_MODEL]
 
 
@@ -1493,10 +2159,7 @@ def test_a_cached_safetensors_repo_is_still_auto_loaded():
 
 @pytest.mark.parametrize("broken", ["ggufRepos", "modelRepos"])
 def test_an_hf_cache_row_is_used_when_the_cached_lookup_fails(broken):
-    """/api/hub/local also reports hf_cache rows, which autoload normally skips
-    as duplicates. When a cached list fails they are the only evidence left, and
-    dropping them ended the send with no model at all, since the gap also blocks
-    the default."""
+    """hf_cache rows are the only evidence left when the cached list fails, so they must not be dropped."""
     row = "{ ...LOCAL_GGUF, source: 'hf_cache' }"
     out = _run(f"scenario({{ {broken}: 'throw', localModels: [{row}] }})")
 
@@ -1515,9 +2178,8 @@ def test_an_hf_cache_row_stays_excluded_when_both_lookups_answer():
 
 
 def test_an_admitted_hf_cache_row_is_not_attempted_twice():
-    """The surviving cached list may name the same model as the admitted
-    hf_cache row, so the load-target dedupe has to collapse them or the pair
-    spends two of the three attempts on one model."""
+    """The surviving cached list may name the same model as the admitted hf_cache row, so the
+    load-target dedupe must collapse them or the pair spends two of three attempts on one model."""
     row = (
         "{ ...LOCAL_GGUF, source: 'hf_cache', load_id: 'org/dup', path: 'org/dup', id: 'org/dup' }"
     )
@@ -1548,10 +2210,7 @@ def test_a_safetensors_twin_survives_a_gguf_row_with_no_loadable_quant():
 
 
 def test_a_legacy_gguf_row_without_model_format_loads_as_gguf():
-    """model_format is optional, so an older backend omits it on a direct .gguf
-    row. The source builder did not fall back to the suffix, so the row became a
-    Transformers source: /load got the safetensors context length instead of 0
-    and the remembered kind was wrong."""
+    """An older backend omits model_format, so the builder must fall back to the .gguf suffix."""
     row = "{ ...LOCAL_GGUF, model_format: undefined }"
     out = _run(f"scenario({{ localModels: [{row}] }})")
 
@@ -1562,13 +2221,167 @@ def test_a_legacy_gguf_row_without_model_format_loads_as_gguf():
 
 @pytest.mark.parametrize("fmt", ["'unknown'", "undefined"])
 def test_an_unclassified_local_row_is_never_auto_loaded(fmt):
-    """The gate was a denylist, so a row the backend could not classify passed
-    it: "unknown" is what the backend sends when it cannot tell, and an older one
-    omits the field. Either way the row may be the pickle checkpoint the
-    exclusions exist to keep out, and a directory gives no suffix to tell them
-    apart, so this fails closed."""
+    """Unclassified rows are refused, since one may be a pickle checkpoint that a denylist let through."""
     row = f"{{ ...LOCAL_GGUF, id: 'x', load_id: '/models/x', path: '/models/x', model_format: {fmt} }}"
     out = _run(f"scenario({{ localModels: [{row}] }})")
 
     assert "/models/x" not in _loaded_paths(out)
     assert _loaded_paths(out) == [DEFAULT_MODEL]
+
+
+_EXPIRE_CLI_LOAD_WAIT = """
+const realNow = Date.now.bind(Date);
+let nowCalls = 0;
+Date.now = () => realNow() + (nowCalls++ === 0 ? 0 : 600_001);
+"""
+
+
+def test_send_retries_status_then_waits_for_and_adopts_the_cli_model():
+    """Send retries status, waits for the CLI load, and adopts its model."""
+    out = _run(
+        "scenario({ statusFailures: 1, serverLoading: ['org/slow-model-GGUF'],"
+        " serverLoadingClearsAfter: 2,"
+        " ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })"
+    )
+
+    adopted = [e["id"] for e in out["events"] if e["kind"] == "adoptServerModel"]
+    assert adopted == ["org/slow-model-GGUF"]
+    assert _loaded_paths(out) == []
+    assert _downloads_started(out) == []
+    assert out["result"]["loaded"] is True
+    assert [t["msg"] for t in _toasts(out, "toast.info")] == [
+        "Waiting for model to finish loading…"
+    ]
+
+
+def test_a_load_still_in_flight_at_the_cap_refuses_instead_of_auto_loading():
+    """The wait cap must not release auto-load over a running CLI load."""
+    out = _run(
+        "scenario({ serverLoading: ['org/slow-model-GGUF'],"
+        " ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })",
+        prelude = _EXPIRE_CLI_LOAD_WAIT,
+    )
+
+    assert _loaded_paths(out) == []
+    assert _downloads_started(out) == []
+    assert out["result"]["loaded"] is False
+    assert out["result"]["loadFailureReported"] is True
+    assert [t["msg"] for t in _toasts(out, "toast.error")] == ["A model is still loading"]
+
+
+def test_an_idle_server_still_auto_loads():
+    """An idle server still reaches automatic loading."""
+    out = _run("scenario({ ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })")
+
+    assert _loaded_paths(out) == [GEMMA_REPO]
+    assert out["result"]["loaded"] is True
+    assert _toasts(out, "toast.info") == []
+
+
+def test_a_status_endpoint_that_never_answers_refuses_rather_than_guessing():
+    """An unavailable status endpoint must not be treated as idle."""
+    out = _run(
+        "scenario({ statusFailures: 99, ggufRepos: [GEMMA],"
+        " variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })"
+    )
+
+    assert _loaded_paths(out) == []
+    assert out["result"]["loaded"] is False
+    assert out["result"]["loadFailureReported"] is True
+    assert [t["msg"] for t in _toasts(out, "toast.error")] == ["Could not reach the model server"]
+
+
+# A queued turn's resolver reads /status directly, so it needs the in-flight-load gate too.
+
+
+def test_a_queued_turn_binds_the_incoming_model_not_the_one_being_replaced():
+    """During a replacement the status names the resident model and the incoming one at
+    once, and only the incoming one is what this turn will actually run against."""
+    out = _run(
+        "scenario({ visibleCheckpoint: EXTERNAL, serverResident: 'org/outgoing-GGUF',"
+        " serverLoading: ['org/slow-model-GGUF'], serverLoadingClearsAfter: 2,"
+        " ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })",
+        queued = True,
+    )
+
+    assert out["result"]["loaded"] is True
+    assert out["result"]["modelRuntime"]["checkpoint"] == "org/slow-model-GGUF"
+    assert _loaded_paths(out) == []
+    assert _downloads_started(out) == []
+
+
+def test_a_queued_turn_refuses_rather_than_auto_loading_over_a_cli_load():
+    """The wait cap must not release the queued sweep over a running CLI load either."""
+    out = _run(
+        "scenario({ visibleCheckpoint: EXTERNAL, serverLoading: ['org/slow-model-GGUF'],"
+        " ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })",
+        prelude = _EXPIRE_CLI_LOAD_WAIT,
+        queued = True,
+    )
+
+    assert _loaded_paths(out) == []
+    assert _downloads_started(out) == []
+    assert out["result"]["loaded"] is False
+    assert out["result"]["loadFailureReported"] is True
+    assert out["result"]["modelRuntime"] is None
+    assert [t["msg"] for t in _toasts(out, "toast.error")] == ["A model is still loading"]
+
+
+def test_a_queued_turn_still_binds_a_resident_model_on_an_idle_server():
+    out = _run(
+        "scenario({ visibleCheckpoint: EXTERNAL, serverResident: 'org/resident-GGUF',"
+        " ggufRepos: [GEMMA], variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })",
+        queued = True,
+    )
+
+    assert out["result"]["loaded"] is True
+    assert out["result"]["modelRuntime"]["checkpoint"] == "org/resident-GGUF"
+    assert _loaded_paths(out) == []
+    assert _toasts(out, "toast.info") == []
+
+
+def test_a_queued_turn_on_an_empty_idle_server_still_auto_loads():
+    out = _run(
+        "scenario({ visibleCheckpoint: EXTERNAL, ggufRepos: [GEMMA],"
+        " variants: { [GEMMA.repo_id]: GEMMA_VARIANTS } })",
+        queued = True,
+    )
+
+    assert _loaded_paths(out) == [GEMMA_REPO]
+    assert out["result"]["loaded"] is True
+
+
+def test_an_unpinned_mlx_candidate_is_loaded_at_the_window_the_backend_resolved():
+    """The auto-load runs unwatched, so its request is what an MLX model is left serving;
+    the app default there loaded every model at 4096."""
+    out = _run("scenario({ modelRepos: [QWEN], platform: MAC, load: SERVED(262144) })")
+    [load] = [e for e in out["events"] if e["kind"] == "loadModel"]
+    assert load["model_path"] == "unsloth/Qwen3.5-4B"
+    # The sentinel that hands sizing to the backend.
+    assert load["max_seq_length"] == 0
+    assert out["store"]["maxSeqLength"] == 262144
+    assert out["store"]["maxTokens"] == 262144
+    assert out["store"]["customContextLength"] is None
+    assert out["store"]["loadedCustomContextLength"] is None
+
+
+def test_a_pinned_mlx_candidate_is_loaded_at_its_pin_and_keeps_it():
+    """The rules are proved apart; this is the only proof the auto-load threads them: the
+    record's pin into the request, and the retained pin back. Dropping either leaves a
+    pinned model asking for 0, or forgetting its pin on reload."""
+    out = _run(
+        "scenario({ modelRepos: [QWEN], platform: MAC,"
+        " config: { customContextLength: 8192 }, load: SERVED(8192) })"
+    )
+    [load] = [e for e in out["events"] if e["kind"] == "loadModel"]
+    assert load["max_seq_length"] == 8192
+    assert out["store"]["customContextLength"] == 8192
+    assert out["store"]["loadedCustomContextLength"] == 8192
+    assert out["store"]["maxSeqLength"] == 8192
+    # A pre-move record holds the pin in the other field; the write-back moves it.
+    legacy = _run(
+        "scenario({ modelRepos: [QWEN], platform: MAC,"
+        " config: { maxSeqLength: 8192 }, load: SERVED(8192) })"
+    )
+    assert [e for e in legacy["events"] if e["kind"] == "loadModel"][0]["max_seq_length"] == 8192
+    assert legacy["store"]["customContextLength"] == 8192

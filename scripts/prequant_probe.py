@@ -1,19 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Does a *pre-quantized* checkpoint fix the dense-quant load-VRAM spike?
-
-The current fast-transformer path materialises the dense bf16 transformer on the GPU
-and quantises it in place -> ~2x the GGUF load peak. This probe checks the fix: quantise
-once, ``torch.save`` the quantized state dict, then load it onto an empty (meta) model
-with ``load_state_dict(assign=True)`` so the bf16 never touches the GPU.
-
-Modes (run each in its own process so peak VRAM is clean):
-  build     -- load dense bf16, quantize_ fp8, torch.save the state dict + on-disk size.
-  baseline  -- current path: from_pretrained bf16 -> quantize_ on GPU. Report load peak + gen.
-  prequant  -- meta-init -> load_state_dict(saved, assign=True) -> cuda. Report load peak + gen.
-
-Run on one CUDA (Blackwell) GPU. Reference image for LPIPS is the baseline path."""
+"""Tests whether a pre-quantized checkpoint (assign=True onto meta) avoids the bf16 GPU load spike."""
 
 from __future__ import annotations
 
@@ -56,7 +44,6 @@ def _build():
     quantize_(t, _fp8_cfg(), filter_fn = _filt)
     CKPT.parent.mkdir(parents = True, exist_ok = True)
     sd = t.state_dict()
-    # move to cpu for a portable, gpu-free checkpoint
     sd = {k: (v.detach().to("cpu") if hasattr(v, "detach") else v) for k, v in sd.items()}
     torch.save(sd, CKPT)
     sz = CKPT.stat().st_size / 1e9
@@ -106,7 +93,7 @@ def _baseline(steps, seed, res):
     quantize_(t, _fp8_cfg(), filter_fn = _filt)
     load_peak = torch.cuda.max_memory_allocated() / 1e9
     pipe = _make_pipe_from_transformer(t)
-    img, dt = _gen(pipe, steps, seed, res)  # warmup
+    img, dt = _gen(pipe, steps, seed, res)
     img, dt = _gen(pipe, steps, seed, res)
     OUT.mkdir(parents = True, exist_ok = True)
     img.save(OUT / "baseline.png")
@@ -128,7 +115,6 @@ def _prequant(steps, seed, res):
         t = diffusers.ZImageTransformer2DModel.from_config(cfg)
     sd = torch.load(CKPT, weights_only = False, map_location = "cpu")
     missing, unexpected = t.load_state_dict(sd, strict = False, assign = True)
-    # any param/buffer still on meta (e.g. non-persistent buffers) -> materialise on cuda
     leftover = [n for n, p in t.named_parameters() if p.is_meta] + [
         n for n, b in t.named_buffers() if b.is_meta
     ]
@@ -137,7 +123,7 @@ def _prequant(steps, seed, res):
             f"[prequant] {len(leftover)} meta leftovers (non-persistent buffers): {leftover[:4]}",
             flush = True,
         )
-        t = t.to_empty(device = "cuda")  # fallback path; re-loads sd below
+        t = t.to_empty(device = "cuda")
         t.load_state_dict(sd, strict = False, assign = True)
     t = t.to(torch.bfloat16).to("cuda")
     load_peak = torch.cuda.max_memory_allocated() / 1e9
@@ -147,11 +133,10 @@ def _prequant(steps, seed, res):
         flush = True,
     )
     pipe = _make_pipe_from_transformer(t)
-    img, dt = _gen(pipe, steps, seed, res)  # warmup
+    img, dt = _gen(pipe, steps, seed, res)
     img, dt = _gen(pipe, steps, seed, res)
     OUT.mkdir(parents = True, exist_ok = True)
     img.save(OUT / "prequant.png")
-    # LPIPS vs baseline if present
     bpath = OUT / "baseline.png"
     lp = None
     if bpath.exists():

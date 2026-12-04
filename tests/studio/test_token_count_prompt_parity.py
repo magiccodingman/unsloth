@@ -1,18 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""The token recount must price the same system prompt the completion would send.
-
-``createOpenAIStreamAdapter`` appends a Canvas instruction to the outbound system prompt whenever
-the Canvas pill is on -- render_html wording when the model can call the tool, the fenced-HTML
-fallback otherwise. Neither is a tool schema, so the server cannot add it back from the flags
-``buildLocalTokenCountExtras`` sends. Same for reasoning: llama-server layers a request's
-``chat_template_kwargs`` over the load-time ``--chat-template-kwargs``, so a count sending none
-renders the template in whatever mode the model was LOADED in. Either way the count reads low.
-
-The builders, both instruction constants and the shared effort clamp are sliced verbatim out of
-the studio sources and run under ``node`` (see ``_node_harness``).
-"""
+"""Recount must price the Canvas prompt and reasoning kwargs the completion sends, or it reads low."""
 
 from __future__ import annotations
 
@@ -32,25 +21,23 @@ from _node_harness import (
 
 ADAPTER = source_path("studio/frontend/src/features/chat/api/chat-adapter.ts")
 CAPABILITIES = source_path("studio/frontend/src/features/chat/provider-capabilities.ts")
+MODEL_SIZE = source_path("studio/frontend/src/lib/model-size.ts")
+COMPACTION = source_path("studio/frontend/src/features/chat/utils/auto-compaction.ts")
+MODEL_CONFIG = source_path(
+    "studio/frontend/src/features/model-picker/model-config/per-model-config.ts"
+)
+EXTERNAL_PROVIDERS = source_path("studio/frontend/src/features/chat/external-providers.ts")
 
 TEMP = WORKDIR / "temp" / "token_count_prompt_parity"
 
-SOURCES = (ADAPTER, CAPABILITIES)
-
-
-def _canvas_constants() -> str:
-    return slice_between(
-        read(ADAPTER),
-        "export const CANVAS_TOOL_INSTRUCTION =",
-        "export async function buildLocalTokenCountHistory(",
-    )
+SOURCES = (ADAPTER, CAPABILITIES, MODEL_SIZE, COMPACTION, MODEL_CONFIG, EXTERNAL_PROVIDERS)
 
 
 def _prune_helpers() -> str:
     """isAbandonedAssistantTurn + pruneOutboundHistory, which the outbound builder calls."""
     return slice_between(
         read(ADAPTER),
-        "/** Payload the turn carries in its own parts",
+        "function assistantTurnCarriesPayload(",
         "function extractImageBase64(",
     )
 
@@ -59,17 +46,37 @@ def _outbound_builder() -> str:
     return slice_between(
         read(ADAPTER),
         "export async function buildLocalTokenCountHistory(",
-        "/**\n * The reasoning fields a completion would send",
+        "export function buildLocalTokenCountReasoning(",
     )
 
 
 def _extras_builder() -> str:
-    """buildLocalTokenCountExtras, the tool flags the count sends."""
-    return slice_between(
-        read(ADAPTER),
-        "export async function buildLocalTokenCountExtras(",
-        "\n\nasync function resolveUseAdapter(",
-    )
+    """Joined on blank lines, else a slice starting on the previous brace is not seen as a declaration."""
+    parts = [
+        read(COMPACTION),
+        slice_between(
+            read(MODEL_CONFIG),
+            "export function isServedByLlamaCpp(",
+            "export function resumesThought(",
+        ),
+        read(MODEL_SIZE).split("\n", 2)[2],
+        slice_between(
+            read(ADAPTER),
+            "const AUTOINJECT_AUTO_MAX_SIZE_B =",
+            "\n\ntype ThreadRecordReader",
+        ),
+        slice_between(
+            read(ADAPTER),
+            "function resolveAutoInject(",
+            "\ninterface ServerUsage {",
+        ),
+        slice_between(
+            read(ADAPTER),
+            "export async function buildLocalTokenCountExtras(",
+            "\n\nasync function resolveUseAdapter(",
+        ),
+    ]
+    return "\n\n".join(part.strip("\n") for part in parts) + "\n"
 
 
 def _reasoning_builder() -> str:
@@ -77,23 +84,14 @@ def _reasoning_builder() -> str:
     clamp = slice_between(
         read(CAPABILITIES),
         "export function clampReasoningEffortToLevels(",
-        "\n/**",
+        "\nexport const EXTERNAL_MAX_OUTPUT_TOKENS =",
     )
     builder = slice_between(
         read(ADAPTER),
         "export function buildLocalTokenCountReasoning(",
-        "/**\n * The tool flags a completion would send",
+        "export async function buildLocalTokenCountExtras(",
     )
     return clamp + "\n" + builder
-
-
-def _instruction(name: str) -> str:
-    """The JS string literal assigned to ``name``, as Python text."""
-    text = read(ADAPTER)
-    start = text.index(f"export const {name} =")
-    opening = text.index('"', start)
-    closing = text.index('";', opening + 1)
-    return text[opening + 1 : closing]
 
 
 HARNESS = """
@@ -101,6 +99,7 @@ HARNESS = """
 // Fixtures the sliced builder reads through. Everything below the PRELUDE marker is
 // copied verbatim out of studio/frontend/src/features/chat/api/chat-adapter.ts.
 const state: any = {
+  models: [],
   params: { systemPrompt: "", systemVariables: "" },
   artifactsEnabled: false,
   supportsTools: false,
@@ -111,9 +110,30 @@ const state: any = {
   reasoningEffortLevels: ["low", "medium", "high"],
   supportsPreserveThinking: false,
   preserveThinking: false,
+  // The browser panel's agent store (#13372): off by default, as in agent-store.ts. The count
+  // and the request both call browserAgentToolsForTurn(), so parity holds either way.
+  browserAgent: { enabled: false, historyAccess: "ask" },
 };
 
 const useChatRuntimeStore: any = { getState: () => state };
+const useBrowserAgentStore: any = { getState: () => state.browserAgent };
+// The composer's Skills switch (#13687), unset as on a fresh install: skillsForTools() then
+// offers the skill snapshot, the same list the request reads.
+const useSkillsSwitchStore: any = { getState: () => ({ on: null }) };
+// No global system prompt, as on a fresh install; the count and the request both read it.
+const useGlobalSystemPromptStore: any = {
+  getState: () => ({ systemPrompt: "", systemVariables: "" }),
+};
+
+// Browser use off: the count must match a turn that offers no browser tools.
+function browserAgentToolsForTurn(): string[] {
+  return [];
+}
+
+// Computer use off too; the count and the request both call computerUseToolsForTurn().
+function computerUseToolsForTurn(): string[] {
+  return [];
+}
 
 export function seed(patch: any): void {
   Object.assign(state, patch);
@@ -176,12 +196,7 @@ def _estimate(contents: list[str]) -> int:
 
 def _harness_source() -> str:
     return (
-        HARNESS
-        + _canvas_constants()
-        + _prune_helpers()
-        + _outbound_builder()
-        + _reasoning_builder()
-        + _extras_builder()
+        HARNESS + _prune_helpers() + _outbound_builder() + _reasoning_builder() + _extras_builder()
     )
 
 
@@ -212,81 +227,78 @@ def _count_script(seed_patch: str) -> str:
     )
 
 
+@pytest.mark.parametrize("auto_compact", [True, False])
+@pytest.mark.parametrize("supports_tools", [True, False])
+def test_count_carries_the_completion_compaction_policy(auto_compact, supports_tools):
+    out = _run(
+        f"""
+        import {{ buildLocalTokenCountExtras, seed }} from "./harness.ts";
+        seed({{
+          loadedIsGguf: true,
+          autoCompactEnabled: {str(auto_compact).lower()},
+          supportsTools: {str(supports_tools).lower()},
+          params: {{ checkpoint: "local-model", maxTokens: 512 }},
+        }});
+        console.log(JSON.stringify(await buildLocalTokenCountExtras("thread-a")));
+        """
+    )
+    assert out["context_overflow"] == ("truncate_oldest" if auto_compact else "error")
+    assert out["max_tokens"] == 512
+    assert out["thread_id"] == "thread-a"
+
+
 USER_TURN = "draw me a bar chart"
 SYSTEM_PROMPT = "You are a helpful assistant."
 WITH_PROMPT = (
-    '{ artifactsEnabled: true, supportsTools: true, params: { systemPrompt: "'
+    '{ supportsTools: true, params: { systemPrompt: "'
     + SYSTEM_PROMPT
     + '", systemVariables: "" } }'
 )
 
 
 @pytest.mark.parametrize(
-    ("seed_patch", "constant", "prompt"),
+    ("seed_patch", "prompt"),
     [
-        # Canvas on, tool-capable: the request appends the render_html wording to the prompt.
-        pytest.param(WITH_PROMPT, "CANVAS_TOOL_INSTRUCTION", SYSTEM_PROMPT, id = "render_html"),
-        # No tool support: the fenced-HTML fallback, and with no prompt to append to it leads.
-        pytest.param(
-            "{ artifactsEnabled: true, supportsTools: false }",
-            "CANVAS_FALLBACK_INSTRUCTION",
-            "",
-            id = "fenced_html_fallback",
-        ),
-        # The pill is off by default; the count must not invent a prompt.
-        pytest.param("{ artifactsEnabled: false, supportsTools: true }", None, "", id = "canvas_off"),
+        pytest.param(WITH_PROMPT, SYSTEM_PROMPT, id = "own_prompt"),
+        # A chat saved with Canvas on restores without it: nothing is appended.
+        pytest.param("{ artifactsEnabled: true, supportsTools: true }", "", id = "legacy_canvas_on"),
     ],
 )
-def test_the_recount_prices_the_canvas_instruction(seed_patch, constant, prompt):
-    """#7450's bar answers "does this chat still fit", so it must price every part of the next
-    prompt -- including the Canvas instruction, which no tool flag can add back server-side."""
-    instruction = _instruction(constant) if constant else ""
-    expected_system = "\n\n".join(part for part in (prompt, instruction) if part)
+def test_the_recount_prices_only_the_prompt_the_completion_sends(seed_patch, prompt):
+    """#7450's bar answers "does this chat still fit": it prices the user's own system prompt
+    and nothing else now that Canvas is gone."""
     out = _run(_count_script(seed_patch))
-    assert out.get("system") == (expected_system or None)
-    assert out.get("inputTokens") == _estimate(
-        ([expected_system] if expected_system else []) + [USER_TURN]
-    ), "the recount must price the Canvas instruction the completion sends"
+    assert out.get("system") == (prompt or None)
+    assert out.get("inputTokens") == _estimate(([prompt] if prompt else []) + [USER_TURN])
 
 
-def test_the_request_path_sends_the_same_constants():
-    """The adapter and the recount must read one source of truth, or the count drifts on edit."""
+def test_no_canvas_instruction_is_left_in_the_request_path():
     src = read(ADAPTER)
-    assert "? CANVAS_TOOL_INSTRUCTION\n          : CANVAS_FALLBACK_INSTRUCTION" in src, (
-        "createOpenAIStreamAdapter must build artifactInstruction from the shared "
-        "constants the token recount prices"
-    )
-    for name in ("CANVAS_TOOL_INSTRUCTION", "CANVAS_FALLBACK_INSTRUCTION"):
-        assert src.count(f"export const {name} =") == 1
-        assert src.count(name) == 3, f"{name} must have exactly one declaration and two uses"
+    for name in ("CANVAS_TOOL_INSTRUCTION", "CANVAS_FALLBACK_INSTRUCTION", "render_html"):
+        assert name not in src, f"{name} is still sent or priced"
 
 
 @pytest.mark.parametrize(
     ("seed_patch", "expected"),
     [
-        # No reasoning support: send nothing, and llama-server keeps its own defaults.
         pytest.param("{ supportsReasoning: false }", {}, id = "no_reasoning_support"),
-        # Qwen3-style gate off: the template prefills an empty thinking block for this flag.
         pytest.param(
             '{ supportsReasoning: true, reasoningStyle: "enable_thinking", reasoningEnabled: false }',
             {"enable_thinking": False},
             id = "thinking_turned_off",
         ),
-        # gpt-oss-style: the effort level is rendered into the prompt.
         pytest.param(
             '{ supportsReasoning: true, reasoningStyle: "reasoning_effort", reasoningEnabled: true,'
             ' reasoningEffort: "low" }',
             {"reasoning_effort": "low"},
             id = "effort_level",
         ),
-        # GLM-style: gate plus a level, clamped to this template's levels as the request build is.
         pytest.param(
             '{ supportsReasoning: true, reasoningStyle: "enable_thinking_effort",'
             ' reasoningEnabled: true, reasoningEffort: "high", reasoningEffortLevels: ["max"] }',
             {"enable_thinking": True, "reasoning_effort": "max"},
             id = "effort_clamped_to_the_template_levels",
         ),
-        # Independent of the gate: decides whether past <think> blocks stay in the prompt.
         pytest.param(
             "{ supportsPreserveThinking: true, preserveThinking: true }",
             {"preserve_thinking": True},
@@ -358,3 +370,72 @@ def test_the_rag_scope_a_count_sends_is_never_empty(thread_id, expected_thread_i
         "keys"
     ), "an empty rag_scope is falsy server-side and drops the tool and the nudge"
     assert (out.get("scope") or {}).get("thread_id") == expected_thread_id
+
+
+def test_the_count_sends_every_setting_that_changes_the_rendered_prompt():
+    """The backend prices the tool loop the settings describe: its gate, its call budget,
+    and whether it retrieves. Omitting one priced the server's defaults."""
+    settings = RAG_ON.rstrip(" }") + ', permissionMode: "ask", maxToolCallsPerMessage: 0 }'
+    out = _run(
+        textwrap.dedent(
+            f"""
+            // @ts-nocheck
+            import {{ buildLocalTokenCountExtras, seed }} from "./harness.ts";
+            seed({settings});
+            const on = await buildLocalTokenCountExtras("thread-a");
+            seed({{ residentCheckpoint: "org/Model-70B" }});
+            const large = await buildLocalTokenCountExtras("thread-a");
+            seed({{ ragAutoInject: "off", residentCheckpoint: "org/Model-4B" }});
+            const injectOff = await buildLocalTokenCountExtras("thread-a");
+            seed({{ supportsTools: false }});
+            const off = await buildLocalTokenCountExtras("thread-a");
+            console.log(JSON.stringify({{ on, large, injectOff, off }}));
+            """
+        )
+    )
+    on, off = out["on"], out["off"]
+    assert on.get("permission_mode") == "ask", "the gate that holds the loop's retrieval"
+    assert on.get("max_tool_calls_per_message") == 0, "Off suppresses the loop entirely"
+    assert (on.get("rag_scope") or {}).get("autoinject") is True
+    assert (out["large"].get("rag_scope") or {}).get("autoinject") is False
+    off_scope = out["injectOff"].get("rag_scope") or {}
+    assert (off_scope.get("autoinject"), off_scope.get("whole_doc")) == (False, False)
+    # An omitted flag would let `unsloth studio run --enable-tools` decide the count.
+    assert off.get("enable_tools") is False
+    assert "max_tool_calls_per_message" not in off
+
+
+# The archive tool is gated on the thread id alone, so it must be priced with RAG off.
+TOOLS_ON_RAG_OFF = (
+    "{ supportsTools: true, toolsEnabled: true, codeToolsEnabled: false, "
+    "artifactsEnabled: false, mcpEnabledForChat: false, ragEnabled: false, "
+    'ragSource: { type: "thread" }, ragMode: "hybrid", ragTopK: 5, '
+    "autoHealToolCalls: true }"
+)
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "expected"),
+    [("undefined", None), ('"thread-a"', "thread-a")],
+    ids = ["unpersisted_new_chat", "persisted_thread"],
+)
+def test_the_count_sends_the_thread_id_at_top_level_even_with_rag_off(thread_id, expected):
+    """Thread id is read from top level, not the RAG scope, or archived threads are under-counted."""
+    out = _run(
+        textwrap.dedent(
+            f"""
+            // @ts-nocheck
+            import {{ buildLocalTokenCountExtras, seed }} from "./harness.ts";
+            seed({TOOLS_ON_RAG_OFF});
+            const extras = await buildLocalTokenCountExtras({thread_id});
+            console.log(JSON.stringify({{
+              threadId: extras.thread_id ?? null,
+              ragScope: extras.rag_scope ?? null,
+            }}));
+            """
+        )
+    )
+    assert out.get("ragScope") is None, "RAG is off, so there is no scope to hide the id in"
+    assert (
+        out.get("threadId") == expected
+    ), "the archive tool and its nudge are gated on the top-level thread id"

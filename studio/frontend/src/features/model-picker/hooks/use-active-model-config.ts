@@ -2,10 +2,16 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { isExternalModelId, useChatRuntimeStore } from "@/features/chat";
-import { useMemo } from "react";
 import { usePlatformStore } from "@/config/env";
-import type { PerModelConfig } from "../model-config/per-model-config";
-import { isServedByMlx } from "../model-config/per-model-config";
+import { isManagedEngineId } from "@/lib/managed-engine";
+import { isNpuModelId } from "@/features/npu";
+import { looksLikeLocalPath } from "@/lib/local-path";
+import { useMemo } from "react";
+import {
+  type PerModelConfig,
+  isServedByLlamaCpp,
+  residentIsServedByMlx,
+} from "../model-config/per-model-config";
 
 export interface ActiveModelConfigState {
   checkpoint: string | null;
@@ -15,17 +21,52 @@ export interface ActiveModelConfigState {
 
 export function useActiveModelConfig(): ActiveModelConfigState {
   const checkpoint = useChatRuntimeStore((s) => s.params.checkpoint) || null;
-  const deviceType = usePlatformStore((s) => s.deviceType);
-  const chatOnlyReason = usePlatformStore((s) => s.chatOnlyReason);
   const maxSeqLength = useChatRuntimeStore((s) => s.params.maxSeqLength);
+  const engine = useChatRuntimeStore((s) => s.params.engine ?? "auto");
+  const engineParallelism = useChatRuntimeStore((s) => s.params.engineParallelism ?? "tensor");
+  const enginePrecision = useChatRuntimeStore((s) => s.params.enginePrecision ?? "auto");
+  const engineKvCacheDtype = useChatRuntimeStore(
+    (s) => s.params.engineKvCacheDtype ?? "auto",
+  );
+  const engineSeed = useChatRuntimeStore((s) => s.params.engineSeed ?? null);
+  const engineGpuMemoryUtilization = useChatRuntimeStore(
+    (s) => s.params.engineGpuMemoryUtilization ?? null,
+  );
+  const loadIn4bit = useChatRuntimeStore((s) => s.params.loadIn4bit !== false);
   const activeGgufVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
-  const ggufContextLength = useChatRuntimeStore((s) => s.ggufContextLength);
+  const activeLoadId = useChatRuntimeStore((s) => s.activeLoadId);
+  const loadedIsGguf = useChatRuntimeStore((s) => s.loadedIsGguf);
+  const loadedIsMlx = useChatRuntimeStore((s) => s.loadedIsMlx);
+  const activeNativePathToken = useChatRuntimeStore(
+    (s) => s.activeNativePathToken,
+  );
   const customContextLength = useChatRuntimeStore((s) => s.customContextLength);
   const kvCacheDtype = useChatRuntimeStore((s) => s.kvCacheDtype);
-  const mlxKvBits = useChatRuntimeStore((s) => s.mlxKvBits);
+  const mlxKvQuant = useChatRuntimeStore((s) => s.mlxKvQuant);
+  const mlxInt8Prefill = useChatRuntimeStore((s) => s.mlxInt8Prefill);
+  const mlxAnePrefill = useChatRuntimeStore((s) => s.mlxAnePrefill);
+  const mlxFastVerify = useChatRuntimeStore((s) => s.mlxFastVerify);
+  const mlxPreserveDtype = useChatRuntimeStore((s) => s.mlxPreserveDtype);
+  const mlxPleOffload = useChatRuntimeStore((s) => s.mlxPleOffload);
+  const mlxExpertOffload = useChatRuntimeStore((s) => s.mlxExpertOffload);
+  const npuPowerMode = useChatRuntimeStore((s) => s.npuPowerMode);
+  const npuPrefillChunkLen = useChatRuntimeStore((s) => s.npuPrefillChunkLen);
+  const npuImgPreResize = useChatRuntimeStore((s) => s.npuImgPreResize);
   const speculativeType = useChatRuntimeStore((s) => s.speculativeType);
   const specDraftNMax = useChatRuntimeStore((s) => s.specDraftNMax);
   const nParallel = useChatRuntimeStore((s) => s.nParallel);
+  // preserve inherited launch intent until the corresponding control changes.
+  const reasoningBudget = useChatRuntimeStore((s) =>
+    s.reasoningBudget === s.loadedReasoningBudget
+      ? (s.loadedReasoningBudgetRequested ?? s.reasoningBudget)
+      : s.reasoningBudget,
+  );
+  const reasoningBudgetMessage = useChatRuntimeStore(
+    (s) =>
+      s.reasoningBudgetMessage === s.loadedReasoningBudgetMessage
+        ? (s.loadedReasoningBudgetMessageRequested ?? s.reasoningBudgetMessage)
+        : s.reasoningBudgetMessage,
+  );
   const nBatch = useChatRuntimeStore((s) => s.nBatch);
   const nUbatch = useChatRuntimeStore((s) => s.nUbatch);
   const specDraftCacheDtype = useChatRuntimeStore(
@@ -36,8 +77,12 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const cacheRam = useChatRuntimeStore((s) => s.cacheRam);
   const tensorParallel = useChatRuntimeStore((s) => s.tensorParallel);
   const disableVision = useChatRuntimeStore((s) => s.disableVision);
+  const engramPrecision = useChatRuntimeStore((s) => s.engramPrecision);
   const chatTemplateOverride = useChatRuntimeStore(
     (s) => s.chatTemplateOverride,
+  );
+  const loadedLlamaExtraArgs = useChatRuntimeStore(
+    (s) => s.loadedLlamaExtraArgs,
   );
   const gpuMemoryMode = useChatRuntimeStore((s) => s.gpuMemoryMode);
   const gpuLayers = useChatRuntimeStore((s) => s.gpuLayers);
@@ -46,30 +91,62 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const selectedGpuIndexKind = useChatRuntimeStore(
     (s) => s.selectedGpuIndexKind,
   );
+  const splitRatio = useChatRuntimeStore((s) => s.splitRatio);
 
-  const isGguf =
-    activeGgufVariant != null ||
-    ggufContextLength != null ||
-    (checkpoint?.toLowerCase().endsWith(".gguf") ?? false);
+  const isGguf = isServedByLlamaCpp({
+    loadedIsGguf,
+    activeGgufVariant,
+    activeNativePathToken,
+    checkpoint,
+  });
+  const deviceType = usePlatformStore((s) => s.deviceType);
+  const chatOnlyReason = usePlatformStore((s) => s.chatOnlyReason);
+  const mlxInference = usePlatformStore((s) => s.mlxInference);
+  const isMlx = residentIsServedByMlx(
+    isGguf,
+    deviceType,
+    chatOnlyReason,
+    loadedIsMlx,
+    mlxInference,
+  );
 
-  // Off-backend this stays null, or the model compares unequal to its own defaults
-  // over a field it cannot show.
-  const effectiveMlxKvBits = isServedByMlx(isGguf, deviceType, chatOnlyReason)
-    ? (mlxKvBits ?? null)
-    : null;
+  // Null off MLX, or the model compares unequal to its own defaults.
+  const effectiveMlxKvQuant = isMlx ? (mlxKvQuant ?? null) : null;
+  const effectiveMlxInt8Prefill = isMlx && mlxInt8Prefill;
+  const effectiveMlxAnePrefill = isMlx && mlxAnePrefill;
+  const effectiveMlxFastVerify = isMlx && mlxFastVerify;
+  const effectiveMlxPleOffload = isMlx ? (mlxPleOffload ?? null) : null;
+  const effectiveMlxExpertOffload = isMlx ? (mlxExpertOffload ?? null) : null;
 
   const config = useMemo<PerModelConfig | null>(() => {
     if (!checkpoint || isExternalModelId(checkpoint)) {
       return null;
     }
     const base: PerModelConfig = {
+      engine,
+      enginePrecision,
+      engineParallelism,
       customContextLength: customContextLength ?? null,
-      maxSeqLength: isGguf ? null : maxSeqLength,
+      // Self-sizing backends carry no pin: this is the resolved length, not the user's choice.
+      maxSeqLength: isGguf || isMlx || isNpuModelId(checkpoint) ? null : maxSeqLength,
       kvCacheDtype: kvCacheDtype ?? null,
-      mlxKvBits: effectiveMlxKvBits,
-      speculativeType: speculativeType ?? "auto",
+      mlxKvQuant: effectiveMlxKvQuant,
+      mlxInt8Prefill: effectiveMlxInt8Prefill,
+      mlxAnePrefill: effectiveMlxAnePrefill,
+      mlxFastVerify: effectiveMlxFastVerify,
+      mlxPreserveDtype: isMlx && mlxPreserveDtype === true,
+      mlxPleOffload: effectiveMlxPleOffload,
+      mlxExpertOffload: effectiveMlxExpertOffload,
+      // The store keeps the last NPU load's values after a GPU model loads.
+      npuPowerMode: isNpuModelId(checkpoint) ? npuPowerMode : null,
+      npuPrefillChunkLen: isNpuModelId(checkpoint) ? npuPrefillChunkLen : null,
+      npuImgPreResize: isNpuModelId(checkpoint) ? npuImgPreResize : null,
+      // FastFlowLM has no speculative decoding; "auto" here reads as an edit right after an NPU load.
+      speculativeType: isNpuModelId(checkpoint) ? null : (speculativeType ?? "auto"),
       specDraftNMax: specDraftNMax ?? null,
       nParallel: nParallel ?? null,
+      reasoningBudget: isGguf || isMlx ? reasoningBudget : -1,
+      reasoningBudgetMessage: isGguf || isMlx ? reasoningBudgetMessage : "",
       nBatch: nBatch ?? null,
       nUbatch: nUbatch ?? null,
       specDraftCacheDtype: specDraftCacheDtype ?? null,
@@ -78,10 +155,23 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       cacheRam: cacheRam ?? null,
       tensorParallel: tensorParallel ?? false,
       disableVision: disableVision ?? false,
+      engramPrecision: isGguf ? (engramPrecision ?? null) : null,
       chatTemplateOverride: chatTemplateOverride ?? null,
+      ...(!isGguf && (!isMlx || looksLikeLocalPath(activeLoadId || checkpoint))
+        ? { loadIn4bit }
+        : {}),
     };
     if (!isGguf) {
-      return base;
+      return isManagedEngineId(engine)
+        ? {
+            ...base,
+            engineKvCacheDtype,
+            engineSeed,
+            engineGpuMemoryUtilization,
+            selectedGpuIds,
+            selectedGpuIndexKind,
+          }
+        : base;
     }
     return {
       ...base,
@@ -90,17 +180,42 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       nCpuMoe,
       selectedGpuIds,
       selectedGpuIndexKind,
+      tensorSplit: splitRatio,
+      // Undefined until the runtime reports a list, so the editor can hydrate the stored row.
+      ...(loadedLlamaExtraArgs != null
+        ? { llamaExtraArgs: [...loadedLlamaExtraArgs] }
+        : {}),
     };
   }, [
     checkpoint,
+    activeLoadId,
     isGguf,
+    isMlx,
     maxSeqLength,
+    engine,
+    enginePrecision,
+    engineParallelism,
+    engineKvCacheDtype,
+    engineSeed,
+    engineGpuMemoryUtilization,
+    loadIn4bit,
     customContextLength,
     kvCacheDtype,
-    effectiveMlxKvBits,
+    effectiveMlxKvQuant,
+    effectiveMlxInt8Prefill,
+    effectiveMlxAnePrefill,
+    effectiveMlxFastVerify,
+    mlxPreserveDtype,
+    effectiveMlxPleOffload,
+    effectiveMlxExpertOffload,
+    npuPowerMode,
+    npuPrefillChunkLen,
+    npuImgPreResize,
     speculativeType,
     specDraftNMax,
     nParallel,
+    reasoningBudget,
+    reasoningBudgetMessage,
     nBatch,
     nUbatch,
     specDraftCacheDtype,
@@ -109,12 +224,15 @@ export function useActiveModelConfig(): ActiveModelConfigState {
     cacheRam,
     tensorParallel,
     disableVision,
+    engramPrecision,
     chatTemplateOverride,
+    loadedLlamaExtraArgs,
     gpuMemoryMode,
     gpuLayers,
     nCpuMoe,
     selectedGpuIds,
     selectedGpuIndexKind,
+    splitRatio,
   ]);
 
   return { checkpoint, isGguf, config };

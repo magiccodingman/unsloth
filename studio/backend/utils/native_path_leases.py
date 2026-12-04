@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Verification for Tauri native path signed grants.
-
-Rust signs compact ``base64url(payload_json).base64url(hmac)`` grants. The
-frontend can see and forward the grant, but cannot change it without breaking
-the HMAC. The backend verifies the original payload segment bytes, then
-re-stats the path before any native read.
-"""
+"""Verifies Tauri native path grants: HMAC over the original payload bytes, then re-stats the path."""
 
 from __future__ import annotations
 
@@ -24,10 +18,13 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping
 
 LEASE_SECRET_ENV = "UNSLOTH_STUDIO_NATIVE_PATH_LEASE_SECRET"
+# Spelled out, not imported from utils/worker_stderr.py, to keep this module's import graph stdlib only.
+STDERR_MIRROR_KWARG = "unsloth_stderr_mirror_path"
 _MAX_NATIVE_PATH_REDACTIONS = 100
 _MAX_NATIVE_PATH_LABELS = 10_000
 _MIN_LEASE_SECRET_BYTES = 32
@@ -56,13 +53,7 @@ def native_gguf_companion_parent_allowed(
     allowed_subdirs: Collection[str] = (),
     mtp_search_root: str | Path | None = None,
 ) -> bool:
-    """Check whether a GGUF companion is in an allowed directory.
-
-    ``allowed_subdirs`` names the companion directories (``mtp``, ``dspark``)
-    this caller may reach into, beside the weight's own. A collection rather
-    than one flag per kind: each caller admits exactly the kind it is
-    resolving, so an MTP load never accepts a sidecar out of ``dspark/``.
-    """
+    """Accepts a companion beside the weight or in one of allowed_subdirs, so each kind stays separate."""
     companion_parent = Path(companion_path).resolve(strict = True).parent
     gguf_parent = Path(gguf_path).resolve(strict = True).parent
     if companion_parent == gguf_parent:
@@ -119,11 +110,17 @@ def run_without_native_path_secret(
 ) -> Any:
     """Run a multiprocessing child target without the native path lease secret."""
 
-    # Runs in the spawned child: bind it to the parent's death (Linux), since
-    # multiprocessing children cannot be given a preexec_fn by the parent. Shared
-    # entrypoint for the inference/export/training/data-recipe workers.
-    # Two try blocks, not one: allow_child_processes is the newer name, so on an
-    # older process_lifetime.py a combined import would lose the binding as well.
+    # Pop first, so a child dying before its entrypoint is explainable.
+    _stderr_mirror_path = kwargs.pop(STDERR_MIRROR_KWARG, None)
+    if _stderr_mirror_path:
+        try:
+            from utils.worker_stderr import install_worker_stderr_mirror
+            install_worker_stderr_mirror(_stderr_mirror_path)
+        except Exception:
+            pass
+
+    # Bind the child to parent death (no preexec_fn here). Two try blocks: allow_child_processes
+    # is newer, and a combined import would lose the binding on old versions.
     try:
         from utils.process_lifetime import bind_current_process_to_parent_lifetime
         bind_current_process_to_parent_lifetime()
@@ -144,6 +141,15 @@ def run_without_native_path_secret(
         function_name, environment, *args = args
         for key, value in environment.items():
             os.environ[key] = value
+
+    # Before transformers is imported: a late sentencepiece sentinel breaks tokenizer loads.
+    try:
+        from utils.sentencepiece_guard import disable_sentencepiece_on_windows
+        disable_sentencepiece_on_windows()
+    except Exception:
+        pass
+
+    if isinstance(target, str):
         target = getattr(importlib.import_module(target), function_name)
     return target(*args, **kwargs)
 
@@ -172,7 +178,10 @@ def verify_native_path_lease(
     expected_kind: str | None = None,
     expected_path_type: str | None = None,
     allowed_suffixes: Iterable[str] | None = None,
+    consume: bool = True,
 ) -> NativePathGrant:
+    """Check a grant and use it up. ``consume = False`` only checks it, for a caller that verifies
+    a whole batch before reading any of it, and verifies each again (consuming) when it reads."""
     if not lease:
         raise NativePathLeaseError("Native path grant is required.")
 
@@ -231,9 +240,18 @@ def verify_native_path_lease(
     current_identity = _validate_current_stat(grant, identity_options)
     if current_identity is not None:
         grant = replace(grant, device_id = current_identity[0], file_id = current_identity[1])
-    _consume_nonce(str(payload["nonce"]), grant.expires_at_ms)
+    if consume:
+        _consume_nonce(str(payload["nonce"]), grant.expires_at_ms)
     _remember_native_path_for_redaction(str(resolved), grant.display_label)
     return grant
+
+
+def release_native_path_lease(lease: str) -> None:
+    """Makes a consumed grant usable again once the caller undid what it read, so a failed batch's
+    retry is not a replay; only for a self-verified lease; expiry is unchanged."""
+    payload = _decode_payload(_split_lease(lease)[0])
+    with _REPLAY_LOCK:
+        _USED_NONCES.pop(str(payload.get("nonce")), None)
 
 
 def display_label_for_native_path(value: str | None) -> str | None:
@@ -250,12 +268,22 @@ def is_registered_native_path_label(path_value: str | None, label: str | None) -
         return _NATIVE_PATH_LABELS.get(path_value) == label
 
 
+@lru_cache(maxsize = _MAX_NATIVE_PATH_REDACTIONS)
+def _native_path_log_spellings(path: str) -> tuple[str, ...]:
+    forward = path.replace("\\", "/")
+    spellings = {path, forward, path.replace("/", "\\")}
+    if len(forward) >= 3 and forward[0].isalpha() and forward[1:3] == ":/":
+        # Unsloth's private WSL guest mounts Windows drives under /mnt.
+        spellings.add(f"/mnt/{forward[0].lower()}/{forward[3:]}")
+    return tuple(spellings)
+
+
 def redact_native_paths(value: str) -> str:
     with _REDACTION_LOCK:
         paths = sorted(_NATIVE_PATH_REDACTIONS, key = len, reverse = True)
     redacted = value
     for path in paths:
-        for variant in {path, path.replace("/", "\\"), path.replace("\\", "/")}:
+        for variant in _native_path_log_spellings(path):
             if variant:
                 redacted = redacted.replace(variant, "<native_path>")
     return redacted

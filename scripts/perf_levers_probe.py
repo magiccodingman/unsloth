@@ -1,18 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Measure the next-phase diffusion levers on the real model, vs today's compiled baseline.
-
-Variants (Z-Image dense bf16, regional compile = the shipped "default" speed profile):
-  baseline            -- channels_last + compile_repeated_blocks (reference image)
-  inductor_flags      -- + the lossless inductor autotune flags (conv_1x1_as_mm,
-                         coordinate_descent_tuning(+all_dirs), epilogue_fusion=False)
-  attn_cudnn          -- + set_attention_backend("_native_cudnn") (exact)
-  attn_flash4         -- + set_attention_backend("flash_4_hub")   (exact, SM100)
-  attn_sage           -- + set_attention_backend("sage")          (INT8 QK, quantized)
-  fbcache             -- + First-Block-Cache (threshold 0.12)      (few-step headroom test)
-
-Reports median latency, vs-baseline speedup, peak VRAM, and LPIPS vs baseline. One CUDA GPU."""
+"""Benchmarks inductor flags, attention backends and FBCache against the compiled Z-Image baseline."""
 
 from __future__ import annotations
 
@@ -142,14 +131,14 @@ def run(
         except Exception as exc:  # noqa: BLE001
             note = f"attn({attn})={type(exc).__name__}:{str(exc)[:60]}"
             print(f"    [{tag}] {note}", flush = True)
-            del pipe  # free the resident pipe so a skipped variant doesn't leak VRAM
+            del pipe
             torch.cuda.empty_cache()
             return None
     else:
         # set_attention_backend is process-wide and fresh processors inherit it, so force native for no-attn variants.
         try:
             pipe.transformer.set_attention_backend("native")
-        except Exception as exc:  # noqa: BLE001 — best-effort isolation
+        except Exception as exc:  # noqa: BLE001 - best-effort isolation
             print(
                 f"    [{tag}] attn(native-reset)={type(exc).__name__}:{str(exc)[:60]}", flush = True
             )
@@ -167,7 +156,7 @@ def run(
     except Exception as exc:  # noqa: BLE001
         print(f"    [{tag}] compile={type(exc).__name__}:{str(exc)[:60]}", flush = True)
     try:
-        _gen(pipe, steps, seed, res)  # warmup / compile
+        _gen(pipe, steps, seed, res)
     except Exception as exc:  # noqa: BLE001
         import traceback
 

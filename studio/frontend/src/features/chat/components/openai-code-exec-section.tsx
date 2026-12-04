@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-/**
- * Settings-sheet section for OpenAI shell-tool container management. Renders
- * only when the active provider is OpenAI cloud (api.openai.com) and the model
- * is gpt-5.5 / gpt-5.5-pro (the only families wired to the shell tool today).
- *
- * Controls:
- *   1. Default container idle-timeout (minutes). Persisted on the provider
- *      record; pre-fills the create dialog and feeds the chat-adapter's
- *      lazy-create path on a thread's first turn.
- *   2. Container picker for the active thread (an existing OpenAI container or
- *      auto-create per thread).
- *   3. Create-new-container inline form, with per-row refresh + delete.
- *
- * Persistence: TTL -> ExternalProviderConfig.openaiContainerTtlMinutes;
- * active container -> ThreadRecord.openaiCodeExecContainerId. No global stores;
- * the list is fetched on open / refresh and held in component state.
- */
+/** OpenAI shell-tool container management (OpenAI cloud, gpt-5.5 models only). */
 
 "use client";
 
@@ -35,7 +19,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { TrashIcon, RefreshCwIcon, PlusIcon } from "lucide-react";
+import { TrashIcon } from "@/lib/hugeicons-derived";
+import { HugeiconsIcon } from "@hugeicons/react";
 import {
   createOpenAIContainer,
   deleteOpenAIContainer,
@@ -51,26 +36,22 @@ import {
   listStoredChatThreads,
   updateStoredChatThread,
 } from "../utils/chat-history-storage";
+import { RefreshGlyph } from "@/lib/refresh-icon";
+import { PlusSignIcon } from "@hugeicons/core-free-icons";
 
 const DEFAULT_TTL_MINUTES = 20;
 const TTL_MIN = 1;
 const TTL_MAX = 20; // OpenAI hard cap on expires_after.minutes
-// Re-fetch cadence while the section is mounted. OpenAI's TTL flips at minute
-// granularity, so 30s drops an expired container's ACTIVE pill within half a
-// minute without hammering /v1/containers.
+// OpenAI TTL flips at minute granularity, so 30s is enough.
 const REFRESH_POLL_MS = 30_000;
 
 function shortContainerId(id: string): string {
-  // Mid-truncate keeps the "cntr_" prefix readable and still surfaces the
-  // tail digits users sometimes copy off OpenAI's dashboard.
   if (id.length <= 18) return id;
   return `${id.slice(0, 12)}…${id.slice(-4)}`;
 }
 
 function isContainerRunning(c: OpenAIContainerSummary): boolean {
-  // OpenAI reports `status: "running"` while idle TTL is valid and "expired"
-  // afterward. Treat a missing status as running so older payloads without the
-  // field don't false-positive.
+  // A missing status counts as running so older payloads do not false-positive.
   return c.status == null || c.status === "running";
 }
 
@@ -94,27 +75,16 @@ export function OpenAICodeExecSection({
   const [creating, setCreating] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createName, setCreateName] = useState("");
-  // Ids deleted this session. A tombstoned id stays hidden for the page's
-  // lifetime: OpenAI's /containers list can keep returning a freshly-deleted
-  // id for an undocumented, variable time, and auto-reshowing it confuses more
-  // than it helps. A page refresh resets the tombstone.
+  // Deleted ids stay hidden for the page lifetime because OpenAI list lags; a refresh resets them.
   const [tombstones, setTombstones] = useState<Set<string>>(() => new Set());
-  // Ids optimistically inserted after a create but not yet confirmed by a
-  // /v1/containers list. That endpoint is eventually consistent (a new
-  // container can be absent for several seconds), so we render the row at once
-  // with a "Creating" pill and drop it once a refresh sees the id.
+  // Optimistic inserts not yet seen by the eventually consistent list endpoint.
   const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
-  // Ref mirror so `refresh()` reads the current pending set without re-binding
-  // when it changes (the callback is a useEffect dep).
+  // Ref mirror so refresh() does not re-bind when pending changes (it is an effect dep).
   const pendingIdsRef = useRef<Set<string>>(pendingIds);
   useEffect(() => {
     pendingIdsRef.current = pendingIds;
   }, [pendingIds]);
-  // One-shot follow-up refresh after a create, for when the server list lags
-  // the create response by a few seconds. Tracked so we clear it on unmount.
   const pendingRetryRef = useRef<number | null>(null);
-  // Target row for the delete-confirmation dialog. Held in state (not
-  // window.confirm) so the dialog sits inside the settings sheet.
   const [pendingDelete, setPendingDelete] =
     useState<OpenAIContainerSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -148,16 +118,11 @@ export function OpenAICodeExecSection({
     };
   }, [activeThreadId]);
 
-  // Hide just-deleted containers even if OpenAI's list still returns them.
-  // Single chokepoint: every downstream view (sorted picker, auto-bind
-  // candidate, all-containers list) derives from visibleContainers.
   const visibleContainers = useMemo(() => {
     if (tombstones.size === 0) return containers;
     return containers.filter((c) => !tombstones.has(c.id));
   }, [containers, tombstones]);
 
-  // Newest-first by lastActiveAt so the dropdown default (auto-bind target)
-  // shows up first.
   const sortedContainers = useMemo(
     () =>
       [...visibleContainers].sort(
@@ -166,18 +131,12 @@ export function OpenAICodeExecSection({
     [visibleContainers],
   );
 
-  // First running container by lastActiveAt: the auto-bind target and what we
-  // surface visually before Dexie catches up.
   const firstRunningContainer = useMemo(
     () => sortedContainers.find(isContainerRunning) ?? null,
     [sortedContainers],
   );
 
-  // What the picker treats as "active" now. Decoupled from `activeContainerId`
-  // (Dexie state) so the user sees the most-recent running container while the
-  // auto-bind effect's async write propagates. If the Dexie-bound container
-  // expired, fall back to the first running candidate; the stale-bind sweeper
-  // clears Dexie shortly after.
+  // Decoupled from Dexie state so the auto-bind write can propagate; expired falls back.
   const boundContainer = useMemo(
     () => sortedContainers.find((c) => c.id === activeContainerId) ?? null,
     [sortedContainers, activeContainerId],
@@ -199,8 +158,6 @@ export function OpenAICodeExecSection({
       });
       const serverIds = new Set(list.map((c) => c.id));
       setContainers((prev) => {
-        // Preserve optimistic inserts the server hasn't acknowledged yet so
-        // they don't disappear on the reconciling refresh.
         const orphans = prev.filter(
           (c) => !serverIds.has(c.id) && pendingIdsRef.current.has(c.id),
         );
@@ -224,9 +181,6 @@ export function OpenAICodeExecSection({
     }
   }, [apiKey, hasCredential, provider.baseUrl, provider.id]);
 
-  // Fetch on mount (or provider change), then poll on a low cadence so an
-  // expired container's ACTIVE pill clears without a manual refresh. Also
-  // re-fetch when the tab regains visibility (sheet left open while idle).
   useEffect(() => {
     void refresh();
     const interval = window.setInterval(() => {
@@ -250,17 +204,7 @@ export function OpenAICodeExecSection({
     };
   }, [refresh]);
 
-  // Auto-bind the active thread to the most-recently-active container when the
-  // thread has none and at least one container exists on the account. Sorting
-  // by `lastActiveAt` matches what feels "most recent" to the user.
-  //
-  // `ensureThreadRecord` eagerly materializes the thread row so the bind lands
-  // before the first message. This creates nothing at OpenAI (only a local
-  // ThreadRecord), so a fresh OpenAI container is still not created until first
-  // send.
-  //
-  // If no containers exist yet, this short-circuits: the picker shows an
-  // empty-state hint and the chat-adapter mints the first container on send.
+  // Auto-bind an unbound thread to the newest container; nothing is created at OpenAI here.
   useEffect(() => {
     if (
       !activeThreadId ||
@@ -300,12 +244,6 @@ export function OpenAICodeExecSection({
 
   const onPick = async (value: string) => {
     if (!activeThreadId || !value) return;
-    // value is always a container id now; "Auto-create per thread" was removed
-    // in favour of defaulting to the most-recently-active container. The
-    // chat-adapter still handles the no-containers case (lazy-create on send).
-    //
-    // ensureThreadRecord eagerly materializes the thread row (modelType "base":
-    // settings sheet is single-thread only) so the update lands before send.
     try {
       await ensureThreadRecord({ threadId: activeThreadId, modelType: "base" });
       const updated = await updateStoredChatThread(activeThreadId, {
@@ -328,9 +266,6 @@ export function OpenAICodeExecSection({
       toast.error("Container name is required");
       return;
     }
-    // TTL inherits from the section-level "Idle timeout" control (no
-    // per-container override). Read at submit time so a last-second TTL change
-    // applies.
     const ttlMinutes =
       provider.openaiContainerTtlMinutes ?? DEFAULT_TTL_MINUTES;
     setCreating(true);
@@ -342,9 +277,6 @@ export function OpenAICodeExecSection({
       toast.success(`Created container ${name}`);
       setCreateName("");
       setCreateOpen(false);
-      // Optimistic insert + "Creating" pill. The /v1/containers list is
-      // eventually consistent and can omit the new container for seconds;
-      // without this the row only appears on the next poll or manual refresh.
       setContainers((prev) =>
         prev.some((c) => c.id === created.id) ? prev : [created, ...prev],
       );
@@ -354,8 +286,6 @@ export function OpenAICodeExecSection({
         next.add(created.id);
         return next;
       });
-      // Follow-up refresh ~5s later to reconcile the optimistic row once
-      // /v1/containers catches up. One shot; the poll covers a longer tail.
       if (pendingRetryRef.current != null) {
         window.clearTimeout(pendingRetryRef.current);
       }
@@ -363,8 +293,6 @@ export function OpenAICodeExecSection({
         pendingRetryRef.current = null;
         void refresh();
       }, 5000);
-      // Auto-bind the new container to the active thread. ensureThreadRecord
-      // first so the bind lands even if no message has been sent yet.
       if (activeThreadId) {
         try {
           await ensureThreadRecord({
@@ -384,8 +312,7 @@ export function OpenAICodeExecSection({
       );
     } finally {
       setCreating(false);
-      // Refresh even on failure: the request may have partially succeeded
-      // (container created, response lost); a re-fetch keeps the picker in sync.
+      // Refresh even on failure: the create may have succeeded with the response lost.
       await refresh();
     }
   };
@@ -399,15 +326,12 @@ export function OpenAICodeExecSection({
         { providerId: provider.id, apiKey, baseUrl: provider.baseUrl || null },
         id,
       );
-      // Tombstone the id so the picker hides it at once even if OpenAI's list
-      // keeps returning it for a while.
       setTombstones((prev) => {
         if (prev.has(id)) return prev;
         const next = new Set(prev);
         next.add(id);
         return next;
       });
-      // Clear any thread bindings pointing at the now-deleted id.
       const affected = (
         await listStoredChatThreads({ includeArchived: true })
       ).filter((t) => t.openaiCodeExecContainerId === id);
@@ -424,8 +348,6 @@ export function OpenAICodeExecSection({
     } finally {
       setDeleting(false);
       setPendingDelete(null);
-      // Always refresh so a stale list entry (deleted elsewhere or expired) is
-      // purged even when the delete call errored.
       await refresh();
     }
   };
@@ -433,8 +355,7 @@ export function OpenAICodeExecSection({
   const displayActiveId = displayedContainerId;
 
   return (
-    <div className="flex flex-col gap-3 pt-1">
-      {/* TTL */}
+    <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <label
@@ -455,12 +376,10 @@ export function OpenAICodeExecSection({
           max={TTL_MAX}
           value={ttlValue}
           onChange={(e) => onTtlChange(e.target.value)}
-          className="h-8 w-[72px] pl-3 text-sm tabular-nums"
+          className="h-8 w-[calc(72px*var(--ui-space-scale,1))] pl-3 text-sm tabular-nums"
         />
       </div>
 
-      {/* Container list. Clicking a row binds it to the active thread; the
-          ACTIVE pill marks which one (no separate picker). */}
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-ui-11 uppercase tracking-wider text-muted-foreground">
@@ -474,16 +393,15 @@ export function OpenAICodeExecSection({
             disabled={isLoading || !hasCredential}
             aria-label="Refresh container list"
           >
-            <RefreshCwIcon
+            <RefreshGlyph
               className={`size-3.5 ${isLoading ? "animate-spin" : ""}`}
             />
           </Button>
         </div>
         {sortedContainers.length === 0 ? (
-          // Quiet placeholder with the same muted border as row cards so an
-          // empty section doesn't look like an active control. The first
-          // container is lazy-created on first send and appears after refresh.
-          <div className="flex h-9 w-full items-center rounded-md border border-dashed border-border/60 bg-muted/20 px-2 text-xs text-muted-foreground">
+          // Quiet placeholder with the same muted border as row cards so an empty section does not look
+          // like an active control. The first container is lazy-created on first send.
+          <div className="flex h-9 w-full items-center rounded-full border border-dashed border-border/60 bg-muted/20 px-2 text-xs text-muted-foreground">
             None yet - one will be created on first send.
           </div>
         ) : (
@@ -501,7 +419,7 @@ export function OpenAICodeExecSection({
                   key={c.id}
                   className={`flex items-center gap-2 rounded-md border px-2 py-1.5 text-xs transition-colors ${
                     isActive
-                      ? "border-ring-strong bg-primary/5"
+                      ? "border-ring-strong bg-wash-5"
                       : "border-border/60 hover:bg-muted/40"
                   } ${canActivate ? "cursor-pointer" : ""} ${
                     running ? "" : "opacity-60"
@@ -527,23 +445,21 @@ export function OpenAICodeExecSection({
                         : undefined
                   }
                 >
-                  {/* min-w-0 + truncate keeps long container ids from
-                      spilling under the trash button on narrow sheets. */}
                   <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="min-w-0 truncate font-medium">
                         {c.name ?? "(unnamed)"}
                       </span>
                       {isPending ? (
-                        <span className="shrink-0 rounded-sm bg-muted px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-muted-foreground">
+                        <span className="shrink-0 rounded-full bg-muted px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-muted-foreground">
                           Creating
                         </span>
                       ) : isActive ? (
-                        <span className="shrink-0 rounded-sm bg-primary/15 px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-primary">
+                        <span className="shrink-0 rounded-full bg-primary/15 px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-primary">
                           Active
                         </span>
                       ) : statusLabel ? (
-                        <span className="shrink-0 rounded-sm bg-muted px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-muted-foreground">
+                        <span className="shrink-0 rounded-full bg-muted px-1 py-px text-ui-9 font-medium uppercase tracking-wider text-muted-foreground">
                           {statusLabel}
                         </span>
                       ) : null}
@@ -570,7 +486,7 @@ export function OpenAICodeExecSection({
                     }}
                     aria-label={`Delete container ${c.name ?? c.id}`}
                   >
-                    <TrashIcon className="size-3.5" />
+                    <HugeiconsIcon icon={TrashIcon} strokeWidth={1.75} className="size-3.5" />
                   </Button>
                 </li>
               );
@@ -579,11 +495,8 @@ export function OpenAICodeExecSection({
         )}
       </div>
 
-      {/* Create new: inline single-row edit echoing a container card. TTL is
-          inherited from the top "Idle timeout" control (no per-container
-          override), keeping the form light. */}
       {createOpen ? (
-        <div className="flex items-center gap-1 rounded-md border border-border/60 bg-muted/20 px-1.5 py-1">
+        <div className="flex items-center gap-1 rounded-full border border-border/60 bg-muted/20 px-1.5 py-1">
           <Input
             autoFocus
             placeholder="Name"
@@ -617,7 +530,7 @@ export function OpenAICodeExecSection({
           </Button>
           <Button
             size="sm"
-            className="h-7 shrink-0 px-3 text-xs"
+            className="shrink-0 text-xs"
             onClick={() => void onCreate()}
             disabled={creating || !createName.trim() || !hasCredential}
           >
@@ -628,11 +541,10 @@ export function OpenAICodeExecSection({
         <Button
           size="sm"
           variant="outline"
-          className="h-8"
           onClick={() => setCreateOpen(true)}
           disabled={!hasCredential}
         >
-          <PlusIcon className="size-3.5 mr-1" />
+          <HugeiconsIcon icon={PlusSignIcon} className="size-3.5 mr-1" />
           New container
         </Button>
       )}

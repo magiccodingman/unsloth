@@ -1,44 +1,31 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Infra-only model detection shared by the model routes and the hub
-inventory. Lives directly under ``utils`` (not ``utils.models``) so the hub
-cache scanner can import it without pulling in ``utils/models/__init__.py``,
-which eagerly loads the model-config/checkpoint stack, and without importing
-``routes.models`` (import-time side effects, would cycle)."""
+"""Infra-only model detection shared by the model routes and the hub inventory. Lives directly under ``utils`` (not ``utils.models``) so the hub cache scanner can import it without pulling in ``utils/models/__init__.py``, which eagerly loads the model-config/checkpoint stack, and without importing ``routes.models`` (import-time side effects, would cycle)."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Optional
 
-# Hub repo id shape ("owner/name", no leading separator); anything else is
-# treated as a local filesystem path.
+# Hub repo id shape ("owner/name", no leading separator); anything else is treated as a local filesystem path.
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*/[\w.\-]+$")
 
 # The llama.cpp install-validation probe repo. Always hidden.
 _PROBE_REPO_ID = "ggml-org/models"
-# The probe's on-disk filename. Carries the ".gguf" so it stays specific and
-# does not hide unrelated repos like ``user/stories260K-finetune-GGUF``.
+# The probe's on-disk filename. Carries the ".gguf" so it stays specific and does not hide unrelated repos like ``user/stories260K-finetune-GGUF``.
 _PROBE_FILENAME = "stories260k.gguf"
 # Keep previously cached defaults hidden after settings changes.
 _DEFAULT_EMBEDDING_REPO_IDS = {
     "unsloth/bge-small-en-v1.5",
     "unsloth/bge-small-en-v1.5-GGUF",
 }
-# Local copies do not always retain the repo id. Keep a narrow basename
-# fallback for Unsloth's static default embedder only; configured custom repos
-# remain exact-match-only.
+# Local copies do not always retain the repo id.
 _DEFAULT_EMBEDDING_PATH_BASENAMES = {"bge-small-en-v1.5"}
-# Curated dictation checkpoints (STT, never chat), hidden from the chat
-# inventory and pickers: Transformers safetensors repos (unsloth/whisper-*) and
-# their GGUF companions (unslothai/whisper-*-GGUF). Custom checkpoints are caught
-# by config below, but the GGUF companions carry a raw .bin (no config.json), so
-# they must be listed here by id or they leak into chat pickers. The Qwen3-ASR
-# GGUFs are listed for the same reason: llama.cpp will happily load one as a
-# chat model, where it only answers with transcripts.
+# Curated dictation checkpoints (STT, never chat), hidden from chat inventory and pickers. The GGUF companions carry a raw .bin with no config.json, so config sniffing cannot catch them and they must be listed by id; the Qwen3-ASR GGUFs likewise, since llama.cpp loads one as a chat model that only answers with transcripts.
 _HIDDEN_STT_REPO_IDS = frozenset(
     {
         "unsloth/whisper-tiny",
@@ -56,12 +43,20 @@ _HIDDEN_STT_REPO_IDS = frozenset(
     }
 )
 _HIDDEN_STT_REPO_IDS_LOWER = frozenset(repo_id.lower() for repo_id in _HIDDEN_STT_REPO_IDS)
+# stt_mtmd_sidecar.MTMD_STT_MODELS file names: a loose pair in a custom folder has no repo id.
+_HIDDEN_STT_FILENAMES_LOWER = frozenset(
+    {
+        "qwen3-asr-0.6b-q8_0.gguf",
+        "mmproj-qwen3-asr-0.6b-q8_0.gguf",
+        "qwen3-asr-1.7b-q8_0.gguf",
+        "mmproj-qwen3-asr-1.7b-q8_0.gguf",
+    }
+)
 
-# Curated Audio-page TTS checkpoints. Unlike the STT set these stay VISIBLE -- the Audio
-# page is where they belong -- but a chat turn on one comes back as synthesized speech,
-# so they must not be chat-loadable. Config sniffing cannot catch them (Orpheus and
-# OuteTTS are LlamaForCausalLM, Spark is Qwen2ForCausalLM) and a GGUF companion carries
-# no tokenizer_config for the codec probe, so the ids answer for those.
+# audio.cpp umbrella repo: its subfolder GGUFs would show as chat models, so the Audio page and Voice settings reach them through the audio.cpp catalog.
+_HIDDEN_AUDIO_CPP_REPO_IDS_LOWER = frozenset({"audio-cpp/audio.cpp-gguf"})
+
+# Curated Audio-page TTS checkpoints, which stay VISIBLE but must not be chat-loadable: a chat turn on one comes back as synthesized speech. Listed by id because config sniffing cannot catch them (Orpheus/OuteTTS are LlamaForCausalLM, Spark is Qwen2ForCausalLM) and a GGUF companion carries no tokenizer_config for the codec probe.
 _CURATED_TTS_REPO_IDS = frozenset(
     {
         "unsloth/orpheus-3b-0.1-ft",
@@ -83,12 +78,36 @@ def is_curated_tts_repo_id(value: str | None) -> bool:
     return bool(value and value.strip().lower() in _CURATED_TTS_REPO_IDS_LOWER)
 
 
-def is_curated_stt_repo_id(value: str | None) -> bool:
-    """True only for Unsloth's exact curated STT Hub repositories.
+def is_audio_cpp_repo_id(value: str | None) -> bool:
+    """Hidden from chat like STT repos; listed in Model Hub, where its packages get deleted."""
+    return bool(value and value.strip().lower() in _HIDDEN_AUDIO_CPP_REPO_IDS_LOWER)
 
-    Still hidden from chat, but task-scoped inventory consumers need the real cache rows
-    so the Audio page need not reimplement size, format, variants and lifecycle.
-    """
+
+def decision_api_repo_ids() -> set[str]:
+    """Exact repos the Decision API serves. MLX adapter bases (Qwen3.5) are ordinary chat models and stay visible."""
+    from core.systemone.catalog import CHECKPOINTS, GGUF_COMPANIONS, MLX_COMPANIONS
+    return (
+        {c.source.lower() for c in CHECKPOINTS.values()}
+        | {c.repo.lower() for c in GGUF_COMPANIONS.values()}
+        | {c.repo.lower() for c in MLX_COMPANIONS.values()}
+    )
+
+
+def is_decision_api_model(*values: str | None) -> bool:
+    repo_ids = decision_api_repo_ids()
+    for value in values:
+        if not value:
+            continue
+        if _HF_REPO_ID_RE.match(value):
+            if value.lower() in repo_ids:
+                return True
+        elif _path_contains_repo_id(value, repo_ids):
+            return True
+    return False
+
+
+def is_curated_stt_repo_id(value: str | None) -> bool:
+    """True only for Unsloth's exact curated STT Hub repositories. Still hidden from chat, but task-scoped inventory consumers need the real cache rows so the Audio page need not reimplement size, format, variants and lifecycle."""
     return bool(value and value.strip().lower() in _HIDDEN_STT_REPO_IDS_LOWER)
 
 
@@ -126,6 +145,41 @@ def _path_is_whisper_model(value: str) -> bool:
     except OSError:
         return False
     return any(_config_is_whisper(candidate) for candidate in candidates)
+
+
+# local_inventory._PAYLOAD_SUFFIXES, plus configs that make a folder a model on their own.
+_MODEL_PAYLOAD_SUFFIXES = (
+    ".safetensors",
+    ".gguf",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".h5",
+    ".msgpack",
+    ".npz",
+)
+_MODEL_CONFIG_NAMES = frozenset({"config.json", "adapter_config.json", "model_index.json"})
+
+
+def _path_is_curated_stt_gguf_dir(value: str) -> bool:
+    """A local folder whose only model is the curated Qwen3-ASR pair. Other weights or a model config keep it listed."""
+    path = Path(value).expanduser()
+    # Absolute only: a bare id must not be listed against the working directory.
+    if not path.is_absolute():
+        return False
+    found = False
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                name = entry.name.lower()
+                if name in _HIDDEN_STT_FILENAMES_LOWER:
+                    found = True
+                elif name in _MODEL_CONFIG_NAMES or name.endswith(_MODEL_PAYLOAD_SUFFIXES):
+                    return False
+    except OSError:
+        return False
+    return found
 
 
 def _safe_resolve(path: Path) -> Optional[str]:
@@ -172,27 +226,37 @@ def _path_basename_is_default_embedder(value: str) -> bool:
     )
 
 
-def is_hidden_model(*values: str | None) -> bool:
-    """True if any id/path is the RAG embedding model (the effective embedder
-    or its GGUF companion repo), the llama.cpp install validation probe
-    (ggml-org/models / stories260K), or a curated/custom Whisper dictation
-    model, so pickers hide them (GGUF and non-GGUF). None are usable chat
-    models; the probe can be cached as a side effect of installing the prebuilt
-    llama-server and otherwise sorts smallest, so it would be auto-selected.
+def is_selected_embedder(repo_id: str | None) -> bool:
+    """True if *repo_id* is the Settings-picked (not env/default) embedder or its GGUF; the Hub keeps it as a deletable non-chat row."""
+    if not repo_id or not _HF_REPO_ID_RE.match(repo_id):
+        return False
+    from core.rag import config as rag_config
 
-    Hub repo ids are matched EXACTLY (case-insensitive full "owner/name"), so a
-    custom embedder with a generic basename like "org/model" cannot substring
-    hide unrelated cached repos such as "user/model-chat" or "org/model-GGUF".
-    Existing paths take precedence over the identical ``owner/name`` repo
-    shape. Cache and LM Studio paths use exact repo-derived segments. Local
-    copies of the static default embedder also use a boundary-aware basename
-    fallback; configured custom repos never do."""
+    defaults = {
+        rag_config.EMBEDDING_MODEL.lower(),
+        rag_config.default_gguf_repo().lower(),
+        *(repo.lower() for repo in _DEFAULT_EMBEDDING_REPO_IDS),
+    }
+    wanted = repo_id.lower()
+    return wanted not in defaults and any(
+        model and model.lower() == wanted and not _existing_resolved_path(model)
+        for model in (rag_config.effective_embedding_model(), rag_config.effective_gguf_repo())
+    )
+
+
+def is_hidden_model(*values: str | None) -> bool:
+    """True if any id/path is the RAG embedding model (the effective embedder or its GGUF companion repo), the llama.cpp install validation probe (ggml-org/models / stories260K), a curated/custom Whisper dictation model, or a Decision API model, so pickers hide them (GGUF and non-GGUF). None are usable chat models, and the probe can be cached as a side effect of installing the prebuilt llama-server and otherwise sorts smallest, so it would be auto-selected.
+
+    Hub repo ids are matched EXACTLY (case-insensitive full "owner/name"), so a custom embedder with a generic basename like "org/model" cannot substring hide unrelated cached repos such as "user/model-chat" or "org/model-GGUF". Existing paths take precedence over the identical ``owner/name`` repo shape, cache and LM Studio paths use exact repo-derived segments, and local copies of the static default embedder also use a boundary-aware basename fallback, which configured custom repos never do.
+    """
     from core.rag import config as rag_config
 
     hidden_repo_ids = {
         _PROBE_REPO_ID.lower(),
         *(repo_id.lower() for repo_id in _DEFAULT_EMBEDDING_REPO_IDS),
         *_HIDDEN_STT_REPO_IDS_LOWER,
+        *_HIDDEN_AUDIO_CPP_REPO_IDS_LOWER,
+        *decision_api_repo_ids(),
     }
     exact_paths: list[str] = []
     for model in {
@@ -215,17 +279,12 @@ def is_hidden_model(*values: str | None) -> bool:
             continue
         low = v.lower()
         if _HF_REPO_ID_RE.match(v):
-            # A repo id ("owner/name"): match the hidden set exactly. It is
-            # never a filesystem path, so skip the path/filename checks.
             if low in hidden_repo_ids:
                 return True
             continue
-        # Anything else is treated as a filesystem path (the cached snapshot
-        # path, or a local model id). Match the probe by its exact filename and
-        # any configured local-path embedder by exact resolved path. Split on
-        # both separators so a Windows-style path ("...\\stories260K.gguf") is
-        # matched even when this runs on a POSIX interpreter (and vice versa).
-        if low.replace("\\", "/").rsplit("/", 1)[-1] == _PROBE_FILENAME:
+        # Split on both separators so a Windows-style path is matched on a POSIX interpreter and vice versa. Anything else is a filesystem path: the probe is matched by its exact filename (stories260K.gguf) and a configured local-path embedder by exact resolved path.
+        basename = low.replace("\\", "/").rsplit("/", 1)[-1]
+        if basename == _PROBE_FILENAME or basename in _HIDDEN_STT_FILENAMES_LOWER:
             return True
         if _path_basename_is_default_embedder(v):
             return True
@@ -233,6 +292,8 @@ def is_hidden_model(*values: str | None) -> bool:
             return True
         # Custom Whisper checkpoints keep no curated repo id, so match by config.
         if _path_is_whisper_model(v):
+            return True
+        if _path_is_curated_stt_gguf_dir(v):
             return True
         if exact_paths:
             resolved = _safe_resolve(Path(v).expanduser())

@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Examine which Linear layers the int8 dense-quant filter would select, to find the large M=1
-modulation/embedder projections that crash torch._int_mm (M>16). Loads each transformer on the
-META device (no weights, no GPU) from its base-repo config, lists nn.Linear fqn/in/out, and marks
-those that pass min_features=512. CPU-only, fast."""
+"""Finds M=1 modulation/embedder Linear layers that crash torch._int_mm (M>16) under int8 dense quant."""
 
 from __future__ import annotations
 
@@ -14,7 +11,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "studio" / "backend"))
 
-# (label, transformer_class, base_repo)
 MODELS = [
     ("flux.1-dev", "FluxTransformer2DModel", "black-forest-labs/FLUX.1-dev"),
     ("qwen-image", "QwenImageTransformer2DModel", "Qwen/Qwen-Image"),
@@ -62,7 +58,6 @@ def main() -> int:
                 tag.append("NAME")
             if tag:
                 sus.append((n, m.in_features, m.out_features, ",".join(tag)))
-        # distinct fqn shapes, block indices collapsed to {i}
         import re
 
         seen = {}
@@ -73,7 +68,6 @@ def main() -> int:
         print(f"  SUSPECT (M=1 risk) distinct patterns:")
         for (key, i, o, tag), cnt in sorted(seen.items()):
             print(f"    [{cnt:>3}x] {key:55s} {i:>6}->{o:<6} [{tag}]")
-        # a few non-suspect names for contrast (the real FLOP linears)
         good = [
             n
             for n, m in selected

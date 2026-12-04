@@ -110,11 +110,7 @@ class GitHubClient:
         )
 
     def _is_auth_failure(self, r: "requests.Response") -> bool:
-        """Tell auth failures apart from rate limiting on 401/403.
-
-        401 is always auth; 403 is auth unless it carries a rate-limit signal
-        (Retry-After, X-RateLimit-Remaining: 0, or abuse/secondary text).
-        """
+        """401 is always auth; 403 is auth unless it carries a rate-limit signal."""
         if r.status_code == 401:
             return True
         if r.status_code == 403:
@@ -133,6 +129,7 @@ class GitHubClient:
         )
 
     def _check_rate_and_wait(self, kind: str) -> None:
+        # Reset remaining so we don't spin
         if kind == "graphql":
             remaining = self.graphql_remaining
             reset = self.graphql_reset
@@ -144,7 +141,6 @@ class GitHubClient:
         if remaining is not None and remaining < min_remaining:
             if reset:
                 self._sleep_until(reset)
-                # Reset remaining so we don't spin
                 if kind == "graphql":
                     self.graphql_remaining = None
                 else:

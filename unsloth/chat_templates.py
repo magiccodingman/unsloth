@@ -1,11 +1,8 @@
 # Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-#
 #     http://www.apache.org/licenses/LICENSE-2.0
-#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -23,9 +20,12 @@ __all__ = [
     "standardize_data_formats",
     "apply_chat_template",
     "train_on_responses_only",
+    "check_dataset",
 
     "test_construct_chat_template",
 ]
+
+from transformers import ProcessorMixin
 
 from transformers.utils import logging
 try:
@@ -33,18 +33,20 @@ try:
 except ImportError:
     LongTensor = FloatTensor = None
 logger = logging.get_logger(__name__)
+import json
 import os
 import shutil
 import re
 from .ollama_template_mappers import OLLAMA_TEMPLATES
+from .tokenizers_v1 import enable_tokenizers_v1
 try:
     from unsloth_zoo.dataset_utils import (
         train_on_responses_only as _zoo_train_on_responses_only,
         standardize_data_formats,
     )
 except ImportError:
-    # dataset_utils pulls torch; keep chat_templates importable on torch-free
-    # (MLX) hosts, which expose these via the backend-specific wrappers instead.
+    # dataset_utils pulls torch; keep chat_templates importable on torch-free (MLX) hosts, which expose
+    # these via the backend-specific wrappers.
     _zoo_train_on_responses_only = standardize_data_formats = None
 
 if _zoo_train_on_responses_only is None:
@@ -57,12 +59,10 @@ else:
 
     @_functools.wraps(_zoo_train_on_responses_only)
     def train_on_responses_only(*args, **kwargs):
-        # The zoo still auto-sizes its dataset.map() workers with the uncapped
-        # min(max(cpu_count + 4, 2), 64) heuristic (issue #2693) and is a
-        # separate package, so bound the count on the way in. See
-        # resolve_responses_only_num_proc; the local copy is only the fallback
-        # for a zoo predating it. Top level, not under unsloth.utils, whose
-        # __init__ imports torch: this path has to stay MLX-safe.
+        # The zoo auto-sizes its dataset.map() workers with the uncapped min(max(cpu_count + 4, 2), 64)
+        # heuristic (#2693) and is a separate package, so bound the count on the way in; see
+        # resolve_responses_only_num_proc. Top level, not under unsloth.utils, whose __init__ imports
+        # torch: this path has to stay MLX-safe.
         try:
             from unsloth_zoo.dataset_num_proc import resolve_responses_only_num_proc
         except ImportError:
@@ -71,7 +71,7 @@ else:
         try:
             bound = _ZOO_RESPONSES_ONLY_SIGNATURE.bind_partial(*args, **kwargs)
         except TypeError:
-            # Signature drift, or a bad call. Let the zoo raise its own error.
+            # Signature drift, or a bad call: let the zoo raise its own error.
             return _zoo_train_on_responses_only(*args, **kwargs)
 
         # The zoo returns the masking closure before reading num_proc.
@@ -86,6 +86,200 @@ else:
         trainer = arguments.pop("trainer", None)
         return _zoo_train_on_responses_only(trainer, **arguments)
 
+# Order of unsloth_zoo sft_prepare_dataset: prompt/completion, then "text", then "messages".
+_DATASET_CHECK_COLUMNS = ("text", "messages", "conversations")
+_MEDIA_TYPES = ("image", "image_url", "video", "audio", "input_audio")
+
+
+class _MalformedRow(Exception):
+    pass
+
+
+def _is_present(value):
+    if value is None:
+        return False
+    try:
+        return len(value) > 0  # never bool(): numpy / torch payloads raise on truth tests
+    except TypeError:
+        return True
+
+
+def _has_media(row, messages):
+    if any(_is_present(row.get(k)) for k in ("images", "image", "videos", "video", "audios", "audio")):
+        return True
+    contents = (m.get("content", m.get("value")) for m in messages)
+    return any(
+        isinstance(part, dict) and part.get("type") in _MEDIA_TYPES
+        for c in contents
+        if isinstance(c, list)
+        for part in c
+    )
+
+
+def _is_blank(content):
+    if isinstance(content, str):
+        return content.strip() == ""
+    return isinstance(content, list) and all(
+        isinstance(part, dict) and part.get("type") == "text" and not str(part.get("text") or "").strip()
+        for part in content
+    )
+
+
+def _render_dataset_row(row, tokenizer):
+    if not isinstance(row, dict):
+        raise _MalformedRow("row is not a dict")
+    column = next((c for c in _DATASET_CHECK_COLUMNS if c in row), None)
+    if "prompt" in row and "completion" in row:
+        prompt, completion = row["prompt"], row["completion"]
+        if isinstance(prompt, str) and isinstance(completion, str):
+            empty = (prompt + completion).strip() == ""
+            text_tokenizer = tokenizer.tokenizer if isinstance(tokenizer, ProcessorMixin) else tokenizer
+            eos = getattr(text_tokenizer, "eos_token", None)
+            if eos and not completion.endswith(eos):
+                completion += eos
+            return prompt + completion, empty, True, _has_media(row, ())
+        if not isinstance(prompt, list) or not isinstance(completion, list):
+            raise _MalformedRow("prompt and completion are not both strings or both message lists")
+        column, value = "prompt/completion", prompt + completion
+    elif column is not None:
+        value = row[column]
+    elif "instruction" in row and "output" in row:
+        instruction, extra, output = row["instruction"], row.get("input"), row["output"]
+        extra = "" if extra is None else extra
+        if not all(isinstance(x, str) for x in (instruction, extra, output)):
+            raise _MalformedRow("instruction, input or output is not a string")
+        user = f"{instruction}\n\n{extra}".strip() if extra.strip() else instruction
+        column = "instruction/output"
+        value = [{"role": "user", "content": user}, {"role": "assistant", "content": output}]
+    else:
+        raise _MalformedRow(
+            "no messages, conversations, text, prompt/completion or instruction/output column"
+        )
+    if column == "text":
+        if not isinstance(value, str):
+            raise _MalformedRow("text is not a string")
+        return value, value.strip() == "", True, _has_media(row, ())
+    if not isinstance(value, list) or not value or not all(isinstance(m, dict) for m in value):
+        raise _MalformedRow(f"{column} is not a list of role/content messages")
+    sharegpt = all("from" in m and "value" in m for m in value)
+    if not sharegpt and not all("role" in m and ("content" in m or "tool_calls" in m) for m in value):
+        raise _MalformedRow(f"{column} is not a list of role/content messages")
+    tools = row.get("tools")
+    try:
+        # get_chat_template(mapping = ...) templates read ShareGPT keys themselves.
+        if sharegpt and "'role' not in messages[0]" not in (tokenizer.chat_template or ""):
+            roles = {"human": "user", "gpt": "assistant"}
+            value = [
+                dict(m, role = roles.get(m["from"], m["from"]), content = m["value"]) for m in value
+            ]
+        tools = json.loads(tools) if isinstance(tools, str) else tools
+        text = tokenizer.apply_chat_template(
+            value, tools = tools or None, tokenize = False, add_generation_prompt = False
+        )
+    except Exception as e:
+        raise _MalformedRow(f"chat template failed: {e}") from e
+    contents = (m["value"] if sharegpt else m.get("content") for m in value)
+    empty = all(_is_blank(c) for c in contents)
+    return text, empty, False, _has_media(row, value)
+
+
+def check_dataset(dataset, tokenizer, max_seq_length, response_part = None):
+    # mlx-lm's TokenizerWrapper is not callable; Unsloth's attributes live on the HF tokenizer.
+    if tokenizer.__class__.__name__ == "TokenizerWrapper" and hasattr(tokenizer, "_tokenizer"):
+        tokenizer = tokenizer._tokenizer
+    chat_template = getattr(tokenizer, "chat_template", None)
+    if response_part is None:
+        response_part = getattr(tokenizer, "_unsloth_output_part", None)
+    if response_part is None and chat_template is not None:
+        try:
+            from unsloth_zoo.dataset_utils import get_chat_template_parts
+            response_part = get_chat_template_parts(tokenizer)[1]
+        except Exception:
+            pass
+
+    text_tokenizer = tokenizer.tokenizer if isinstance(tokenizer, ProcessorMixin) else tokenizer
+    bos = getattr(text_tokenizer, "bos_token", None)
+    bos_in_template = bos is not None and bos in (chat_template or "")
+    rows = malformed = empty = found = media = 0
+    problems = []
+    pending = {True: [], False: []}
+    measured = []
+
+    # Flush as we go: holding every rendered row would not fit a large corpus.
+    def flush(add_special_tokens):
+        items = pending[add_special_tokens]
+        if items:
+            ids = text_tokenizer(
+                [text for _, text in items], add_special_tokens = add_special_tokens
+            ).input_ids
+            measured.extend((order, len(x)) for (order, _), x in zip(items, ids))
+            items.clear()
+
+    for i, row in enumerate(dataset):
+        rows += 1
+        try:
+            text, is_empty, is_plain_text, has_media = _render_dataset_row(row, tokenizer)
+        except _MalformedRow as e:
+            malformed += 1
+            if len(problems) < 5:
+                problems.append(f"  row {i}: {e}")
+            continue
+        if is_empty:
+            empty += 1
+        if response_part is not None and response_part in text:
+            found += 1
+        if has_media:
+            media += 1
+            continue
+        # Same rule as the SFT dataset prep in models/rl_replacements.py: no second BOS.
+        add_special_tokens = is_plain_text and not (
+            bos is not None and (bos_in_template or text.startswith(bos))
+        )
+        pending[add_special_tokens].append((i, text))
+        if len(pending[add_special_tokens]) >= 1024:
+            flush(add_special_tokens)
+    flush(True)
+    flush(False)
+    lengths = [length for _, length in sorted(measured)]
+
+    over = sum(length > max_seq_length for length in lengths)
+    template = getattr(tokenizer, "_unsloth_chat_template_name", None)
+    template = template[0] if template and template[1] == chat_template else None
+    if template is None:
+        if chat_template is None:
+            template = "none"
+        else:
+            template = f"{getattr(tokenizer, 'name_or_path', 'tokenizer')} (tokenizer's own)"
+    marker = f"{found:,} / {rows:,}" if response_part is not None else "none detected"
+
+    print("Unsloth: Dataset check")
+    print(f"Rows: {rows:,}  |  Malformed: {malformed:,}  |  Empty: {empty:,}")
+    for problem in problems:
+        print(problem)
+    if lengths:
+        s = sorted(lengths)
+        median = f"{(s[(len(s) - 1) // 2] + s[len(s) // 2]) / 2:,.1f}".removesuffix(".0")
+        print(
+            f"Token lengths: min {s[0]:,} | median {median} | "
+            f"p95 {s[int(0.95 * (len(s) - 1))]:,} | max {s[-1]:,}"
+        )
+    if media:
+        print(f"Not measured: {media:,} rows with images, video or audio (expanded at training time)")
+    print(f"Over max_seq_length ({max_seq_length:,}): {over:,} ({100 * over / max(rows, 1):.1f}%)")
+    print(f"Template: {template} | Response marker found in: {marker}")
+    return {
+        "rows": rows,
+        "malformed": malformed,
+        "empty": empty,
+        "media": media,
+        "lengths": lengths,
+        "max_seq_length": max_seq_length,
+        "over_max_seq_length": over,
+        "template": template,
+        "response_part": response_part,
+        "response_marker_found": found,
+    }
+
 standardize_sharegpt = standardize_data_formats
 CHAT_TEMPLATES = {}
 DEFAULT_SYSTEM_MESSAGE = {}
@@ -93,7 +287,6 @@ def _ollama_template(name: str):
     return OLLAMA_TEMPLATES[name]
 
 # =========================================== Unsloth
-# Unsloth efficient template leverages from Zephyr
 unsloth_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
@@ -122,8 +315,8 @@ unsloth_eos_token = "eos_token"
 CHAT_TEMPLATES["unsloth"] = (unsloth_template, unsloth_eos_token, False, unsloth_ollama,)
 DEFAULT_SYSTEM_MESSAGE["unsloth"] = "You are a helpful assistant to the user"
 
-# =========================================== Zephyr
 # Zephyr has no BOS!
+# =========================================== Zephyr
 zephyr_template = \
     "{% for message in messages %}"\
         "{% if message['role'] == 'user' %}"\
@@ -142,10 +335,10 @@ zephyr_ollama = _ollama_template("zephyr")
 
 zephyr_eos_token = "eos_token"
 CHAT_TEMPLATES["zephyr"] = (zephyr_template, zephyr_eos_token, False, zephyr_ollama,)
-DEFAULT_SYSTEM_MESSAGE["zephyr"] = None # No system message in Zephyr
+DEFAULT_SYSTEM_MESSAGE["zephyr"] = None
 
+# ChatML has no BOS and no EOS: <|im_start|> / <|im_end|> act as BOS / EOS.
 # =========================================== ChatML
-# ChatML has no BOS and not EOS! Rather <|im_start|> and <|im_end|> acts as BOS / EOS.
 chatml_template = \
     "{% for message in messages %}"\
         "{% if message['role'] == 'user' %}"\
@@ -164,18 +357,18 @@ chatml_ollama = _ollama_template("chatml")
 
 chatml_eos_token = "<|im_end|>"
 CHAT_TEMPLATES["chatml"] = (chatml_template, chatml_eos_token, True, chatml_ollama,)
-DEFAULT_SYSTEM_MESSAGE["chatml"] = None # No system message in ChatML
+DEFAULT_SYSTEM_MESSAGE["chatml"] = None
 
-# =========================================== Mistral-1
 # Mistral Instruct doesn't allow system prompts, so we append it to the user message.
+# =========================================== Mistral-1
 mistral_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
         "{% if messages[1]['role'] == 'user' %}"\
-            "{{ '[INST] ' + messages[0]['content'] + ' ' + messages[1]['content'] + ' [/INST]' }}"\
+            "{{ ' [INST] ' + messages[0]['content'] + '\n\n' + messages[1]['content'] + ' [/INST]' }}"\
             "{% set loop_messages = messages[2:] %}"\
         "{% else %}"\
-            "{{ '[INST] ' + messages[0]['content'] + ' [/INST]' }}"\
+            "{{ ' [INST] ' + messages[0]['content'] + ' [/INST]' }}"\
             "{% set loop_messages = messages[1:] %}"\
         "{% endif %}"\
     "{% else %}"\
@@ -183,9 +376,9 @@ mistral_template = \
     "{% endif %}"\
     "{% for message in loop_messages %}"\
         "{% if message['role'] == 'user' %}"\
-            "{{ '[INST] ' + message['content'] + ' [/INST]' }}"\
+            "{{ ' [INST] ' + message['content'] + ' [/INST]' }}"\
         "{% elif message['role'] == 'assistant' %}"\
-            "{{ message['content'] + eos_token }}"\
+            "{{ ' ' + message['content'] + eos_token }}"\
         "{% else %}"\
             "{{ raise_exception('Only user and assistant roles are supported!') }}"\
         "{% endif %}"\
@@ -196,10 +389,10 @@ mistral_ollama = _ollama_template("mistral")
 
 mistral_eos_token = "eos_token"
 CHAT_TEMPLATES["mistral"] = (mistral_template, mistral_eos_token, False, mistral_ollama,)
-DEFAULT_SYSTEM_MESSAGE["mistral"] = None # No system message in Mistral
+DEFAULT_SYSTEM_MESSAGE["mistral"] = None
 
-# =========================================== Llama-2
 # Adds BOS to every convo! And weird <<SYS>> system messages.
+# =========================================== Llama-2
 llama_template = \
     "{% if messages[0]['role'] == 'system' %}"\
         "{% if messages[1]['role'] == 'user' %}"\
@@ -227,10 +420,10 @@ llama_ollama = _ollama_template("llama")
 
 llama_eos_token = "eos_token"
 CHAT_TEMPLATES["llama"] = (llama_template, llama_eos_token, False, llama_ollama,)
-DEFAULT_SYSTEM_MESSAGE["llama"] = None # No system message in Llama
+DEFAULT_SYSTEM_MESSAGE["llama"] = None
 
-# ===========================================  Vicuna
 # https://github.com/lm-sys/FastChat/blob/main/docs/vicuna_weights_version.md#prompt-template
+# ===========================================  Vicuna
 vicuna_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
@@ -260,8 +453,8 @@ vicuna_eos_token = "eos_token"
 CHAT_TEMPLATES["vicuna"] = (vicuna_template, vicuna_eos_token, False, vicuna_ollama,)
 DEFAULT_SYSTEM_MESSAGE["vicuna"] = "A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions."
 
-# =========================================== Vicuna Old
 # https://github.com/lm-sys/FastChat/blob/main/docs/vicuna_weights_version.md#prompt-template
+# =========================================== Vicuna Old
 vicuna_old_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
@@ -293,8 +486,8 @@ DEFAULT_SYSTEM_MESSAGE["vicuna_old"] = "A chat between a curious human and an ar
 CHAT_TEMPLATES["vicuna old"] = CHAT_TEMPLATES["vicuna_old"]
 DEFAULT_SYSTEM_MESSAGE["vicuna old"] = DEFAULT_SYSTEM_MESSAGE["vicuna_old"]
 
-# =========================================== Alpaca multi turn
 # https://github.com/tatsu-lab/stanford_alpaca Changed for multi-turn convos
+# =========================================== Alpaca multi turn
 alpaca_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
@@ -323,10 +516,9 @@ alpaca_eos_token = "eos_token"
 CHAT_TEMPLATES["alpaca"] = (alpaca_template, alpaca_eos_token, False, alpaca_ollama,)
 DEFAULT_SYSTEM_MESSAGE["alpaca"] = "Below are some instructions that describe some tasks. Write responses that appropriately complete each request."
 
+# |trim is required for lstrip/rstrip. <start_of_turn> maps to 106 and <end_of_turn> to 107; user
+# and model are normal 1-word tokens.
 # =========================================== Gemma
-# https://huggingface.co/google/gemma-7b-it
-# Notice we must use |trim for lstrip and rstrip. <start_of_turn> maps to 106.
-# <end_of_turn> maps to 107. user and model are normal 1 word tokens.
 gemma_template = \
     "{{ bos_token }}"\
     "{% if messages[0]['role'] == 'system' %}"\
@@ -351,10 +543,10 @@ gemma_ollama = _ollama_template("gemma")
 
 gemma_eos_token = "<end_of_turn>"
 CHAT_TEMPLATES["gemma"] = (gemma_template, gemma_eos_token, True, gemma_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma"] = None # No system message in Gemma
+DEFAULT_SYSTEM_MESSAGE["gemma"] = None
 
+# <eos> is still more appropriate here than a ChatML end token.
 # =========================================== Gemma with ChatML instead
-# We find using <eos> is still more appropriate!
 gemma_chatml_template = "{{ bos_token }}" + chatml_template
 
 gemma_chatml_ollama = _ollama_template("gemma_chatml")
@@ -364,26 +556,26 @@ gemma_chatml_eos_token = (
     "<|im_end|>",
 )
 CHAT_TEMPLATES["gemma_chatml"] = (gemma_chatml_template, gemma_chatml_eos_token, True, gemma_chatml_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma_chatml"] = None # No system message in Gemma
+DEFAULT_SYSTEM_MESSAGE["gemma_chatml"] = None
 
-# =========================================== Gemma 2
 # Same as Gemma 1, but with sliding window attention!
 # https://ollama.com/library/gemma2/blobs/6522ca797f47
+# =========================================== Gemma 2
 gemma2_template = gemma_template
 gemma2_ollama = _ollama_template("gemma2")
 gemma2_eos_token = "<end_of_turn>"
 CHAT_TEMPLATES["gemma2"] = (gemma2_template, gemma2_eos_token, True, gemma2_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma2"] = None # No system message in Gemma 2
+DEFAULT_SYSTEM_MESSAGE["gemma2"] = None
 
 # =========================================== Gemma 2 with ChatML instead
 gemma2_chatml_template = gemma_chatml_template
 gemma2_chatml_ollama = _ollama_template("gemma2_chatml")
 gemma2_chatml_eos_token = gemma_chatml_eos_token
 CHAT_TEMPLATES["gemma2_chatml"] = (gemma2_chatml_template, gemma2_chatml_eos_token, True, gemma2_chatml_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma2_chatml"] = None # No system message in Gemma 2
+DEFAULT_SYSTEM_MESSAGE["gemma2_chatml"] = None
 
+# The \n\n really is needed.
 # =========================================== Llama-3
-# Weirdly \n\n is needed?
 llama3_template = \
     "{{ bos_token }}"\
     "{% for message in messages %}"\
@@ -405,14 +597,14 @@ llama3_ollama = _ollama_template("llama-3")
 llama3_template_eos_token = "eos_token"
 
 CHAT_TEMPLATES["llama-3"] = (llama3_template, llama3_template_eos_token, False, llama3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["llama-3"] = None # No system message in Llama-3
+DEFAULT_SYSTEM_MESSAGE["llama-3"] = None
 
 CHAT_TEMPLATES["llama3"] = (llama3_template, llama3_template_eos_token, False, llama3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["llama3"] = None # No system message in Llama-3
+DEFAULT_SYSTEM_MESSAGE["llama3"] = None
 
 
-# =========================================== Phi-3
 # "{{ bos_token }}"\ # Phi-3.5 removes BOS?
+# =========================================== Phi-3
 phi3_template = \
     "{% for message in messages %}"\
         "{% if message['role'] == 'user' %}"\
@@ -425,6 +617,8 @@ phi3_template = \
     "{% endfor %}"\
     "{% if add_generation_prompt %}"\
         "{{ '<|assistant|>\n' }}"\
+    "{% else %}"\
+        "{{ eos_token }}"\
     "{% endif %}"
 
 # Ollama from https://www.ollama.com/library/phi3
@@ -432,15 +626,14 @@ phi3_ollama = _ollama_template("phi-3")
 
 phi3_template_eos_token = "<|end|>"
 CHAT_TEMPLATES["phi-3"]   = (phi3_template, phi3_template_eos_token, False, phi3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["phi-3"] = None # No system message in Phi-3
+DEFAULT_SYSTEM_MESSAGE["phi-3"] = None
 
 CHAT_TEMPLATES["phi-35"]  = CHAT_TEMPLATES["phi-3"]
-DEFAULT_SYSTEM_MESSAGE["phi-35"] = None # No system message in Phi-3.5
+DEFAULT_SYSTEM_MESSAGE["phi-35"] = None
 
 CHAT_TEMPLATES["phi-3.5"] = CHAT_TEMPLATES["phi-3"]
-DEFAULT_SYSTEM_MESSAGE["phi-3.5"] = None # No system message in Phi-3.5
+DEFAULT_SYSTEM_MESSAGE["phi-3.5"] = None
 
-# =========================================== Llama-3.1
 """
 No trimming in Llama 3.1 Instruct!
 Also an extra newline for Cutting Knowledge Date
@@ -524,9 +717,9 @@ llama31_template = \
 {%- endif %}
 
 {%- for message in messages %}
-    {%- if not (message.role == 'ipython' or message.role == 'tool' or 'tool_calls' in message) %}
+    {%- if not (message.role == 'ipython' or message.role == 'tool' or message.tool_calls) %}
         {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n'+ message['content'] + '<|eot_id|>' }}
-    {%- elif 'tool_calls' in message %}
+    {%- elif message.tool_calls %}
         {%- if not message.tool_calls|length == 1 %}
             {{- raise_exception("This model only supports single tool-calls at once!") }}
         {%- endif %}
@@ -574,10 +767,10 @@ llama31_ollama = _ollama_template("llama-3.1")
 
 llama31_template_eos_token = "eos_token"
 CHAT_TEMPLATES["llama-3.1"] = (llama31_template, llama31_template_eos_token, False, llama31_ollama,)
-DEFAULT_SYSTEM_MESSAGE["llama-3.1"] = "" # Llama3.1 default system message is empty + the dates
+DEFAULT_SYSTEM_MESSAGE["llama-3.1"] = ""
 
 CHAT_TEMPLATES["llama-31"]  = (llama31_template, llama31_template_eos_token, False, llama31_ollama,)
-DEFAULT_SYSTEM_MESSAGE["llama-31"] = "" # Llama3.1 default system message is empty + the dates
+DEFAULT_SYSTEM_MESSAGE["llama-31"] = ""
 
 for version in ("llama-3.2", "llama-3.3", "llama-32", "llama-33"):
     CHAT_TEMPLATES[version] = CHAT_TEMPLATES["llama-3.1"]
@@ -591,7 +784,7 @@ qwen25_template = \
     {%- if messages[0][\'role\'] == \'system\' %}
         {{- messages[0][\'content\'] }}
     {%- else %}
-        {{- \'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.\' }}
+        {{- \'{system_message}\' }}
     {%- endif %}
     {{- "\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>" }}
     {%- for tool in tools %}
@@ -643,19 +836,32 @@ qwen25_ollama = _ollama_template("qwen-2.5")
 qwen25_template_eos_token = "eos_token"
 qwen25_default_system_message = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 CHAT_TEMPLATES["qwen-2.5"] = (qwen25_template, qwen25_template_eos_token, False, qwen25_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen-2.5"] = qwen25_default_system_message # No system message in Qwen 2.5
+DEFAULT_SYSTEM_MESSAGE["qwen-2.5"] = qwen25_default_system_message
 
 CHAT_TEMPLATES["qwen-25"]  = (qwen25_template, qwen25_template_eos_token, False, qwen25_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen-25"] = qwen25_default_system_message # No system message in Qwen 2.5
+DEFAULT_SYSTEM_MESSAGE["qwen-25"] = qwen25_default_system_message
 
 CHAT_TEMPLATES["qwen25"]   = (qwen25_template, qwen25_template_eos_token, False, qwen25_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen25"] = qwen25_default_system_message # No system message in Qwen 2.5
+DEFAULT_SYSTEM_MESSAGE["qwen25"] = qwen25_default_system_message
 
 CHAT_TEMPLATES["qwen2.5"]  = (qwen25_template, qwen25_template_eos_token, False, qwen25_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen2.5"] = qwen25_default_system_message # No system message in Qwen 2.5
+DEFAULT_SYSTEM_MESSAGE["qwen2.5"] = qwen25_default_system_message
 
-# =========================================== Phi-4
+qwen25_coder_ollama = _ollama_template("qwen-25-coder")
+CHAT_TEMPLATES["qwen-2.5-coder"] = (qwen25_template, qwen25_template_eos_token, False, qwen25_coder_ollama,)
+DEFAULT_SYSTEM_MESSAGE["qwen-2.5-coder"] = qwen25_default_system_message
+
+CHAT_TEMPLATES["qwen-25-coder"] = (qwen25_template, qwen25_template_eos_token, False, qwen25_coder_ollama,)
+DEFAULT_SYSTEM_MESSAGE["qwen-25-coder"] = qwen25_default_system_message
+
+CHAT_TEMPLATES["qwen2.5-coder"] = (qwen25_template, qwen25_template_eos_token, False, qwen25_coder_ollama,)
+DEFAULT_SYSTEM_MESSAGE["qwen2.5-coder"] = qwen25_default_system_message
+
+CHAT_TEMPLATES["qwen25-coder"] = (qwen25_template, qwen25_template_eos_token, False, qwen25_coder_ollama,)
+DEFAULT_SYSTEM_MESSAGE["qwen25-coder"] = qwen25_default_system_message
+
 # "{{ bos_token }}"\ # Phi-4 removes BOS?
+# =========================================== Phi-4
 phi4_template = \
     "{% for message in messages %}"\
         "{% if (message['role'] == 'system') %}"\
@@ -670,22 +876,16 @@ phi4_template = \
         "{{ '<|im_start|>assistant<|im_sep|>' }}"\
     "{% endif %}"
 
-_phi4_ollama_template = \
-    "{{ if .System }}<|im_start|><|system|><|im_sep|>{{ .System }}<|im_end|>{{ end }}"\
-    "{{ if .Prompt }}<|im_start|><|user|><|im_sep|>{{ .Prompt }}<|im_end|>{{ end }}"\
-    "<|im_start|><|assistant|><|im_sep|>{{ .Response }}<|im_end|>"
-
 # Ollama from https://www.ollama.com/library/phi4 is different
 phi4_ollama = _ollama_template("phi-4")
 
 phi4_template_eos_token = "<|im_end|>"
 CHAT_TEMPLATES["phi-4"] = (phi4_template, phi4_template_eos_token, False, phi4_ollama,)
-DEFAULT_SYSTEM_MESSAGE["phi-4"] = None # No system message in Phi-4
+DEFAULT_SYSTEM_MESSAGE["phi-4"] = None
 
 
+# Obtained via print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 # =========================================== Gemma-3
-# Obtained via
-# print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 gemma3_template = \
 """{{ bos_token }}
 {%- if messages[0]['role'] == 'system' -%}
@@ -734,13 +934,13 @@ gemma3_ollama = _ollama_template("gemma-3")
 
 gemma3_template_eos_token = "<end_of_turn>"
 CHAT_TEMPLATES["gemma-3"] = (gemma3_template, gemma3_template_eos_token, False, gemma3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma-3"] = None # No system message in Gemma-3
+DEFAULT_SYSTEM_MESSAGE["gemma-3"] = None
 
 CHAT_TEMPLATES["gemma3"] = (gemma3_template, gemma3_template_eos_token, False, gemma3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma3"] = None # No system message in Gemma-3
+DEFAULT_SYSTEM_MESSAGE["gemma3"] = None
 
-# =========================================== Qwen-3
 # Official Qwen-3 chat template (see https://ollama.com/library/qwen3/blobs/eb4402837c78)
+# =========================================== Qwen-3
 qwen3_template = \
 """
 {%- if tools %}
@@ -763,7 +963,7 @@ qwen3_template = \
 {%- for forward_message in messages %}
     {%- set index = (messages|length - 1) - loop.index0 %}
     {%- set message = messages[index] %}
-    {%- set current_content = message.content if message.content is not none else '' %}
+    {%- set current_content = message.content if message.content is string else '' %}
     {%- set tool_start = '<tool_response>' %}
     {%- set tool_start_length = tool_start|length %}
     {%- set start_of_message = current_content[:tool_start_length] %}
@@ -783,12 +983,12 @@ qwen3_template = \
     {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
         {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}
     {%- elif message.role == "assistant" %}
-        {%- set content = message.content %}
+        {%- set content = message.content if message.content is string else '' %}
         {%- set reasoning_content = '' %}
         {%- if message.reasoning_content is defined and message.reasoning_content is not none %}
             {%- set reasoning_content = message.reasoning_content %}
         {%- else %}
-            {%- if '</think>' in message.content %}
+            {%- if '</think>' in content %}
                 {%- set content = (message.content.split('</think>')|last).lstrip('\n') %}
                 {%- set reasoning_content = (message.content.split('</think>')|first).rstrip('\n') %}
                 {%- set reasoning_content = (reasoning_content.split('<think>')|last).lstrip('\n') %}
@@ -846,14 +1046,13 @@ qwen3_template = \
 qwen3_ollama = _ollama_template("qwen-3")
 qwen3_template_eos_token = "<|im_end|>"
 CHAT_TEMPLATES["qwen-3"] = (qwen3_template, qwen3_template_eos_token, False, qwen3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen-3"] = None # No default system message for Qwen-3
+DEFAULT_SYSTEM_MESSAGE["qwen-3"] = None
 
 CHAT_TEMPLATES["qwen3"] = (qwen3_template, qwen3_template_eos_token, False, qwen3_ollama,)
-DEFAULT_SYSTEM_MESSAGE["qwen3"] = None # No default system message for Qwen-3
+DEFAULT_SYSTEM_MESSAGE["qwen3"] = None
 
+# Obtained via print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 # =========================================== Gemma-3n
-# Obtained via
-# print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 gemma3n_template = \
 """{{ bos_token }}
 {%- if messages[0]['role'] == 'system' -%}
@@ -903,15 +1102,164 @@ gemma3n_template = \
 gemma3n_ollama = _ollama_template("gemma-3n")
 gemma3n_template_eos_token = "<end_of_turn>"
 CHAT_TEMPLATES["gemma-3n"] = (gemma3n_template, gemma3n_template_eos_token, False, gemma3n_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma-3n"] = None # No system message in Gemma-3n
+DEFAULT_SYSTEM_MESSAGE["gemma-3n"] = None
 
 CHAT_TEMPLATES["gemma3n"] = (gemma3n_template, gemma3n_template_eos_token, False, gemma3n_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gemma3n"] = None # No system message in Gemma-3n
+DEFAULT_SYSTEM_MESSAGE["gemma3n"] = None
 
-# =========================================== Gemma-4
 # Gemma-4 uses <|turn>role\n...<turn|>\n format
+# =========================================== Gemma-4
 gemma4_template = \
-"""{%- macro strip_thinking(text) -%}
+"""{%- macro format_parameters(properties, required, filter_keys=false) -%}
+    {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
+    {%- set ns = namespace(found_first=false) -%}
+    {%- for key, value in properties | dictsort -%}
+        {%- set add_comma = false -%}
+        {%- if not filter_keys or key not in standard_keys -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {{ key }}:{
+            {%- if value['description'] -%}
+                description:<|"|>{{ value['description'] }}<|"|>
+                {%- set add_comma = true -%}
+            {%- endif -%}
+            {%- if value['type'] | upper == 'STRING' -%}
+                {%- if value['enum'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    enum:{{ format_argument(value['enum']) }}
+                {%- endif -%}
+            {%- elif value['type'] | upper == 'ARRAY' -%}
+                {%- if value['items'] is mapping and value['items'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    items:{
+                    {%- set ns_items = namespace(found_first=false) -%}
+                    {%- for item_key, item_value in value['items'] | dictsort -%}
+                        {%- if item_value is not none -%}
+                            {%- if ns_items.found_first %},{% endif -%}
+                            {%- set ns_items.found_first = true -%}
+                            {%- if item_key == 'properties' -%}
+                                properties:{
+                                {%- if item_value is mapping -%}
+                                    {{- format_parameters(item_value, value['items']['required'] | default([])) -}}
+                                {%- endif -%}
+                                }
+                            {%- elif item_key == 'required' -%}
+                                required:[
+                                {%- for req_item in item_value -%}
+                                    <|"|>{{- req_item -}}<|"|>
+                                    {%- if not loop.last %},{% endif -%}
+                                {%- endfor -%}
+                                ]
+                            {%- elif item_key == 'type' -%}
+                                {%- if item_value is string -%}
+                                    type:{{ format_argument(item_value | upper) }}
+                                {%- else -%}
+                                    type:{{ format_argument(item_value | map('upper') | list) }}
+                                {%- endif -%}
+                            {%- else -%}
+                                {{ item_key }}:{{ format_argument(item_value) }}
+                            {%- endif -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    }
+                {%- endif -%}
+            {%- endif -%}
+            {%- if value['nullable'] %}
+                {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                nullable:true
+            {%- endif -%}
+            {%- if value['type'] | upper == 'OBJECT' -%}
+                {%- if value['properties'] is defined and value['properties'] is mapping -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    properties:{
+                    {{- format_parameters(value['properties'], value['required'] | default([])) -}}
+                    }
+                {%- elif value is mapping -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    properties:{
+                    {{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}
+                    }
+                {%- endif -%}
+                {%- if value['required'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    required:[
+                    {%- for item in value['required'] | default([]) -%}
+                        <|"|>{{- item -}}<|"|>
+                        {%- if not loop.last %},{% endif -%}
+                    {%- endfor -%}
+                    ]
+                {%- endif -%}
+            {%- endif -%}
+            {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+            type:<|"|>{{ value['type'] | upper }}<|"|>}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- macro format_function_declaration(tool_data) -%}
+    declaration:{{- tool_data['function']['name'] -}}{description:<|"|>{{- tool_data['function']['description'] -}}<|"|>
+    {%- set params = tool_data['function']['parameters'] -%}
+    {%- if params -%}
+        ,parameters:{
+        {%- if params['properties'] -%}
+            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+        {%- endif -%}
+        {%- if params['required'] -%}
+            required:[
+            {%- for item in params['required'] -%}
+                <|"|>{{- item -}}<|"|>
+                {{- ',' if not loop.last -}}
+            {%- endfor -%}
+            ],
+        {%- endif -%}
+        {%- if params['type'] -%}
+            type:<|"|>{{- params['type'] | upper -}}<|"|>}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if 'response' in tool_data['function'] -%}
+        {%- set response_declaration = tool_data['function']['response'] -%}
+        ,response:{
+        {%- if response_declaration['description'] -%}
+            description:<|"|>{{- response_declaration['description'] -}}<|"|>,
+        {%- endif -%}
+        {%- if response_declaration['type'] | upper == 'OBJECT' -%}
+            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>}
+        {%- endif -%}
+    {%- endif -%}
+    }
+{%- endmacro -%}
+{%- macro format_argument(argument, escape_keys=True) -%}
+    {%- if argument is none -%}
+        {{- 'null' -}}
+    {%- elif argument is string -%}
+        {{- '<|"|>' + argument + '<|"|>' -}}
+    {%- elif argument is boolean -%}
+        {{- 'true' if argument else 'false' -}}
+    {%- elif argument is mapping -%}
+        {{- '{' -}}
+        {%- set ns = namespace(found_first=false) -%}
+        {%- for key, value in argument | dictsort -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {%- if escape_keys -%}
+                {{- '<|"|>' + key + '<|"|>' -}}
+            {%- else -%}
+                {{- key -}}
+            {%- endif -%}
+            :{{- format_argument(value, escape_keys=escape_keys) -}}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- elif argument is sequence -%}
+        {{- '[' -}}
+        {%- for item in argument -%}
+            {{- format_argument(item, escape_keys=escape_keys) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- ']' -}}
+    {%- else -%}
+        {{- argument -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro strip_thinking(text) -%}
     {%- set ns = namespace(result='') -%}
     {%- for part in text.split('<channel|>') -%}
         {%- if '<|channel>' in part -%}
@@ -922,21 +1270,51 @@ gemma4_template = \
     {%- endfor -%}
     {{- ns.result | trim -}}
 {%- endmacro -%}
+{%- macro format_tool_response_block(tool_name, response) -%}
+    {{- '<|tool_response>' -}}
+    {%- if response is mapping -%}
+        {{- 'response:' + tool_name + '{' -}}
+        {%- for key, value in response | dictsort -%}
+            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- else -%}
+        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}
+    {%- endif -%}
+    {{- '<tool_response|>' -}}
+{%- endmacro -%}
 {%- set thinking = enable_thinking is defined and enable_thinking -%}
 {%- set loop_messages = messages -%}
-{%- if messages[0]['role'] in ['system', 'developer'] or thinking -%}
+{%- if messages[0]['role'] in ['system', 'developer'] or thinking or (tools is defined and tools) -%}
     {{ '<|turn>system\n' }}
     {%- if thinking -%}
         {{ '<|think|>\n' }}
     {%- endif -%}
     {%- if messages[0]['role'] in ['system', 'developer'] -%}
-        {{ messages[0]['content'] | trim }}
+        {%- if messages[0]['content'] is string -%}
+            {{ messages[0]['content'] | trim }}
+        {%- elif messages[0]['content'] is sequence -%}
+            {%- for item in messages[0]['content'] -%}
+                {{ item['text'] | trim + ' ' }}
+            {%- endfor -%}
+        {%- endif -%}
         {%- set loop_messages = messages[1:] -%}
+    {%- endif -%}
+    {%- if tools is defined and tools -%}
+        {%- for tool in tools -%}
+            {{- '<|tool>' + format_function_declaration(tool) | trim + '<tool|>' -}}
+        {%- endfor -%}
     {%- endif -%}
     {{ '<turn|>\n' }}
 {%- endif -%}
+{%- set ns_turn = namespace(last_user_idx=-1) -%}
+{%- for m in loop_messages -%}{%- if m['role'] == 'user' -%}{%- set ns_turn.last_user_idx = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- set ns_tool = namespace(turns=0, tool_calls=false, tool_response=false) -%}
 {%- for message in loop_messages -%}
-    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}
+    {%- if message['role'] != 'tool' -%}
+    {%- set continues = message['role'] == 'assistant' and ns_tool.tool_calls -%}
+    {%- if not continues and (message['role'] == 'user') != (ns_tool.turns % 2 == 0) -%}
         {{ raise_exception("Conversation roles must alternate user/assistant/user/assistant/...") }}
     {%- endif -%}
     {%- if (message['role'] == 'assistant') -%}
@@ -944,7 +1322,83 @@ gemma4_template = \
     {%- else -%}
         {%- set role = message['role'] -%}
     {%- endif -%}
-    {{ '<|turn>' + role + '\n' }}
+    {%- if not continues -%}
+        {%- set ns_tool.turns = ns_tool.turns + 1 -%}
+        {{ '<|turn>' + role + '\n' }}
+    {%- endif -%}
+    {%- if role == "model" -%}
+        {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
+        {%- if thinking_text and loop.index0 > ns_turn.last_user_idx -%}
+            {{ '<|channel>thought\n' + thinking_text + '\n<channel|>' }}
+        {%- endif -%}
+    {%- endif -%}
+    {%- set ns_tool.tool_calls = message.get('tool_calls') -%}
+    {%- if ns_tool.tool_calls -%}
+        {%- for tool_call in ns_tool.tool_calls -%}
+            {%- set function = tool_call['function'] -%}
+            {{- '<|tool_call>call:' + function['name'] + '{' -}}
+            {%- if function['arguments'] is mapping -%}
+                {%- set ns_args = namespace(found_first=false) -%}
+                {%- for key, value in function['arguments'] | dictsort -%}
+                    {%- if ns_args.found_first %},{% endif -%}
+                    {%- set ns_args.found_first = true -%}
+                    {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+                {%- endfor -%}
+            {%- elif function['arguments'] is string -%}
+                {%- set argstr = function['arguments'] | trim -%}
+                {%- if argstr[:1] == '{' and argstr[-1:] == '}' -%}
+                    {{- argstr[1:-1] -}}
+                {%- else -%}
+                    {{- function['arguments'] -}}
+                {%- endif -%}
+            {%- endif -%}
+            {{- '}<tool_call|>' -}}
+        {%- endfor -%}
+        {%- set ns_tool.tool_response = false -%}
+        {%- for tool_response in message.get('tool_responses') or [] -%}
+            {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}
+            {%- set ns_tool.tool_response = true -%}
+        {%- endfor -%}
+        {%- set ns_scan = namespace(stopped=false, next_role=none) -%}
+        {%- for k in range(loop.index0 + 1, loop_messages | length) -%}
+            {%- if ns_scan.stopped -%}
+            {%- elif loop_messages[k]['role'] != 'tool' -%}
+                {%- set ns_scan.stopped = true -%}
+                {%- set ns_scan.next_role = loop_messages[k]['role'] -%}
+            {%- elif not message.get('tool_responses') -%}
+                {%- set follow = loop_messages[k] -%}
+                {%- set ns_tname = namespace(name=follow.get('name') or 'unknown') -%}
+                {%- for tc in ns_tool.tool_calls -%}
+                    {%- if tc.get('id') == follow.get('tool_call_id') -%}
+                        {%- set ns_tname.name = tc['function']['name'] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+                {%- set tool_body = follow.get('content') -%}
+                {%- if tool_body is sequence and tool_body is not string and tool_body is not mapping -%}
+                    {%- set ns_txt = namespace(s='') -%}
+                    {%- for part in tool_body -%}
+                        {%- if part.get('type') == 'text' -%}
+                            {%- set ns_txt.s = ns_txt.s + (part.get('text') | default('')) -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {{- format_tool_response_block(ns_tname.name, ns_txt.s) -}}
+                    {%- for part in tool_body -%}
+                        {%- if part.get('type') in ['image', 'image_url'] -%}
+                            {{- '<|image|>' -}}
+                        {%- elif part.get('type') in ['audio', 'input_audio'] -%}
+                            {{- '<|audio|>' -}}
+                        {%- elif part.get('type') == 'video' -%}
+                            {{- '<|video|>' -}}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- else -%}
+                    {{- format_tool_response_block(ns_tname.name, tool_body) -}}
+                {%- endif -%}
+                {%- set ns_tool.tool_response = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- set captured_content -%}
     {%- if message['content'] is string -%}
         {%- if role == "model" -%}
             {{ strip_thinking(message['content']) }}
@@ -967,13 +1421,27 @@ gemma4_template = \
                 {%- endif -%}
             {%- endif -%}
         {%- endfor -%}
-    {%- else -%}
+    {%- elif not ns_tool.tool_calls -%}
         {{ raise_exception("Invalid content type") }}
     {%- endif -%}
-    {{ '<turn|>\n' }}
+    {%- endset -%}
+    {{- captured_content -}}
+    {%- if not ns_tool.tool_calls -%}
+        {{ '<turn|>\n' }}
+    {%- elif not ns_tool.tool_response -%}
+        {{- '<|tool_response>' -}}
+    {%- elif ns_scan.next_role != 'assistant' and (captured_content | trim | length > 0 or ns_scan.next_role) -%}
+        {{- '<turn|>\n' -}}
+        {%- set ns_tool.tool_calls = false -%}
+    {%- endif -%}
+    {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
+    {%- if not ns_tool.tool_calls -%}
     {{'<|turn>model\n'}}
+    {%- elif ns_tool.tool_response and thinking -%}
+        {{- '<|channel>thought\n' -}}
+    {%- endif -%}
 {%- endif -%}
 """
 
@@ -990,7 +1458,156 @@ DEFAULT_SYSTEM_MESSAGE["gemma4"] = None
 
 # Gemma-4 thinking template
 gemma4_thinking_template = \
-"""{%- macro strip_thinking(text) -%}
+"""{%- macro format_parameters(properties, required, filter_keys=false) -%}
+    {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
+    {%- set ns = namespace(found_first=false) -%}
+    {%- for key, value in properties | dictsort -%}
+        {%- set add_comma = false -%}
+        {%- if not filter_keys or key not in standard_keys -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {{ key }}:{
+            {%- if value['description'] -%}
+                description:<|"|>{{ value['description'] }}<|"|>
+                {%- set add_comma = true -%}
+            {%- endif -%}
+            {%- if value['type'] | upper == 'STRING' -%}
+                {%- if value['enum'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    enum:{{ format_argument(value['enum']) }}
+                {%- endif -%}
+            {%- elif value['type'] | upper == 'ARRAY' -%}
+                {%- if value['items'] is mapping and value['items'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    items:{
+                    {%- set ns_items = namespace(found_first=false) -%}
+                    {%- for item_key, item_value in value['items'] | dictsort -%}
+                        {%- if item_value is not none -%}
+                            {%- if ns_items.found_first %},{% endif -%}
+                            {%- set ns_items.found_first = true -%}
+                            {%- if item_key == 'properties' -%}
+                                properties:{
+                                {%- if item_value is mapping -%}
+                                    {{- format_parameters(item_value, value['items']['required'] | default([])) -}}
+                                {%- endif -%}
+                                }
+                            {%- elif item_key == 'required' -%}
+                                required:[
+                                {%- for req_item in item_value -%}
+                                    <|"|>{{- req_item -}}<|"|>
+                                    {%- if not loop.last %},{% endif -%}
+                                {%- endfor -%}
+                                ]
+                            {%- elif item_key == 'type' -%}
+                                {%- if item_value is string -%}
+                                    type:{{ format_argument(item_value | upper) }}
+                                {%- else -%}
+                                    type:{{ format_argument(item_value | map('upper') | list) }}
+                                {%- endif -%}
+                            {%- else -%}
+                                {{ item_key }}:{{ format_argument(item_value) }}
+                            {%- endif -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    }
+                {%- endif -%}
+            {%- endif -%}
+            {%- if value['nullable'] %}
+                {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                nullable:true
+            {%- endif -%}
+            {%- if value['type'] | upper == 'OBJECT' -%}
+                {%- if value['properties'] is defined and value['properties'] is mapping -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    properties:{
+                    {{- format_parameters(value['properties'], value['required'] | default([])) -}}
+                    }
+                {%- elif value is mapping -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    properties:{
+                    {{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}
+                    }
+                {%- endif -%}
+                {%- if value['required'] -%}
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    required:[
+                    {%- for item in value['required'] | default([]) -%}
+                        <|"|>{{- item -}}<|"|>
+                        {%- if not loop.last %},{% endif -%}
+                    {%- endfor -%}
+                    ]
+                {%- endif -%}
+            {%- endif -%}
+            {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+            type:<|"|>{{ value['type'] | upper }}<|"|>}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- macro format_function_declaration(tool_data) -%}
+    declaration:{{- tool_data['function']['name'] -}}{description:<|"|>{{- tool_data['function']['description'] -}}<|"|>
+    {%- set params = tool_data['function']['parameters'] -%}
+    {%- if params -%}
+        ,parameters:{
+        {%- if params['properties'] -%}
+            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+        {%- endif -%}
+        {%- if params['required'] -%}
+            required:[
+            {%- for item in params['required'] -%}
+                <|"|>{{- item -}}<|"|>
+                {{- ',' if not loop.last -}}
+            {%- endfor -%}
+            ],
+        {%- endif -%}
+        {%- if params['type'] -%}
+            type:<|"|>{{- params['type'] | upper -}}<|"|>}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if 'response' in tool_data['function'] -%}
+        {%- set response_declaration = tool_data['function']['response'] -%}
+        ,response:{
+        {%- if response_declaration['description'] -%}
+            description:<|"|>{{- response_declaration['description'] -}}<|"|>,
+        {%- endif -%}
+        {%- if response_declaration['type'] | upper == 'OBJECT' -%}
+            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>}
+        {%- endif -%}
+    {%- endif -%}
+    }
+{%- endmacro -%}
+{%- macro format_argument(argument, escape_keys=True) -%}
+    {%- if argument is none -%}
+        {{- 'null' -}}
+    {%- elif argument is string -%}
+        {{- '<|"|>' + argument + '<|"|>' -}}
+    {%- elif argument is boolean -%}
+        {{- 'true' if argument else 'false' -}}
+    {%- elif argument is mapping -%}
+        {{- '{' -}}
+        {%- set ns = namespace(found_first=false) -%}
+        {%- for key, value in argument | dictsort -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {%- if escape_keys -%}
+                {{- '<|"|>' + key + '<|"|>' -}}
+            {%- else -%}
+                {{- key -}}
+            {%- endif -%}
+            :{{- format_argument(value, escape_keys=escape_keys) -}}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- elif argument is sequence -%}
+        {{- '[' -}}
+        {%- for item in argument -%}
+            {{- format_argument(item, escape_keys=escape_keys) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- ']' -}}
+    {%- else -%}
+        {{- argument -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro strip_thinking(text) -%}
     {%- set ns = namespace(result='') -%}
     {%- for part in text.split('<channel|>') -%}
         {%- if '<|channel>' in part -%}
@@ -1001,21 +1618,51 @@ gemma4_thinking_template = \
     {%- endfor -%}
     {{- ns.result | trim -}}
 {%- endmacro -%}
+{%- macro format_tool_response_block(tool_name, response) -%}
+    {{- '<|tool_response>' -}}
+    {%- if response is mapping -%}
+        {{- 'response:' + tool_name + '{' -}}
+        {%- for key, value in response | dictsort -%}
+            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- else -%}
+        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}
+    {%- endif -%}
+    {{- '<tool_response|>' -}}
+{%- endmacro -%}
 {%- set thinking = enable_thinking is defined and enable_thinking -%}
 {%- set loop_messages = messages -%}
-{%- if messages[0]['role'] in ['system', 'developer'] or thinking -%}
+{%- if messages[0]['role'] in ['system', 'developer'] or thinking or (tools is defined and tools) -%}
     {{ '<|turn>system\n' }}
     {%- if thinking -%}
         {{ '<|think|>\n' }}
     {%- endif -%}
     {%- if messages[0]['role'] in ['system', 'developer'] -%}
-        {{ messages[0]['content'] | trim }}
+        {%- if messages[0]['content'] is string -%}
+            {{ messages[0]['content'] | trim }}
+        {%- elif messages[0]['content'] is sequence -%}
+            {%- for item in messages[0]['content'] -%}
+                {{ item['text'] | trim + ' ' }}
+            {%- endfor -%}
+        {%- endif -%}
         {%- set loop_messages = messages[1:] -%}
+    {%- endif -%}
+    {%- if tools is defined and tools -%}
+        {%- for tool in tools -%}
+            {{- '<|tool>' + format_function_declaration(tool) | trim + '<tool|>' -}}
+        {%- endfor -%}
     {%- endif -%}
     {{ '<turn|>\n' }}
 {%- endif -%}
+{%- set ns_tool = namespace(turns=0, tool_calls=false, tool_response=false) -%}
+{%- set ns_turn = namespace(last_user_idx=-1) -%}
+{%- for m in loop_messages -%}{%- if m['role'] == 'user' -%}{%- set ns_turn.last_user_idx = loop.index0 -%}{%- endif -%}{%- endfor -%}
 {%- for message in loop_messages -%}
-    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}
+    {%- if message['role'] != 'tool' -%}
+    {%- set continues = message['role'] == 'assistant' and ns_tool.tool_calls -%}
+    {%- if not continues and (message['role'] == 'user') != (ns_tool.turns % 2 == 0) -%}
         {{ raise_exception("Conversation roles must alternate user/assistant/user/assistant/...") }}
     {%- endif -%}
     {%- if (message['role'] == 'assistant') -%}
@@ -1023,7 +1670,83 @@ gemma4_thinking_template = \
     {%- else -%}
         {%- set role = message['role'] -%}
     {%- endif -%}
-    {{ '<|turn>' + role + '\n' }}
+    {%- if not continues -%}
+        {%- set ns_tool.turns = ns_tool.turns + 1 -%}
+        {{ '<|turn>' + role + '\n' }}
+    {%- endif -%}
+    {%- if role == "model" -%}
+        {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
+        {%- if thinking_text and loop.index0 > ns_turn.last_user_idx -%}
+            {{ '<|channel>thought\n' + thinking_text + '\n<channel|>' }}
+        {%- endif -%}
+    {%- endif -%}
+    {%- set ns_tool.tool_calls = message.get('tool_calls') -%}
+    {%- if ns_tool.tool_calls -%}
+        {%- for tool_call in ns_tool.tool_calls -%}
+            {%- set function = tool_call['function'] -%}
+            {{- '<|tool_call>call:' + function['name'] + '{' -}}
+            {%- if function['arguments'] is mapping -%}
+                {%- set ns_args = namespace(found_first=false) -%}
+                {%- for key, value in function['arguments'] | dictsort -%}
+                    {%- if ns_args.found_first %},{% endif -%}
+                    {%- set ns_args.found_first = true -%}
+                    {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+                {%- endfor -%}
+            {%- elif function['arguments'] is string -%}
+                {%- set argstr = function['arguments'] | trim -%}
+                {%- if argstr[:1] == '{' and argstr[-1:] == '}' -%}
+                    {{- argstr[1:-1] -}}
+                {%- else -%}
+                    {{- function['arguments'] -}}
+                {%- endif -%}
+            {%- endif -%}
+            {{- '}<tool_call|>' -}}
+        {%- endfor -%}
+        {%- set ns_tool.tool_response = false -%}
+        {%- for tool_response in message.get('tool_responses') or [] -%}
+            {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}
+            {%- set ns_tool.tool_response = true -%}
+        {%- endfor -%}
+        {%- set ns_scan = namespace(stopped=false, next_role=none) -%}
+        {%- for k in range(loop.index0 + 1, loop_messages | length) -%}
+            {%- if ns_scan.stopped -%}
+            {%- elif loop_messages[k]['role'] != 'tool' -%}
+                {%- set ns_scan.stopped = true -%}
+                {%- set ns_scan.next_role = loop_messages[k]['role'] -%}
+            {%- elif not message.get('tool_responses') -%}
+                {%- set follow = loop_messages[k] -%}
+                {%- set ns_tname = namespace(name=follow.get('name') or 'unknown') -%}
+                {%- for tc in ns_tool.tool_calls -%}
+                    {%- if tc.get('id') == follow.get('tool_call_id') -%}
+                        {%- set ns_tname.name = tc['function']['name'] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+                {%- set tool_body = follow.get('content') -%}
+                {%- if tool_body is sequence and tool_body is not string and tool_body is not mapping -%}
+                    {%- set ns_txt = namespace(s='') -%}
+                    {%- for part in tool_body -%}
+                        {%- if part.get('type') == 'text' -%}
+                            {%- set ns_txt.s = ns_txt.s + (part.get('text') | default('')) -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {{- format_tool_response_block(ns_tname.name, ns_txt.s) -}}
+                    {%- for part in tool_body -%}
+                        {%- if part.get('type') in ['image', 'image_url'] -%}
+                            {{- '<|image|>' -}}
+                        {%- elif part.get('type') in ['audio', 'input_audio'] -%}
+                            {{- '<|audio|>' -}}
+                        {%- elif part.get('type') == 'video' -%}
+                            {{- '<|video|>' -}}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- else -%}
+                    {{- format_tool_response_block(ns_tname.name, tool_body) -}}
+                {%- endif -%}
+                {%- set ns_tool.tool_response = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- set captured_content -%}
     {%- if message['content'] is string -%}
         {%- if role == "model" -%}
             {{ strip_thinking(message['content']) }}
@@ -1046,15 +1769,29 @@ gemma4_thinking_template = \
                 {%- endif -%}
             {%- endif -%}
         {%- endfor -%}
-    {%- else -%}
+    {%- elif not ns_tool.tool_calls -%}
         {{ raise_exception("Invalid content type") }}
     {%- endif -%}
-    {{ '<turn|>\n' }}
+    {%- endset -%}
+    {{- captured_content -}}
+    {%- if not ns_tool.tool_calls -%}
+        {{ '<turn|>\n' }}
+    {%- elif not ns_tool.tool_response -%}
+        {{- '<|tool_response>' -}}
+    {%- elif ns_scan.next_role != 'assistant' and (captured_content | trim | length > 0 or ns_scan.next_role) -%}
+        {{- '<turn|>\n' -}}
+        {%- set ns_tool.tool_calls = false -%}
+    {%- endif -%}
+    {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
+    {%- if not ns_tool.tool_calls -%}
     {{'<|turn>model\n'}}
     {%- if not thinking -%}
         {{ '<|channel>thought\n<channel|>' }}
+    {%- endif -%}
+    {%- elif ns_tool.tool_response and thinking -%}
+        {{- '<|channel>thought\n' -}}
     {%- endif -%}
 {%- endif -%}
 """
@@ -1065,9 +1802,51 @@ DEFAULT_SYSTEM_MESSAGE["gemma-4-thinking"] = None
 CHAT_TEMPLATES["gemma4-thinking"] = (gemma4_thinking_template, gemma4_template_eos_token, False, gemma4_ollama,)
 DEFAULT_SYSTEM_MESSAGE["gemma4-thinking"] = None
 
+# 26B-A4B / 31B generate after an empty thought channel their template omits from history; with thinking off, model turns without reasoning get it.
+gemma4_empty_thought_template = gemma4_thinking_template.replace(
+    "            {{ '<|channel>thought\n' + thinking_text + '\n<channel|>' }}\n",
+    "            {{ '<|channel>thought\n' + thinking_text + '\n<channel|>' }}\n"
+    "        {%- elif not thinking and not continues -%}\n"
+    "            {{ '<|channel>thought\n<channel|>' }}\n",
+    1,
+)
+assert gemma4_empty_thought_template != gemma4_thinking_template
+# Ollama re-renders history each request, so every assistant turn gets the channel too.
+gemma4_empty_thought_ollama = '''
+FROM {__FILE_LOCATION__}
+TEMPLATE """{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 }}
+{{- if eq .Role "assistant" }}<|turn>model
+<|channel>thought
+<channel|>{{ .Content }}{{ if not $last }}<turn|>
+{{ end }}
+{{- else }}<|turn>{{ .Role }}
+{{ .Content }}<turn|>
+{{ if $last }}<|turn>model
+<|channel>thought
+<channel|>{{ end }}
+{{- end }}
+{{- end }}"""
+'''
+GEMMA4_TEMPLATE_NAMES = ("gemma-4", "gemma4", "gemma-4-thinking", "gemma4-thinking",)
+# Unsloth's gemma-4-thinking primes it in the generation prompt for every size, in every release
+_gemma4_thinking_prompt_empty_thought = "    {%- if not thinking -%}\n        {{ '<|channel>thought\n<channel|>' }}\n    {%- endif -%}\n"
+assert _gemma4_thinking_prompt_empty_thought in gemma4_thinking_template
+
+
+def _gemma4_wants_empty_thought(*holders):
+    # Content based: the model's own template primes the empty channel (E2B / E4B do not).
+    for holder in holders:
+        template = getattr(holder, "chat_template", None)
+        if isinstance(template, dict): template = template.get("default")
+        if not isinstance(template, str): continue
+        template = template.replace(_gemma4_thinking_prompt_empty_thought, "")
+        if "<|channel>thought\\n<channel|>" in template or "<|channel>thought\n<channel|>" in template:
+            return True
+    return False
+
+# Obtained via print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 # =========================================== GPT-OSS
-# Obtained via
-# print(tokenizer.chat_template.replace("}\n", "####").replace("\n", "\\n").replace("####", "}\n"))
 gptoss_template = \
 """{#-
   In addition to the normal inputs of `messages` and `tools`, this template also accepts the
@@ -1336,23 +2115,23 @@ gptoss_template = \
     {#- At this point only assistant/user/tool messages should remain #}
     {%- if message.role == 'assistant' -%}
         {#- Checks to ensure the messages are being passed in the format we expect #}
-        {%- if "content" in message %}
+        {%- if message.content is string %}
             {%- if "<|channel|>analysis<|message|>" in message.content or "<|channel|>final<|message|>" in message.content %}
                 {{- raise_exception("You have passed a message containing <|channel|> tags in the content field. Instead of doing this, you should pass analysis messages (the string between '<|message|>' and '<|end|>') in the 'thinking' field, and final messages (the string between '<|message|>' and '<|end|>') in the 'content' field.") }}
             {%- endif %}
         {%- endif %}
-        {%- if "thinking" in message %}
+        {%- if message.thinking is string %}
             {%- if "<|channel|>analysis<|message|>" in message.thinking or "<|channel|>final<|message|>" in message.thinking %}
                 {{- raise_exception("You have passed a message containing <|channel|> tags in the thinking field. Instead of doing this, you should pass analysis messages (the string between '<|message|>' and '<|end|>') in the 'thinking' field, and final messages (the string between '<|message|>' and '<|end|>') in the 'content' field.") }}
             {%- endif %}
         {%- endif %}
-        {%- if "tool_calls" in message %}
+        {%- if message.tool_calls %}
             {#- We need very careful handling here - we want to drop the tool call analysis message if the model #}
             {#- has output a later <|final|> message, but otherwise we want to retain it. This is the only case #}
             {#- when we render CoT/analysis messages in inference. #}
             {%- set future_final_message = namespace(found=false) %}
             {%- for future_message in loop_messages[loop.index:] %}
-                {%- if future_message.role == 'assistant' and "tool_calls" not in future_message %}
+                {%- if future_message.role == 'assistant' and not future_message.tool_calls %}
                     {%- set future_final_message.found = true %}
                 {%- endif %}
             {%- endfor %}
@@ -1382,16 +2161,16 @@ gptoss_template = \
         {%- elif loop.last and not add_generation_prompt %}
             {#- Only render the CoT if the final turn is an assistant turn and add_generation_prompt is false #}
             {#- This is a situation that should only occur in training, never in inference. #}
-            {%- if "thinking" in message %}
+            {%- if message.thinking is string %}
                 {{- "<|start|>assistant<|channel|>analysis<|message|>" + message.thinking + "<|end|>" }}
             {%- endif %}
             {#- <|return|> indicates the end of generation, but <|end|> does not #}
             {#- <|return|> should never be an input to the model, but we include it as the final token #}
             {#- when training, so the model learns to emit it. #}
-            {{- "<|start|>assistant<|channel|>final<|message|>" + message.content + "<|end|>" }}
-        {%- elif "thinking" in message %}
-            {#- CoT is dropped during all previous turns, so we never render it for inference #}
-            {{- "<|start|>assistant<|channel|>analysis<|message|>" + message.content + "<|end|>" }}
+            {{- "<|start|>assistant<|channel|>final<|message|>" + message.content + "<|return|>" }}
+        {%- elif message.thinking is string and message.content is not string %}
+            {#- A previous turn with only CoT and no final answer: keep the analysis message #}
+            {{- "<|start|>assistant<|channel|>analysis<|message|>" + message.thinking + "<|end|>" }}
             {%- set last_tool_call.name = none %}
         {%- else %}
             {#- CoT is dropped during all previous turns, so we never render it for inference #}
@@ -1602,10 +2381,10 @@ PARAMETER top_p 1.0
 
 gptoss_template_template_eos_token = "<|return|>"
 CHAT_TEMPLATES["gpt-oss"] = (gptoss_template, gptoss_template_template_eos_token, False, gptoss_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gpt-oss"] = None # No system message in GPT-oss
+DEFAULT_SYSTEM_MESSAGE["gpt-oss"] = None
 
 CHAT_TEMPLATES["gptoss"] = (gptoss_template, gptoss_template_template_eos_token, False, gptoss_ollama,)
-DEFAULT_SYSTEM_MESSAGE["gptoss"] = None # No system message in GPT-oss
+DEFAULT_SYSTEM_MESSAGE["gptoss"] = None
 
 # =========================================== Qwen3-Instruct
 qwen3_instruct_template = \
@@ -1698,7 +2477,7 @@ qwen3_instruct_template = \
 
 qwen3_template_eos_token = "<|im_end|>"
 CHAT_TEMPLATES["qwen3-instruct"] = (qwen3_instruct_template, qwen3_template_eos_token, False, _ollama_template("qwen3-instruct"),)
-DEFAULT_SYSTEM_MESSAGE["qwen3-instruct"] = None # No system message in Qwen3
+DEFAULT_SYSTEM_MESSAGE["qwen3-instruct"] = None
 
 
 # =========================================== Qwen3-Thinking
@@ -1796,22 +2575,22 @@ CHAT_TEMPLATES["qwen3-thinking"] = (
     False,
     _ollama_template("qwen3-thinking"),
 )
-DEFAULT_SYSTEM_MESSAGE["qwen3-thinking"] = None # No system message in Qwen3
+DEFAULT_SYSTEM_MESSAGE["qwen3-thinking"] = None
 
 
 # =========================================== Liquid-LFM2
 liquid_lfm2_template = \
-'''
-{{bos_token}}{% for message in messages %}{{'<|im_start|>' + message['role'] + '
+'''{{bos_token}}{% for message in messages %}{{'<|im_start|>' + message['role'] + '
 ' + message['content'] + '<|im_end|>' + '
 '}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant
 ' }}{% endif %}'''
 
 liquid_lfm2_template_eos_token = "<|im_end|>"
 CHAT_TEMPLATES["lfm-2"] = (liquid_lfm2_template, liquid_lfm2_template_eos_token, False, None)
-DEFAULT_SYSTEM_MESSAGE["lfm-2"] = None # No system message in Phi-3
+DEFAULT_SYSTEM_MESSAGE["lfm-2"] = None
 CHAT_TEMPLATES["lfm-2.5"] = (liquid_lfm2_template, liquid_lfm2_template_eos_token, False, None)
 DEFAULT_SYSTEM_MESSAGE["lfm-2.5"] = None
+
 
 
 # =========================================== Starling-LM
@@ -1819,10 +2598,10 @@ DEFAULT_SYSTEM_MESSAGE["lfm-2.5"] = None
 starling_template = \
 """{{ bos_token }}
 {%- for message in messages %}
-    {{ 'GPT4 Correct ' + message['role'].title() + ': ' + message['content'] + '<|end_of_turn|>' }}
+    {{- 'GPT4 Correct ' + message['role'].title() + ': ' + message['content'] + '<|end_of_turn|>' }}
 {%- endfor %}
 {%- if add_generation_prompt %}
-    {{ 'GPT4 Correct Assistant:' }}
+    {{- 'GPT4 Correct Assistant:' }}
 {%- endif %}"""
 
 # Ollama from https://ollama.com/library/starling-lm:7b/blobs/4b21bfc435b4
@@ -1833,15 +2612,14 @@ CHAT_TEMPLATES["starling"] = (starling_template, starling_template_eos_token, Fa
 DEFAULT_SYSTEM_MESSAGE["starling"] = None
 
 
+
 # =========================================== Yi-chat
 
 yi_chat_template = \
-"""
-{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% for message in messages %}{{'<|im_start|>' + message['role'] + '
+"""{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% for message in messages %}{{'<|im_start|>' + message['role'] + '
 ' + message['content'] + '<|im_end|>' + '
 '}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant
-' }}{% endif %}
-"""
+' }}{% endif %}"""
 
 # Ollama from https://ollama.com/library/yi:34b-chat/blobs/62fbfd9ed093
 yi_chat_ollama = _ollama_template("yi-chat")
@@ -1850,9 +2628,8 @@ yi_chat_template_eos_token = "<|endoftext|>"
 CHAT_TEMPLATES["yi-chat"] = (yi_chat_template, yi_chat_template_eos_token, False, yi_chat_ollama)
 DEFAULT_SYSTEM_MESSAGE["yi-chat"] = None
 
-# Caller text is spliced into Jinja '...' / "..." literals: a bare quote closes the
-# literal, a backslash reads as an escape, and \r becomes \n before unescaping. Backslash
-# first, else it re-escapes the rest; escaping both quotes is safe in either style.
+# Caller text is spliced into Jinja '...' / "..." literals: a bare quote closes the literal, a
+# backslash reads as an escape, and \r becomes \n before unescaping.
 def _escape_jinja_literal(text):
     return text.replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"').replace("\r", "\\r")
 
@@ -1861,8 +2638,8 @@ def _change_system_message(template: str, type_chat_template: str, system_messag
     # For predefined templates, check if default system message exists
     default_system_message = DEFAULT_SYSTEM_MESSAGE.get(f"{type_chat_template}", None)
 
-    # Custom templates have no default but may carry a {system_message} placeholder;
-    # fill it before the no-default return below. A missing message here is an error.
+    # Custom templates have no default but may carry a {system_message} placeholder; fill it before the
+    # no-default return below. A missing message here is an error.
     if default_system_message is None and "{system_message}" in template:
         if system_message is None:
             raise ValueError("Unsloth: You need to provide a system message for custom templates.")
@@ -1880,8 +2657,8 @@ def _change_system_message(template: str, type_chat_template: str, system_messag
 
     # For predefined templates with default system message
     message_to_use = system_message if system_message is not None else default_system_message
-    # Predefined templates hold {system_message} inside a Jinja literal, so escape it.
-    # Custom ones (above) are filled verbatim: their placeholder may sit in raw text.
+    # Predefined templates hold {system_message} inside a Jinja literal, so escape it; custom ones are
+    # filled verbatim, since their placeholder may sit in raw text.
     new_template = template.replace("{system_message}", _escape_jinja_literal(message_to_use))
 
     return new_template, message_to_use
@@ -1898,13 +2675,15 @@ def get_chat_template(
 ):
     assert(type(map_eos_token) is bool)
     import sys
-    is_mlx_backend = getattr(sys.modules.get("unsloth"), "DEVICE_TYPE", None) == "mlx"
+    _backend = getattr(sys.modules.get("unsloth"), "DEVICE_TYPE", None)
+    is_mlx_backend = _backend == "mlx"
+    # The CPU backend, like MLX, never loads the GPU model stack that models._utils / save pull in.
+    is_light_backend = _backend in ("mlx", "cpu")
     if use_zoo_tokenizer_patch is None:
-        use_zoo_tokenizer_patch = is_mlx_backend
-    old_tokenizer = tokenizer
+        use_zoo_tokenizer_patch = is_light_backend
 
-    # mlx-lm's TokenizerWrapper._tokenizer is the HF tokenizer, not the Rust
-    # backend the vocab-edit paths below need; unwrap here, re-wrap before return.
+    # mlx-lm's TokenizerWrapper._tokenizer is the HF tokenizer, not the Rust backend the vocab-edit
+    # paths below need; unwrap here, re-wrap before return.
     _mlx_tokenizer_wrapper = None
     if is_mlx_backend and tokenizer.__class__.__name__ == "TokenizerWrapper":
         _inner_tokenizer = getattr(tokenizer, "_tokenizer", None)
@@ -1912,21 +2691,23 @@ def get_chat_template(
             _mlx_tokenizer_wrapper = tokenizer
             tokenizer = _inner_tokenizer
 
+    # Multimodal processors carry the text tokenizer in .tokenizer, but everything below needs it
+    # directly (no Rust backend, and on MLX no padding_side); match the ProcessorMixin type, since
+    # MistralCommonBackend is itself a tokenizer that also exposes .tokenizer.
+    _processor = None
+    if isinstance(tokenizer, ProcessorMixin):
+        _processor = tokenizer
+        tokenizer = tokenizer.tokenizer
+
+    # Bind after unwrapping: the pad/bos/unk restore below reads it, and a
+    # processor answers None for all three.
+    old_tokenizer = tokenizer
+
     IS_GEMMA = False
     if tokenizer.__class__.__name__.startswith("Gemma"):
         if chat_template == "chatml": chat_template = "gemma_chatml"
         IS_GEMMA = True
 
-    # We add a check for Llama-3
-    # if chat_template == "llama-3":
-    #     tokenizer._using_llama3_template = True
-    # else:
-    #     llama3_tokens = set(["<|end_header_id|>", "<|eot_id|>", "<|start_header_id|>"])
-    #     check_llama3_tokens = llama3_tokens & set(str(x) for x in tokenizer.added_tokens_decoder.values())
-    #     if len(check_llama3_tokens) == len(llama3_tokens):
-    #         tokenizer._using_llama3_template = True
-    #     pass
-    # pass
 
     # We first check if the tokenizer is a fast one. If not, we cannot convert this!
     is_fast_tokenizer = getattr(tokenizer, "is_fast", False)
@@ -1934,10 +2715,10 @@ def get_chat_template(
 
     same_padding_token = False
     type_chat_template = None
+    template_name = None
 
     if type(chat_template) in (list, tuple,):
-        # For changing system message later
-        # Since it's not supported yet, we will raise an error first!
+        # For changing system message later Since it's not supported yet, we will raise an error first!
         type_chat_template = chat_template[0].lower()
         chat_template, stop_word = chat_template
         assert(type(chat_template) is str)
@@ -1947,11 +2728,21 @@ def get_chat_template(
     elif type(chat_template) is str:
         # For changing system message later
         type_chat_template = chat_template.lower()
+        template_name = chat_template
 
         chat_template, stop_word, yes_map_eos_token, ollama_modelfile = CHAT_TEMPLATES[chat_template]
 
-        # Check mapping to eos_token. The template can veto the mapping, but it must not
-        # force it back on: `map_eos_token = False` is an explicit choice by the caller.
+        if type_chat_template in GEMMA4_TEMPLATE_NAMES and \
+            _gemma4_wants_empty_thought(_processor, old_tokenizer):
+            logger.warning_once(
+                "Unsloth: This Gemma-4 model expects an empty thought channel on non-thinking turns. "\
+                "Adding <|channel>thought\\n<channel|> to assistant turns without thinking content."
+            )
+            chat_template = gemma4_empty_thought_template
+            ollama_modelfile = gemma4_empty_thought_ollama
+
+        # The template can veto the eos mapping, but it must not force it back on: map_eos_token = False is
+        # an explicit choice by the caller.
         if not yes_map_eos_token and map_eos_token: map_eos_token = False
 
         if type(stop_word) in (list, tuple,):
@@ -1962,12 +2753,9 @@ def get_chat_template(
 
         assert(type(stop_word) is str)
 
-        # gemma_chatml and gemma2_chatml build <|im_end|> by renaming <eos>, and that rename
-        # runs whether or not the caller opts out, while the rebuilt tokenizer only carries
-        # eos_token = stop_word when the mapping is on: honouring the opt-out here lets the
-        # tokenizer class default re-add <eos> as a fresh id past the end of the embeddings.
-        # Key on the mapping, not on tokenizer.eos_token, or a Gemma checkpoint whose
-        # eos_token is <end_of_turn> (gemma-3-270m-it, gemma-3-1b-it) slips through.
+        # gemma_chatml and gemma2_chatml build <|im_end|> by renaming <eos> even when opted out;
+        # honouring the opt-out lets the class default re-add <eos> past the embeddings. Key on the
+        # mapping, or a Gemma checkpoint whose eos_token is <end_of_turn> slips through.
         if not map_eos_token and yes_map_eos_token and token_mapping is not None:
             logger.warning_once(
                 f"Unsloth: {type_chat_template} builds {stop_word} by renaming existing "\
@@ -1975,24 +2763,16 @@ def get_chat_template(
             )
             map_eos_token = True
 
-        # Check fast tokenizer
         if not is_fast_tokenizer:
             pass
-            # print(
-            #     "Unsloth: Not a fast tokenizer, so can't process it as of yet :(\n"\
-            #     "Please log a Github issue if you want this as a new feature!\n"\
-            #     "Your chat template will still work, but it won't add or edit tokens."
-            # )
 
         elif token_mapping is not None:
-            # token_mapping = {"<start_of_turn>" : "<|im_start|>", "<end_of_turn>" : "<|im_end|>"}
-            # For Gemma :)
 
             string_vocab = tokenizer._tokenizer.to_str()
 
             skipped = 0
-            # Only mirror applied mappings into the spm model; a skipped one would
-            # rename a piece the JSON never changed and desync the two.
+            # Only mirror applied mappings into the spm model; a skipped one would rename a piece the JSON never
+            # changed and desync the two.
             applied_mapping = {}
             for old_token, new_token in token_mapping.items():
                 old_count = string_vocab.count(f'"{old_token}"')
@@ -2046,9 +2826,9 @@ def get_chat_template(
         elif map_eos_token and (stop_word != "eos_token"):
             logger.warning_once(f"Unsloth: Will map {stop_word} to EOS = {tokenizer.eos_token}.")
 
-            # HACK: replace old EOS with a new one (e.g. ChatML <|im_end|>) to
-            # avoid the slow lm_head/embedding retraining of new tokens.
-            # Idea from https://huggingface.co/cognitivecomputations/dolphin-2.6-mistral-7b-dpo-laser
+            # Replace the old EOS with a new one (e.g. ChatML <|im_end|>) to avoid slow lm_head/embedding
+            # retraining of new tokens. Idea from
+            # huggingface.co/cognitivecomputations/dolphin-2.6-mistral-7b-dpo-laser
 
             old_bos_token = getattr(tokenizer, "bos_token", None)
             old_eos_token = getattr(tokenizer, "eos_token", None)
@@ -2058,7 +2838,6 @@ def get_chat_template(
             string_vocab = tokenizer._tokenizer.to_str()
             # First check if new stop_word is in the tokenizer
             if stop_word in string_vocab:
-                # We shall swap them around
                 temporary_stop_token = "<|:__TEMP//STOP//TOKEN__:|>"
                 string_vocab = string_vocab.replace(old_eos_token, temporary_stop_token)
                 string_vocab = string_vocab.replace(stop_word, old_eos_token)
@@ -2096,22 +2875,13 @@ def get_chat_template(
             f"{CHAT_TEMPLATES.keys()}"
         )
 
-    # Careful on Gemma
-    # bos_token is a must or else losses become too high
+    # bos_token is a must on Gemma or losses become too high.
     if IS_GEMMA and not chat_template.startswith(("{{ bos_token }}", "{{- bos_token }}")):
         chat_template = "{{ bos_token }}" + chat_template
 
-    # For ShareGPT role -> from and content -> value
-    # The spliced values land inside Jinja literals, so escape them.
-    new_chat_template = chat_template\
-        .replace("'role'",      "'" + _escape_jinja_literal(mapping["role"])      + "'")\
-        .replace("'content'",   "'" + _escape_jinja_literal(mapping["content"])   + "'")\
-        .replace("'user'",      "'" + _escape_jinja_literal(mapping["user"])      + "'")\
-        .replace("'assistant'", "'" + _escape_jinja_literal(mapping["assistant"]) + "'")
-
     if use_zoo_tokenizer_patch:
-        # Unsloth MLX avoids the model-utils tokenizer wrapper because that
-        # import path pulls in Torch/GPU-specific modules before MLX training.
+        # Unsloth MLX avoids the model-utils tokenizer wrapper: that import path pulls Torch/GPU-specific
+        # modules in before MLX training.
         from unsloth_zoo.tokenizer_utils import patch_tokenizer
     else:
         from .models._utils import patch_tokenizer
@@ -2120,15 +2890,36 @@ def get_chat_template(
 
     # If not normal HF, we add a check to make old templates work
     if mapping != {"role" : "role", "content" : "content", "user" : "user", "assistant" : "assistant"}:
+        role, content, user, assistant = (
+            "'" + _escape_jinja_literal(mapping[key]) + "'"
+            for key in ("role", "content", "user", "assistant")
+        )
+        # Per turn, not from messages[0]: datasets rows carry None for the other schema's columns.
         chat_template = \
-            "{% if 'role' in messages[0] %}" + \
-            chat_template + \
-            "{% else %}" + \
-            new_chat_template + \
-            "{% endif %}"
-    else:
-        chat_template = new_chat_template
+            "{%- set unsloth_roles = {" + user + " : 'user', " + assistant + " : 'assistant'} -%}" + \
+            "{%- set sharegpt = namespace(messages = []) -%}" + \
+            "{%- for message in messages -%}" + \
+            "{%- set mapped_role = message.get(" + role + ") -%}" + \
+            "{%- set mapped_content = message.get(" + content + ") -%}" + \
+            "{%- if mapped_role is not none and mapped_content is not none -%}" + \
+            "{%- set message = dict(message, role = unsloth_roles.get(mapped_role, mapped_role), content = mapped_content) -%}" + \
+            "{%- else -%}" + \
+            "{%- if mapped_role is not none -%}" + \
+            "{%- set message = dict(message, role = unsloth_roles.get(mapped_role, mapped_role)) -%}" + \
+            "{%- endif -%}" + \
+            "{%- if mapped_content is not none -%}" + \
+            "{%- set message = dict(message, content = mapped_content) -%}" + \
+            "{%- elif " + content + " in message and message.get('content') is none -%}" + \
+            "{%- set message = dict(message, content = none) -%}" + \
+            "{%- endif -%}" + \
+            "{%- endif -%}" + \
+            "{%- set sharegpt.messages = sharegpt.messages + [message] -%}" + \
+            "{%- endfor -%}" + \
+            "{%- set messages = sharegpt.messages %}" + \
+            chat_template
 
+    # Only templates that bake the message in pass it on; applied after create_ollama_modelfile picks the template.
+    ollama_system_message = system_message if "{system_message}" in chat_template else None
     chat_template, system_message = _change_system_message(chat_template, type_chat_template, system_message)
 
     tokenizer.chat_template = chat_template
@@ -2145,16 +2936,32 @@ def get_chat_template(
     if not same_padding_token:
         if old_pad_token != new_pad_token: tokenizer.pad_token = old_pad_token
 
-    # stopping_criteria = create_stopping_criteria(tokenizer, stop_word)
 
-    # Patch saving functions
-    if patch_saving and not is_mlx_backend:
+    # Hand back the processor, not the tokenizer it carried: it renders chat templates off its own
+    # attribute, and vocab edits may have rebuilt the tokenizer and remapped eos; models/vision.py
+    # mirrors these onto the processor, so refresh them here or that copy goes stale.
+    if _processor is not None:
+        # GGUF export unwraps the processor before it builds the Ollama Modelfile.
+        tokenizer._ollama_modelfile = ollama_modelfile
+        tokenizer._ollama_system_message = ollama_system_message
+        _processor.tokenizer = tokenizer
+        _processor.chat_template = chat_template
+        for _token in ("bos_token", "eos_token", "pad_token",):
+            if hasattr(tokenizer, _token):
+                setattr(_processor, _token, getattr(tokenizer, _token))
+                setattr(_processor, _token + "_id", getattr(tokenizer, _token + "_id"))
+        tokenizer = _processor
+
+    if patch_saving and not is_light_backend:
         from .save import patch_saving_functions
-        tokenizer = patch_saving_functions(tokenizer)
+        tokenizer = patch_saving_functions(tokenizer, vision = _processor is not None)
 
-    # Add Ollama
     tokenizer._ollama_modelfile = ollama_modelfile
+    tokenizer._ollama_system_message = ollama_system_message
     tokenizer._system_message   = system_message
+    tokenizer._unsloth_chat_template_name = (
+        (template_name, chat_template) if template_name is not None else None
+    )
 
     # Re-wrap so the trainer gets the same TokenizerWrapper type back.
     if _mlx_tokenizer_wrapper is not None:
@@ -2167,7 +2974,7 @@ def get_chat_template(
             getattr(tokenizer, "chat_template", None) is not None
         )
         tokenizer = _mlx_tokenizer_wrapper
-    return tokenizer#, stopping_criteria
+    return enable_tokenizers_v1(tokenizer)
 
 
 def remove_special_tokens(tokenizer, prompt):
@@ -2178,9 +2985,17 @@ def remove_special_tokens(tokenizer, prompt):
     return prompt
 
 
+# The prompt is rendered with str.format, so `{{` / `}}` are literal braces, not columns.
+_ESCAPED_BRACES_RE = re.compile(r"\{\{|\}\}")
+_COLUMN_RE = re.compile(r"\{(.+?)\}")
+
+
+def _column_names_in(text):
+    return _COLUMN_RE.findall(_ESCAPED_BRACES_RE.sub("", text))
+
+
 def _parse_combined_prompt(combined_prompt, dataset):
-    # Find {...}
-    possible_columns = re.findall(r"\{(.+?)\}", combined_prompt)
+    possible_columns = _column_names_in(combined_prompt)
     dataset_columns = set(dataset.column_names)
     for column in possible_columns:
         if column not in dataset_columns:
@@ -2189,30 +3004,25 @@ def _parse_combined_prompt(combined_prompt, dataset):
                 f"Only allowed columns are {list(dataset_columns)}"
             )
 
-    # Find [[...]]
     optional_prompts = list(re.finditer(r"\[\[.+?\]\]", combined_prompt, flags = re.DOTALL | re.MULTILINE))
     optional_prompts = [(x.span(), x.group(0)) for x in optional_prompts]
 
     final_optional_prompts = []
     if len(optional_prompts) != 0:
-        # Add left
         left = optional_prompts[0]
         l = left[0][0]
         if l != 0: final_optional_prompts.append(combined_prompt[:l])
 
-        # Add in between
         for left, right in zip(optional_prompts[:-1], optional_prompts[1:]):
             l, r = left[0][-1], right[0][0]
             final_optional_prompts.append(left)
             if l != r: final_optional_prompts.append(combined_prompt[l : r])
         final_optional_prompts.append(optional_prompts[-1])
 
-        # Add right
         right = optional_prompts[-1]
         r = right[0][1]
         if r != len(combined_prompt): final_optional_prompts.append(combined_prompt[r:])
     else:
-        # Just add in the entire string
         final_optional_prompts.append(combined_prompt)
 
     check_combined = "".join(x if type(x) is str else x[1] for x in final_optional_prompts)
@@ -2228,14 +3038,14 @@ def _create_formatter(possible_columns, final_optional_prompts, user_column_name
 
     for j, optional_prompt in enumerate(final_optional_prompts):
         if type(optional_prompt) is str:
-            needed_columns = re.findall(r"\{(.+?)\}", optional_prompt)
+            needed_columns = _column_names_in(optional_prompt)
             formatter_templates.append(("required", optional_prompt, needed_columns))
             merged_prompt_parts.append(optional_prompt)
             continue
 
         _, prompt = optional_prompt
         prompt = prompt[2:-2]
-        needed_columns = re.findall(r"\{(.+?)\}", prompt)
+        needed_columns = _column_names_in(prompt)
         if len(needed_columns) == 0:
             raise IndexError("Unsloth: Optional [[...]] blocks must contain at least 1 {column}.")
         optional_name = f"__optional_{j}__"
@@ -2255,12 +3065,7 @@ def _create_formatter(possible_columns, final_optional_prompts, user_column_name
 
         texts = []
         for row_idx in range(n_rows):
-            # Coerce missing (None) columns to "" so they do not render as the
-            # literal string "None" in the emitted text. In a [[...]] block only
-            # the first column gates the block, so a later column can still be
-            # None here; required columns can be None too. Coercing at the source
-            # covers both; since None is now "", the gate below only needs to
-            # test for "" (an empty first column still drops the block).
+            # Coerce missing (None) columns to "" so they do not render as the literal string "None".
             row_values = {
                 column: ("" if (value := examples[column][row_idx]) is None else value)
                 for column in columns
@@ -2317,9 +3122,8 @@ def to_sharegpt(
         formatter = _create_formatter(possible_columns, final_optional_prompts, merged_column_name)
         dataset = dataset.map(formatter, batched = True, desc = "Merging columns")
     elif merged_column_name not in dataset.column_names:
-        # Without a merged_prompt there is nothing to build the input from, so the
-        # column has to be there already. Running the formatter anyway would fill
-        # merged_column_name with empty strings and silently blank every human turn.
+        # Without a merged_prompt there is nothing to build the input from. Running the formatter anyway
+        # would fill merged_column_name with empty strings and silently blank every human turn.
         raise KeyError(
             f"Unsloth: `to_sharegpt` needs an input column named '{merged_column_name}', "
             f"but the dataset has {dataset.column_names}. Pass `merged_column_name` to "
@@ -2334,10 +3138,8 @@ def to_sharegpt(
                 "Unsloth: Input and output columns must have matching batch lengths. "
                 f"Got {len(users)} {merged_column_name} rows and {len(assistants)} {output_column_name} rows."
             )
-        # A null cell is an absent value, not the word "None". _create_formatter
-        # already coalesces it on the merged path, and skipping the merge must
-        # not reintroduce it; the output column never went through that path at
-        # all, so it leaked here either way.
+        # A null cell is an absent value, not the word "None": _create_formatter coalesces it on the merged
+        # path, and the output column never went through that path at all.
         texts = [
             [
                 {"from" : "human", "value" : "" if user      is None else str(user)     },
@@ -2351,11 +3153,9 @@ def to_sharegpt(
         __convert_to_sharegpt__,
         batched = True,
         desc = "Converting to ShareGPT",
-        # Remove unused columns!
         remove_columns = dataset.column_names if remove_unused_columns else None,
     )
 
-    # Randomnly concat conversations to create a long stream!
     from datasets import concatenate_datasets
     n_extensions = max(conversation_extension-1, 0)
     if n_extensions == 0: return dataset
@@ -2364,10 +3164,10 @@ def to_sharegpt(
     all_shuffled = [dataset]
     for j in range(1, n_extensions+1):
         shuffled = dataset.shuffle(seed = random_state+j).rename_columns({"conversations0" : f"conversations{j}"})
-        all_shuffled.append(shuffled)
+        # Kept caller columns live on copy 0; repeating them makes axis=1 concat fail.
+        all_shuffled.append(shuffled.select_columns([f"conversations{j}"]))
     dataset = concatenate_datasets(all_shuffled, axis = 1)
 
-    # Combine them into 1
     n_extensions += 1
     conversation_columns = [f"conversations{j}" for j in range(n_extensions)]
     def __combine_conversations__(examples):
@@ -2384,51 +3184,66 @@ def to_sharegpt(
         __combine_conversations__,
         batched = True,
         desc = "Extending conversations",
-        # Remove unused columns!
-        remove_columns = dataset.column_names if remove_unused_columns else None,
+        remove_columns = dataset.column_names if remove_unused_columns else conversation_columns,
     )
     return dataset
 
 
 def get_ollama_eos_tokens(tokenizer, extra_eos_tokens = []):
-    added_tokens_decoder = tokenizer.added_tokens_decoder.values()
-    added_tokens_decoder = [str(x) for x in added_tokens_decoder]
+    # Non-special HTML tags (Gemma's `<b>`, `<table>`) are answer text, never turn delimiters.
+    html_tags = {
+        "a", "abbr", "article", "b", "blockquote", "body", "br", "button", "caption", "cite",
+        "code", "dd", "del", "div", "dl", "dt", "em", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "i", "iframe", "img",
+        "input", "ins", "label", "li", "link", "main", "mark", "meta", "nav", "ol", "p", "pre",
+        "q", "script", "section", "small", "span", "strong", "style", "sub", "sup", "table",
+        "tbody", "td", "tfoot", "th", "thead", "title", "tr", "u", "ul",
+    }
+    added_tokens_decoder = [
+        str(x) for x in tokenizer.added_tokens_decoder.values()
+        if getattr(x, "special", True)
+        or not (str(x).startswith("<") and str(x).endswith(">") and str(x)[1:-1].lstrip("/") in html_tags)
+    ]
 
-    # Remove added_tokens_decoder duplicates
-    added_tokens_decoder = list(set(added_tokens_decoder) - set(extra_eos_tokens))
+    # Longest first, never through a set: the collapse below rewrites joined_text as it goes,
+    # so a family member must be seen before any shorter token sharing its prefix (`<unused0>`
+    # before `<unk>`), and set() order over strings varies with PYTHONHASHSEED.
+    skip_eos_tokens = set(extra_eos_tokens)
+    added_tokens_decoder = sorted(
+        (x for x in dict.fromkeys(added_tokens_decoder) if x not in skip_eos_tokens),
+        key = len,
+        reverse = True,
+    )
 
     # Remove BOS
     if getattr(tokenizer, "bos_token", None) is not None:
         added_tokens_decoder = [x for x in added_tokens_decoder if x != tokenizer.bos_token]
 
     repeated_tokens = []
-    # Join all vocab
     joined_text = "\x01\x00".join(added_tokens_decoder)
     for token in added_tokens_decoder:
         n = len(token)
         repeated_counts = joined_text.count(token[:n//2])
-        # Try finding longer than 1/2 of the token in the rest
-        # For eg <|reserved_special_token_0|>, <|reserved_special_token_1|>
+        # Longer than half the token, for e.g. <|reserved_special_token_0|> vs <|reserved_special_token_1|>.
         if repeated_counts > 2:
             for j in range(n//2+1, n):
                 if joined_text.count(token[:j]) < repeated_counts:
                     j -= 1
-                    # Remove repeated tokens to reduce search space
-                    joined_text = joined_text.replace(token[:j], "")
-                    repeated_tokens.append(token[:j])
+                    # A run ending at n//2 ("<", "</", "e") sits inside unrelated tokens: removing it rewrites them all.
+                    if j > n // 2:
+                        joined_text = joined_text.replace(token[:j], "")
+                        repeated_tokens.append(token[:j])
                     break
 
-    # Remove duplicates
     split = joined_text.split("\x01\x00")
     final_eos_tokens = [old for old, new in zip(added_tokens_decoder, split) if old == new]
     final_eos_tokens += extra_eos_tokens
     final_eos_tokens += repeated_tokens
 
-    # Remove new lines, spaces and HTML tags
     filtered_eos_tokens = []
     for token in final_eos_tokens:
-        if   token.count("\n") == len(token): continue
-        elif token.count("▁") == len(token): continue
+        # Whitespace-only stops ("\t", "\n\n", "▁▁") end generation at the first indent.
+        if   not token.replace("▁", "").strip(): continue
         elif token.startswith("<") and len(token) <= 2: continue
         elif token.startswith("</") and len(token) == 3: continue
         filtered_eos_tokens.append(token)
@@ -2463,11 +3278,19 @@ extra_eos_tokens = None,
 
     You must use {INPUT}, {OUTPUT} twice, and {SYSTEM} is optional.
     """
-    # Strip only the left: trailing whitespace can be part of the repeated example
-    # (e.g. "{OUTPUT}\n"). Accidental trailing whitespace (#992) is retried on failure.
+    # Strip only the left: trailing whitespace can be part of the repeated example (e.g. "{OUTPUT}\n").
+    # Accidental trailing whitespace (#992) is retried on failure.
     chat_template = chat_template.lstrip()
 
     assert(tokenizer is not None)
+
+    # A multimodal checkpoint hands over a processor, which carries the text tokenizer
+    # in `.tokenizer`. Everything below is tokenizer-shaped -- get_vocab, name_or_path,
+    # calling it on a string -- and this returns a template, never the tokenizer, so
+    # unwrap one way and there is nothing to re-attach. Match ProcessorMixin explicitly:
+    # tokenizer backends such as MistralCommonBackend also expose `.tokenizer`.
+    if isinstance(tokenizer, ProcessorMixin):
+        tokenizer = tokenizer.tokenizer
 
     if extra_eos_tokens is None: extra_eos_tokens = []
     elif type(extra_eos_tokens) is str: extra_eos_tokens = [extra_eos_tokens,]
@@ -2496,31 +3319,28 @@ extra_eos_tokens = None,
             "Unsloth: Your tokenizer does not have an EOS token? Please provide one via extra_eos_tokens!"
         )
 
-    # Check tokenizer types
     tokenizer_name = tokenizer.name_or_path.lower()
     if tokenizer_name.startswith(("unsloth/llama-3-8b-instruct", "unsloth/llama-3-70b-instruct")):
-        # Add <|eot_id|>
         extra_eos_tokens.append("<|eot_id|>")
     elif ("<|eot_id|>" in extra_eos_tokens or "<|eot_id|>" in chat_template) and \
         tokenizer_name.startswith(("unsloth/llama-3-8b", "unsloth/llama-3-70b")):
-        # Warn
         logger.warning(
             "Unsloth: Base llama-3 models did not train <|eot_id|>.\n"\
             "Please use the instruct version or use <|end_of_text|>"
         )
-    # dict.fromkeys, not set: `extra_eos_tokens.insert(0, tokenizer.eos_token)` above
-    # sets a priority that `extra_eos_tokens[0]` relies on when appending the EOS.
+    # dict.fromkeys, not set: extra_eos_tokens.insert(0, tokenizer.eos_token) above sets a priority that
+    # extra_eos_tokens[0] relies on when appending the EOS.
     extra_eos_tokens = list(dict.fromkeys(extra_eos_tokens))
 
     count_eos = 0
     for eos in extra_eos_tokens:
         count_eos += len(re.findall(r"{OUTPUT}" + re.escape(eos), chat_template))
 
-    # This forces you to provide 2 input and outputs
+    # This forces the caller to provide 2 input/output pairs.
     final_combined_check = False
 
     try:
-        # O(N^2) search finding 2 repeatted pieces of text
+        # O(N^2) search for 2 repeated pieces of text.
         j = len(chat_template)-1
         at_least_one = False
         while j > 0:
@@ -2536,19 +3356,15 @@ extra_eos_tokens = None,
         # Must be equivalent to left
         final_combined_check = True
 
-        # Repeatted text
         instruction_response = chat_template[j:]
         if instruction_response.count("{INPUT}") != 1 or instruction_response.count("{OUTPUT}") != 1:
             raise RuntimeError(error_msg)
 
-        # 1st System, Instruction, Output pair
         left  = chat_template[:j]
-        # 2nd Instruction, Output pair
         right = chat_template[j:]
 
         final_combined_check = left if final_combined_check else chat_template
 
-        # Isolate input
         # Regex alternations prefer the first match, so match prefix tokens last.
         eos_tokens_for_matching = sorted(extra_eos_tokens, key = len, reverse = True)
         extra_eos_tokens_regex = "|".join(f"(?:{re.escape(x)})" for x in eos_tokens_for_matching)
@@ -2563,14 +3379,11 @@ extra_eos_tokens = None,
         input_end = input_end.span(0)[1]
         input_part = right[:input_end]
 
-        # Isolate output
         output_part = right[input_end:]
 
-        # Isolate system
         where_system = left.find(input_part)
         system_part = left[:where_system if where_system != -1 else len(left)]
 
-        # Check if the user provided a correct prompt
         combined = system_part + input_part + output_part
         if combined != final_combined_check:
             combined_changed = combined            .replace('\n', '\\n')
@@ -2582,8 +3395,8 @@ extra_eos_tokens = None,
                 f"{left_changed}"
             )
     except:
-        # Accidental trailing whitespace (#992) desyncs the two-example detection,
-        # so retry once without it. Templates that parse as-is are never altered.
+        # Accidental trailing whitespace (#992) desyncs the two-example detection, so retry once without it.
+        # Templates that parse as-is are never altered.
         rstripped_chat_template = chat_template.rstrip()
         if rstripped_chat_template != chat_template:
             try:
@@ -2648,9 +3461,8 @@ extra_eos_tokens = None,
         eos = extra_eos_tokens[0]
         output_part = output_part + eos
 
-    # Ollama modelfile parts
 
-    # Check bos_token is in system prompt
+    # bos_token must be in the system prompt.
     ollama_system = system_part
     has_bos_token = False
     always_bos_token = False
@@ -2659,7 +3471,6 @@ extra_eos_tokens = None,
         if ollama_system.startswith(tokenizer.bos_token):
             has_bos_token = True
             ollama_system = ollama_system[len(tokenizer.bos_token):]
-    # Check system
     if "{SYSTEM}" in ollama_system:
         system_modelfile = "{{ if .System }}" + ollama_system.replace("{SYSTEM}", "{{ .System }}") + "{{ end }}"
     else:
@@ -2667,20 +3478,17 @@ extra_eos_tokens = None,
     input_modelfile  = "{{ if .Prompt }}" + input_part .replace("{INPUT}",  "{{ .Prompt }}") + "{{ end }}"
     output_modelfile = output_part.replace("{OUTPUT}", "{{ .Response }}")
 
-    # Ollama EOS
     ollama_eos = get_ollama_eos_tokens(tokenizer, extra_eos_tokens)
     ollama_eos = '\n'.join(f'PARAMETER stop "{eos}"' for eos in ollama_eos)
 
-    # Add temperature and min_p to counteract gibberish
+    # Temperature and min_p counteract gibberish.
     ollama_eos += "\nPARAMETER temperature 1.5\nPARAMETER min_p 0.1"
 
-    # Ollama modelfile
     part = '"""'
     modelfile = 'FROM {__FILE_LOCATION__}\n\n'\
     'TEMPLATE ' + part + system_modelfile + input_modelfile + output_modelfile + \
         part + '\n\n' + ollama_eos
 
-    # HF Jinja Chat template
     def process(part, which, content = "message['content']"):
         # Escape the literal pieces only; the placeholder becomes Jinja syntax below.
         part = which.join(_escape_jinja_literal(piece) for piece in part.split(which))
@@ -2709,7 +3517,6 @@ extra_eos_tokens = None,
             "{{ '" + _escape_jinja_literal(output_part[:output_part.find("{OUTPUT}")]) + "' }}"\
         "{% endif %}"
 
-    # Now add system prompt to jinja
     if len(system_part) != 0:
         # Strip the BOS while raw: an escaped bos_token no longer matches.
         if has_bos_token:
@@ -2735,14 +3542,13 @@ extra_eos_tokens = None,
                 "{% set loop_messages = messages %}"\
             "{% endif %}"
         elif "{SYSTEM}" in system_part:
-            # Only bind loop_messages when the template can render a caller system
-            # message. A static prefix with no {SYSTEM} must still raise, not drop it.
+            # Only bind loop_messages when the template can render a caller system message; a static prefix with
+            # no {SYSTEM} must still raise, not drop it.
             partial_system += "{% else %}"\
                 "{% set loop_messages = messages %}"\
             "{% endif %}"
         else:
-            # Emit a static prefix on both branches so the collapse below
-            # makes it unconditional.
+            # Emit a static prefix on both branches so the collapse below makes it unconditional.
             partial_system += "{% else %}"\
                 "{{ " + system_expr + " }}"\
                 "{% set loop_messages = messages %}"\
@@ -2880,11 +3686,14 @@ extra_eos_tokens = None,
 
     tokenizer.chat_template = jinja_template
     tokenizer._ollama_modelfile = modelfile
+    # This Modelfile already holds default_system_message; drop one left by an earlier get_chat_template.
+    tokenizer._ollama_system_message = None
     tokenizer._unsloth_input_part  = input_part
     tokenizer._unsloth_output_part = output_part
     if hasattr(tokenizer, "tokenizer"):
         tokenizer.tokenizer.chat_template = jinja_template
         tokenizer.tokenizer._ollama_modelfile = modelfile
+        tokenizer.tokenizer._ollama_system_message = None
         tokenizer.tokenizer._unsloth_input_part  = input_part
         tokenizer.tokenizer._unsloth_output_part = output_part
 
@@ -2904,25 +3713,28 @@ def create_stopping_criteria(tokenizer, stop_word = "eos_token"):
     class StoppingCriteriaSub(StoppingCriteria):
         __slots__ = "stop_token", "single_match", "length",
 
-        def __init__(self, stops = "eos_token", device = "cuda", encounters = 1):
+        def __init__(self, stops = "eos_token", encounters = 1):
             super().__init__()
             if stops == "eos_token":
-                self.stop_token = torch.tensor(tokenizer.eos_token_id, device = "cuda")
+                self.stop_token = torch.tensor(tokenizer.eos_token_id)
                 self.length = 1
             else:
                 self.stop_token = tokenizer(["\n" + stops], add_special_tokens = False, return_tensors = "pt")
-                self.stop_token = self.stop_token.input_ids.ravel()[1:].to("cuda")
+                self.stop_token = self.stop_token.input_ids.ravel()[1:]
                 self.length = self.stop_token.shape[0]
             self.single_match = self.length == 1
 
-        def __call__(self, input_ids: LongTensor, scores: FloatTensor) -> bool:
-            input_ids = input_ids.ravel()
-            last_token = input_ids[-1]
-            if self.single_match and (last_token == self.stop_token): return True
-
-            if input_ids.shape[0] >= self.length and \
-                (input_ids[-self.length:] == self.stop_token).all(): return True
-            return False
+        def __call__(self, input_ids: LongTensor, scores: FloatTensor):
+            single_sequence = input_ids.ndim == 1
+            if single_sequence:
+                input_ids = input_ids.unsqueeze(0)
+            if self.stop_token.device != input_ids.device:
+                self.stop_token = self.stop_token.to(input_ids.device)
+            if input_ids.shape[-1] < self.length:
+                matches = torch.zeros(input_ids.shape[0], dtype = torch.bool, device = input_ids.device)
+            else:
+                matches = (input_ids[:, -self.length:] == self.stop_token).all(dim = -1)
+            return matches.item() if single_sequence else matches
     stopping_criteria = StoppingCriteriaList([StoppingCriteriaSub(stops = stop_word)])
     return stopping_criteria
 
@@ -2937,7 +3749,6 @@ def test_chat_templates():
         {"role": "user", "content": "  No it's 100% 5! "},
     ]
 
-    # Zephyr
     from transformers import AutoTokenizer
     template = zephyr_template
     correct_tokenizer = AutoTokenizer.from_pretrained("HuggingFaceH4/zephyr-7b-beta")
@@ -2946,7 +3757,6 @@ def test_chat_templates():
     our_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
     assert(correct_prompt == our_prompt)
 
-    # Chatml
     template = chatml_template
     correct_tokenizer = AutoTokenizer.from_pretrained("teknium/OpenHermes-2.5-Mistral-7B")
     correct_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
@@ -2954,7 +3764,6 @@ def test_chat_templates():
     our_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
     assert(correct_prompt == our_prompt)
 
-    # Mistral
     template = mistral_template
     correct_tokenizer = AutoTokenizer.from_pretrained("mistralai/Mistral-7B-Instruct-v0.2")
     correct_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
@@ -2962,7 +3771,6 @@ def test_chat_templates():
     our_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
     assert(correct_prompt == our_prompt)
 
-    # Llama
     template = llama_template
     correct_tokenizer = AutoTokenizer.from_pretrained("unsloth/llama-2-7b-chat")
     correct_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
@@ -2970,7 +3778,6 @@ def test_chat_templates():
     our_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
     assert(correct_prompt == our_prompt)
 
-    # Vicuna
     try:
         from fastchat.conversation import get_conv_template
     except:
@@ -3003,17 +3810,15 @@ def test_chat_templates():
     correct_prompt = correct_tokenizer.bos_token + correct_prompt.get_prompt()
     correct_tokenizer.chat_template = template
     our_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
-    # We add </s> ourselves
+    # </s> is added here rather than by the template.
     assert(correct_prompt == our_prompt.replace("</s>", ""))
 
-    # Gemma
     correct_tokenizer = AutoTokenizer.from_pretrained("unsloth/gemma-7b-it")
     correct_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
     correct_tokenizer.chat_template = gemma_template
     our_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
     assert(our_prompt == correct_prompt)
 
-    # Llama-3
     template = llama3_template
     correct_tokenizer = AutoTokenizer.from_pretrained("unsloth/llama-3-8b-Instruct")
     correct_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
@@ -3021,7 +3826,6 @@ def test_chat_templates():
     our_prompt = correct_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
     assert(correct_prompt == our_prompt)
 
-    # Phi-3
     template = phi3_template
     correct_tokenizer = AutoTokenizer.from_pretrained("microsoft/Phi-3-mini-4k-instruct")
     correct_prompt = correct_tokenizer.apply_chat_template(messages[1:], tokenize = False, add_generation_prompt = True)
@@ -3055,8 +3859,8 @@ def test_hf_gguf_equivalence(tokenizer, gguf_model = "./model-unsloth.F16.gguf")
 
     ### Response:
     {}""".format(
-        "Describe the city given eloquently.", # instruction
-        "The lost city of Atlantis.", # input
+        "Describe the city given eloquently.",
+        "The lost city of Atlantis.",
         "", # output - leave this blank for generation!
     )
     prompts = [ prompt, ]
@@ -3067,7 +3871,7 @@ def test_hf_gguf_equivalence(tokenizer, gguf_model = "./model-unsloth.F16.gguf")
         prompts.append(prompt)
 
     for prompt in prompts:
-        # Use a list of args with shell=False so prompt content is passed literally.
+        # A list of args with shell=False so prompt content is passed literally.
         command = [
             "./llama.cpp/llama-cli",
             "-m", gguf_model,

@@ -3,16 +3,9 @@
 
 """Turn collected Kaggle evidence into a job summary and an exit code.
 
-The only place that decides whether the workflow goes red, on a deliberately
-narrow line: red means the payload RAN on a T4 and disagreed with its
-assertions. Everything else is a warning, because Kaggle is a free service with
-a hard concurrency cap, a weekly quota and its own queue, any of which can stop
-the test from producing a result; if those turned a PR red the check would be
-noise within a week and ignored the one time it was right.
+The only place that decides whether the workflow goes red, on a deliberately narrow line: red means the payload RAN on a T4 and disagreed with its assertions. Everything else is a warning, because Kaggle is a free service with a hard concurrency cap, a weekly quota and its own queue, any of which can stop the test from producing a result; if those turned a PR red the check would be noise within a week and ignored the one time it was right.
 
-Exit codes:
-    0  passed, partially reported, or never ran
-    1  a payload ran and failed its assertions
+Exit codes: 0 passed, partially reported, or never ran; 1 a payload ran and failed its assertions.
 """
 
 from __future__ import annotations
@@ -40,7 +33,7 @@ def _fmt_metric(value) -> str:
     if value is None:
         return "-"
     if isinstance(value, float):
-        # NaN is a real fp16 gradient-scaler outcome, not a missing value.
+        # NaN is a real fp16 gradient-scaler outcome.
         if value != value:
             return "NaN (step skipped)"
         return f"{value:.6g}"
@@ -48,12 +41,7 @@ def _fmt_metric(value) -> str:
 
 
 def resolved_versions(report: dict) -> dict:
-    """The installed version of every watched package, whichever leg wrote it.
-
-    The SFT payload nests it under ``environment.resolved`` because its
-    environment block predates this and the committed reference carries that
-    shape; gpt-oss and GRPO write ``versions_flat`` at the top level.
-    """
+    """The installed version of every watched package, whichever leg wrote it. The SFT payload nests it under ``environment.resolved`` because its environment block predates this and the committed reference carries that shape; gpt-oss and GRPO write ``versions_flat`` at the top level."""
     flat = report.get("versions_flat")
     if isinstance(flat, dict):
         return flat
@@ -62,12 +50,7 @@ def resolved_versions(report: dict) -> dict:
 
 
 def version_table(reports: list) -> list[str]:
-    """Every leg's library set side by side, with what differs called out.
-
-    The payoff of a pinned control beside a canary: when the canary is the only
-    red leg, "which bump did it" is answered on the summary page, without
-    downloading an artifact or reconstructing an install log.
-    """
+    """Every leg's library set side by side, with what differs called out: when the canary is the only red leg beside a pinned control, "which bump did it" is answered on the summary page without downloading an artifact or reconstructing an install log."""
     columns = [(r.get("label", "?"), resolved_versions(r)) for r in reports]
     columns = [(label, versions) for label, versions in columns if versions]
     if len(columns) < 2:
@@ -92,9 +75,30 @@ def version_table(reports: list) -> list[str]:
     return lines
 
 
+# Duplicated rather than shared: both packages ship a `report` module, so sharing breaks imports.
+STUDIO_LABEL = "studio-gpu"
+
+
+def own_verdict(kernel_verdict: str, kernel_reason: str, reports: list, expect: int):
+    """This reporter's verdict over ITS OWN payloads, not the kernel's.
+
+    The launcher writes one verdict for the whole kernel, and since --with-studio that kernel holds two unrelated experiments. Reading the kernel verdict here means a failing training leg prints "Kaggle T4 smoke: FAIL" above a section listing zero failures, and a failing Studio payload prints the same over four green legs: both are the misleading-red twin of the green tick that tested nothing, and both send someone to read the wrong payload. So the verdict is recomputed from the filtered reports, keeping the kernel reason only when the two agree.
+
+    `infra` is deliberately not synthesised: with nothing of ours back, the kernel-level reason (quota, concurrency cap, a throttled push) is the only account of why, and it applies to every payload equally.
+    """
+    if not reports:
+        return (kernel_verdict if kernel_verdict == "infra" else "partial"), kernel_reason
+    failing = [r for r in reports if not r.get("passed")]
+    if failing:
+        return "fail", f"{len(failing)} of {len(reports)} payload(s) failed their assertions"
+    if len(reports) < expect:
+        return "partial", f"only {len(reports)} of {expect} payload(s) reported back"
+    return "pass", f"all {len(reports)} payload(s) passed"
+
+
 def render(report: dict) -> list[str]:
     lines = [
-        f"#### payload `{report.get('label', '?')}`  " f"model `{report.get('model', '?')}`",
+        f"#### payload `{report.get('label', '?')}`  model `{report.get('model', '?')}`",
         "",
     ]
     if report.get("probe"):
@@ -116,8 +120,6 @@ def render(report: dict) -> list[str]:
 
     config = report.get("config", {})
     if config:
-        # max_steps is up front: it decides whether the committed reference
-        # applies to this run at all.
         lines.append(
             f"Config: max_steps `{config.get('max_steps')}` - lr "
             f"`{config.get('learning_rate')}` - batch "
@@ -177,15 +179,9 @@ def render(report: dict) -> list[str]:
                 "configuration, so nothing was compared."
             )
         elif ref.get("note"):
-            # A refusal, not a deviation: the deviations list is empty for
-            # these, so printing it alone would read like a clean result.
             lines.append(f"Reference band: **{status}** - {ref['note']}")
         else:
             lines.append(f"Reference band: **{status}** - {ref.get('deviations')}")
-        # What the band did NOT compare, up front rather than buried in the
-        # evidence. A key the reference predates is skipped, not refused ("it
-        # does not say" is not "it differs"), but an invisible skip reads as a
-        # check that ran, and a pin can sit unchecked for months that way.
         unchecked = ref.get("config_unchecked")
         if unchecked:
             lines.append(
@@ -212,7 +208,7 @@ def render(report: dict) -> list[str]:
     compiled = report.get("compile")
     if compiled:
         if not compiled.get("available"):
-            lines.append(f"torch.compile: **unreadable** - " f"{compiled.get('error')}")
+            lines.append(f"torch.compile: **unreadable** - {compiled.get('error')}")
         else:
             lines.append(
                 f"torch.compile: {compiled.get('unique_graphs')} unique "
@@ -223,6 +219,24 @@ def render(report: dict) -> list[str]:
                     if compiled.get("unique_graphs")
                     else " **Zero graphs means the run was entirely eager.**"
                 )
+            )
+        lines.append("")
+
+    phases = report.get("load_phases")
+    if phases:
+        if phases.get("fetch_seconds") is None:
+            lines.append(
+                f"Load {phases.get('total_seconds')}s, split unknown: the fetch "
+                f"timer never attached, so this run says nothing about it."
+            )
+        else:
+            rate = phases.get("fetch_mb_s")
+            lines.append(
+                f"Load {phases.get('total_seconds')}s = fetch "
+                f"{phases.get('fetch_seconds')}s "
+                f"({phases.get('fetch_mb')} MB"
+                + (f" at {rate} MB/s" if rate else "")
+                + f") + weight load {phases.get('weight_load_seconds')}s."
             )
         lines.append("")
 
@@ -237,8 +251,7 @@ def render(report: dict) -> list[str]:
 
     history = report.get("log_history")
     if history:
-        # GRPO: loss is ~0 by construction at num_iterations=1 and beta=0, so
-        # reward and reward_std are what is worth showing.
+        # GRPO loss is ~0 by construction here, so show reward instead.
         lines += ["| step | reward | reward_std |", "| --- | --- | --- |"]
         for entry in history:
             if entry.get("reward") is None:
@@ -278,15 +291,8 @@ SENTINELS = (
 
 
 def kernel_log_text(evidence: Path) -> str:
-    """The kernel log as flat text, whichever shape Kaggle returned it in.
-
-    Kaggle's `kernels/output` returns the log as a JSON array of
-    ``{stream_name, time, data}`` records, not as text, so reading the file
-    directly shows a wall of JSON with one word of message per line.
-    """
+    """The kernel log as flat text, whichever shape Kaggle returned it in: `kernels/output` returns a JSON array of ``{stream_name, time, data}`` records, not text, so reading the file directly shows a wall of JSON with one word of message per line."""
     chunks = []
-    # rglob: a run is several kernels, each collecting into its own directory,
-    # so there is no single kernel.log any more.
     for path in sorted(evidence.rglob("kernel.log")):
         raw = path.read_text(encoding = "utf-8", errors = "replace")
         try:
@@ -301,14 +307,58 @@ def kernel_log_text(evidence: Path) -> str:
     return "".join(chunks)
 
 
-def diagnostic_lines(evidence: Path, limit: int = 40) -> list[str]:
-    """The lines of the kernel log worth putting in front of a human.
+PREFETCH_SENTINEL = "KAGGLE_CI_PREFETCH"
 
-    A kernel that finished but reported nothing is the hardest outcome to read:
-    no metrics to show, cause buried in an artifact nobody downloads. Both real
-    instances so far, a dependency probe that mis-ordered its imports and a
-    generated cell with a syntax error, were one grep away in this log.
+
+def prefetch_table(evidence: Path) -> list[str]:
+    """What the prefetch lane actually achieved, from the kernel log.
+
+    This is the instrument, not decoration. The gpt-oss download time was never measured (an earlier estimate of "~282s" was subtraction) and the whole leg order is arranged around it, so putting the number in the job summary is what lets the next person confirm or reject the reorder without downloading an artifact, including the case where it did not pay for itself.
+
+    Absent on a kernel built without the lane, which reads as no section at all rather than as a table of zeroes.
     """
+    text = kernel_log_text(evidence)
+    if not text:
+        return []
+    records = []
+    for line in text.splitlines():
+        marker = PREFETCH_SENTINEL + " "
+        if marker in line:
+            try:
+                records.append(json.loads(line.split(marker, 1)[1]))
+            except (ValueError, IndexError):
+                continue
+    if not records:
+        return []
+    lines = [
+        "#### model prefetch",
+        "",
+        "| repo | ok | download s | MB/s | GB | transport | attempts |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for r in records:
+        gb = round((r.get("bytes") or 0) / 1e9, 2)
+        lines.append(
+            f"| `{r.get('repo', '?')}` | {'yes' if r.get('ok') else '**NO**'} | "
+            f"{r.get('download_seconds') if r.get('download_seconds') is not None else '-'} | "
+            f"{r.get('mb_per_s') if r.get('mb_per_s') is not None else '-'} | {gb} | "
+            f"{r.get('transport', '?')} | {r.get('attempts', '?')} |"
+        )
+    failed = [r for r in records if not r.get("ok")]
+    lines.append("")
+    if failed:
+        lines.append(
+            f"{len(failed)} of {len(records)} prefetch(es) failed. This does not fail "
+            "the run -- the leg downloads the model itself -- but the leg order in "
+            "`legs.KERNELS` is arranged around this lane working, so the makespan "
+            "above is the fallback rather than the intended one."
+        )
+        lines.append("")
+    return lines
+
+
+def diagnostic_lines(evidence: Path, limit: int = 40) -> list[str]:
+    """The lines of the kernel log worth putting in front of a human. A kernel that finished but reported nothing is the hardest outcome to read: no metrics to show, cause buried in an artifact nobody downloads. Both real instances so far, a dependency probe that mis-ordered its imports and a generated cell with a syntax error, were one grep away in this log."""
     text = kernel_log_text(evidence)
     if not text:
         return []
@@ -338,6 +388,10 @@ def main() -> int:
     reason = result.get("reason", "")
     reports = result.get("reports", [])
 
+    # Studio reports share this prefix but are a different shape; kaggle_studio_ci/report.py renders them.
+    reports = [r for r in reports if r.get("label") != STUDIO_LABEL]
+    verdict, reason = own_verdict(verdict, reason, reports, args.expect)
+
     header = {
         "pass": "### Kaggle T4 smoke: PASS",
         "fail": "### Kaggle T4 smoke: FAIL",
@@ -349,7 +403,7 @@ def main() -> int:
     for kernel in result.get("kernels") or []:
         if kernel.get("slug"):
             lines.append(
-                f"Kernel: `{kernel['slug']}` (private), terminal " f"state `{kernel.get('state')}`."
+                f"Kernel: `{kernel['slug']}` (private), terminal state `{kernel.get('state')}`."
             )
         else:
             lines.append(
@@ -358,11 +412,11 @@ def main() -> int:
             )
     if not result.get("kernels") and result.get("slug"):
         lines.append(
-            f"Kernel: `{result['slug']}` (private), terminal state "
-            f"`{result.get('kernel_state')}`."
+            f"Kernel: `{result['slug']}` (private), terminal state `{result.get('kernel_state')}`."
         )
     lines.append("")
 
+    lines += prefetch_table(evidence)
     lines += version_table(reports)
     for report in reports:
         lines += render(report)
@@ -383,8 +437,7 @@ def main() -> int:
             "causes: the Kaggle account was at its 2-kernel concurrency cap, "
             "the weekly GPU quota was exhausted, or the push was throttled.",
             "",
-            "Re-run with the `kaggle-t4-ci` label or a manual dispatch to "
-            "force another attempt.",
+            "Re-run with the `kaggle-t4-ci` label or a manual dispatch to force another attempt.",
         ]
 
     _summary("\n".join(lines))

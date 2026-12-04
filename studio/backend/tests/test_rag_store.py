@@ -4,12 +4,14 @@
 """Store tests: incremental writes, dedupe, delete, scope, dense + lexical."""
 
 import math
+import re
 import sqlite3
 
 import pytest
 
 from core.rag import store
 from core.rag.chunking import Chunk
+from growth import assert_linear  # tests/_shared, on sys.path via tests/conftest.py
 
 VOCAB = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
 
@@ -47,7 +49,7 @@ def test_lexical_returns_only_matching_docs(rag_conn):
     _add_doc(rag_conn, "kb_a", "d1", "d1.txt", "h1", ["alpha bravo charlie"])
     _add_doc(rag_conn, "kb_a", "d2", "d2.txt", "h2", ["golf hotel india"])
     hits = store.search_lexical(rag_conn, "kb_a", "alpha", 10)
-    assert [cid for cid, _ in hits] == ["d1:0"]  # d2 not returned (score 0)
+    assert [cid for cid, _ in hits] == ["d1:0"]
 
 
 def test_scope_isolation(rag_conn):
@@ -60,9 +62,62 @@ def test_match_query_sanitizes_special_chars():
     assert store._match_query('AND OR "quote" (paren) -dash') != ""
 
 
+def test_lexical_finds_words_in_unspaced_cjk_text(rag_conn):
+    _add_doc(rag_conn, "kb_a", "zh", "zh.txt", "h1", ["我们的退款政策：购买后30天内可以退款。"])
+    _add_doc(rag_conn, "kb_a", "ja", "ja.txt", "h2", ["返金ポリシー：30日以内に返金します。"])
+    _add_doc(rag_conn, "kb_a", "ko", "ko.txt", "h3", ["환불 정책은 30일 이내입니다."])
+    _add_doc(rag_conn, "kb_a", "en", "en.txt", "h4", ["Our refund policy: refunds within 30 days."])
+
+    def hits(query):
+        return [cid for cid, _ in store.search_lexical(rag_conn, "kb_a", query, 10)]
+
+    assert hits("退款政策是什么？")[0] == "zh:0"
+    assert hits("退款") == ["zh:0"]
+    assert hits("返金") == ["ja:0"]
+    assert hits("ポリシー") == ["ja:0"]
+    assert hits("환불은 어떻게 되나요") == ["ko:0"]
+    assert hits("refund policy") == ["en:0"]
+    assert hits("退") == ["zh:0"]
+
+
+def test_focused_query_keeps_a_cjk_identifier_whole(rag_conn):
+    _add_doc(rag_conn, "kb_a", "a", "a.txt", "h1", ["案件123的状态"])
+    _add_doc(rag_conn, "kb_a", "b", "b.txt", "h2", ["案件124的状态"])
+    focused = store.conversation_match_queries("current status of 案件123")[0]
+    assert store.lexical_matching_ids(rag_conn, ["a:0", "b:0"], focused) == {"a:0"}
+
+
+def test_repeated_cjk_text_builds_each_phrase_once():
+    terms = store._match_query("订单：苹果手机一台。" * 200).split(" OR ")
+    assert len(terms) == len(set(terms)) == 6
+    assert store._match_query("refund refund policy") == '"refund" OR "refund" OR "policy"'
+
+
+def test_existing_index_is_rebuilt_for_cjk_search(rag_conn):
+    from storage import rag_db
+
+    text = "我们的退款政策：购买后30天内可以退款。"
+    _add_doc(rag_conn, "kb_a", "zh", "zh.txt", "h1", [text])
+    _add_doc(rag_conn, "kb_a", "en", "en.txt", "h2", ["alpha bravo"])
+    rag_conn.execute("UPDATE chunks_fts SET text=? WHERE chunk_id='zh:0'", (text,))
+    rag_conn.execute("PRAGMA user_version = 0")
+    rag_conn.commit()
+    assert store.search_lexical(rag_conn, "kb_a", "退款", 10) == []
+
+    rag_db.reset_schema_state_for_tests()
+    for _ in range(2):
+        conn = rag_db.get_connection()
+        try:
+            assert [cid for cid, _ in store.search_lexical(conn, "kb_a", "退款", 10)] == ["zh:0"]
+            assert [cid for cid, _ in store.search_lexical(conn, "kb_a", "alpha", 10)] == ["en:0"]
+        finally:
+            conn.close()
+        rag_db.reset_schema_state_for_tests()
+    assert store.chunks_by_id(rag_conn, ["zh:0"])["zh:0"]["text"] == text
+
+
 def test_lexical_does_not_crash_on_punctuation(rag_conn):
     _add_doc(rag_conn, "kb_a", "d1", "f", "h1", ["alpha bravo"])
-    # Must not raise on FTS operators in the query.
     store.search_lexical(rag_conn, "kb_a", 'NEAR("x" AND', 5)
 
 
@@ -73,8 +128,38 @@ def test_dense_ranks_by_cosine(rag_conn):
     assert ranked[0][0] == "d1:0" and ranked[0][1] > 0.99
 
 
+def test_dense_skips_nan_vectors_instead_of_raising(rag_conn):
+    # A float16 embedder wrote NaN vectors, which vec0 answers with a NULL distance.
+    _add_doc(rag_conn, "kb_a", "d1", "f", "h1", ["alpha alpha"])
+    store.create_document(rag_conn, scope = "kb_a", filename = "g", sha256 = "h2", document_id = "d2")
+    store.add_chunks(rag_conn, "kb_a", "d2", [_chunk("alpha")], [[math.nan] * len(VOCAB)])
+    ranked = store.search_dense(rag_conn, "kb_a", embed("alpha"), 10)
+    assert [cid for cid, _ in ranked] == ["d1:0"]
+
+
+def test_dense_knn_binds_k_rather_than_limit(rag_conn):
+    """vec0's KNN bound must arrive as ``k = ?``, not a bare ``LIMIT ?``, which SQLite forwards
+    to a virtual table's planner only from 3.41 on. CI's SQLite accepts both and returns the
+    same rows, so nothing else here catches a revert and only the executed statement can say."""
+    _add_doc(rag_conn, "kb_a", "d1", "f", "h1", ["alpha alpha"])
+    seen = []
+    rag_conn.set_trace_callback(seen.append)
+    try:
+        store.search_dense(rag_conn, "kb_a", embed("alpha"), 5)
+    finally:
+        rag_conn.set_trace_callback(None)
+
+    knn = [sql for sql in seen if "chunks_vec" in sql and "MATCH" in sql.upper()]
+    assert knn, f"search_dense issued no vec0 MATCH query; statements were {seen}"
+    for sql in knn:
+        flat = " ".join(sql.split())
+        assert re.search(r"\bk\s*=", flat), f"vec0 KNN query has no k constraint: {flat}"
+        assert not re.search(
+            r"\bLIMIT\b", flat, re.IGNORECASE
+        ), f"vec0 KNN query still leans on LIMIT, which pre-3.41 SQLite never forwards: {flat}"
+
+
 def test_dense_empty_before_any_ingest(rag_conn):
-    # No chunks_vec table yet -> [], no crash.
     assert store.search_dense(rag_conn, "kb_a", embed("alpha"), 10) == []
 
 
@@ -94,7 +179,6 @@ def test_delete_document_purges_all_tables(rag_conn):
 
 
 def test_incremental_add_is_flat(rag_conn):
-    # Adding doc2 must not touch doc1's fts rowids (append, not rebuild).
     _add_doc(rag_conn, "kb_a", "d1", "f", "h1", ["alpha bravo charlie"])
     before = rag_conn.execute(
         "SELECT rowid, chunk_id FROM chunks_fts WHERE scope='kb_a'"
@@ -195,7 +279,6 @@ def test_lexical_hides_retired_scope_and_unmapped_linked_document(rag_conn):
     _add_doc(rag_conn, "kb_a", "d1", "d1.txt", "h1", ["alpha bravo charlie"])
     _add_doc(rag_conn, "kb_a", "d2", "d2.txt", "h2", ["alpha delta echo"])
     _link_folder(rag_conn, "f1", "kb_a")
-    # d2 belongs to a folder but has no mapping row yet, so it is not searchable.
     rag_conn.execute("UPDATE documents SET linked_folder_id='f1' WHERE id='d2'")
     rag_conn.commit()
     assert [cid for cid, _ in store.search_lexical(rag_conn, "kb_a", "alpha", 10)] == ["d1:0"]
@@ -226,17 +309,13 @@ def test_lexical_results_match_across_both_query_forms(rag_conn):
             rag_conn, "kb_a", f"d{i}", f"d{i}.txt", f"h{i}", [f"alpha bravo {'charlie ' * (i % 4)}"]
         )
     fast = store.search_lexical(rag_conn, "kb_a", "alpha bravo", 5)
-    _link_folder(rag_conn, "f1", "kb_b")  # another scope, so nothing is excluded
+    _link_folder(rag_conn, "f1", "kb_b")
     filtered = store.search_lexical(rag_conn, "kb_a", "alpha bravo", 5)
     assert fast == filtered
 
 
 def test_lexical_gate_and_read_share_one_snapshot(rag_conn, monkeypatch):
-    """A scope retired between the gate and the FTS read must not reach the read.
-
-    Otherwise the gate decides against a state the read no longer sees, and rows from the
-    retired scope take slots the caller loses at hydration.
-    """
+    """Gate and FTS read must share one snapshot, so a scope retired in between cannot leak rows."""
     from storage import rag_db
 
     _add_doc(rag_conn, "kb_a", "d1", "d1.txt", "h1", ["alpha bravo charlie"])
@@ -261,10 +340,8 @@ def test_lexical_gate_and_read_share_one_snapshot(rag_conn, monkeypatch):
     hits = store.search_lexical(rag_conn, "kb_a", "alpha", 10)
 
     assert observed["gate"] is False
-    # Same connection, same call, after another connection committed the retirement.
     assert observed["after_commit"] is False
     assert [cid for cid, _ in hits] == ["d1:0"]
-    # The snapshot is released, so the next call sees the retirement and hides the row.
     monkeypatch.setattr(store, "linked_folder_rows_exist", real)
     assert store.search_lexical(rag_conn, "kb_a", "alpha", 10) == []
 
@@ -279,11 +356,7 @@ def test_lexical_reuses_a_transaction_the_caller_already_opened(rag_conn):
 
 
 def test_gate_ignores_a_purged_tombstone(rag_conn):
-    """Deleting a knowledge base must not disable the fast path for good.
-
-    delete_retired_scope keeps the tombstone and only stamps purged_at, so a gate that
-    counted it would take the filtered query forever after the first ordinary delete.
-    """
+    """The gate must ignore purged tombstones, or every delete would disable the fast path for good."""
     _add_doc(rag_conn, "kb_a", "d1", "d1.txt", "h1", ["alpha bravo charlie"])
     rag_conn.execute(
         "INSERT INTO linked_folder_retired_scopes(scope, retired_at) "
@@ -301,11 +374,7 @@ def test_gate_ignores_a_purged_tombstone(rag_conn):
 
 
 def test_gate_counts_a_folder_document_that_outlived_its_folder(rag_conn):
-    """An orphan left by a crash before _install_mapping stays hidden after unlink.
-
-    Unlink collects only mapped documents, so the folder row goes and this one does not;
-    the gate has to see the document itself or unlinked content becomes searchable.
-    """
+    """The gate must count an orphan document that outlived its folder, so unlinked content stays hidden."""
     _link_folder(rag_conn, "f1", "kb_a")
     store.create_document(
         rag_conn,
@@ -327,12 +396,7 @@ def test_gate_counts_a_folder_document_that_outlived_its_folder(rag_conn):
 
 
 def _pasted_prose(words: int) -> str:
-    """Distinct ordinary words, as a pasted log or source file supplies them.
-
-    Purely alphabetic on purpose: a token mixing letters and digits short-circuits the
-    identifier test on its first clause and never reaches the scan being measured, so a
-    synthetic `tok1 tok2 ...` paste hides the cost that real prose pays.
-    """
+    """Prose words must be purely alphabetic; a letter-digit mix would hit the identifier check."""
     letters = "abcdefghijklmnopqrstuvwxyz"
     return " ".join(
         letters[index % 26]
@@ -345,20 +409,7 @@ def _pasted_prose(words: int) -> str:
 
 
 def test_a_pasted_log_does_not_make_the_archive_query_quadratic(monkeypatch):
-    """Shaping the archive query must not re-tokenize the question once per token.
-
-    `conversation_match_queries` runs on the LATEST USER MESSAGE, and the message that
-    forces a compaction is very often a pasted log or source file. Re-scanning the whole
-    question inside the per-token identifier test made the shaping cost grow with the
-    square of the question's length: 48 KB of pasted prose measured at 4.6s and 96 KB at
-    17.7s of pure CPU, against 2.3ms for the same text through `_match_query`. The recall
-    path can run the shaping several times per request -- once per widening iteration in
-    `conversation_archive.recall`, and again for each rung of the over-budget top_k
-    backoff -- so the multiplier lands on the one turn that compacts the thread.
-
-    Counted rather than timed, so the guard is deterministic: the number of full scans of
-    the question is what has to stay bounded, not the wall clock on one machine.
-    """
+    """Query shaping must scan the question once, not per token, or the cost grows quadratically."""
     scans = {"n": 0}
     real = store._TOKEN
 
@@ -373,54 +424,188 @@ def test_a_pasted_log_does_not_make_the_archive_query_quadratic(monkeypatch):
     expressions = store.conversation_match_queries(question)
 
     assert expressions and expressions[0].startswith('"zqxvara123"')
-    # Once for the lower-cased tokens, once for the raw ones. Anything that grows with the
-    # token count is the quadratic coming back.
+    # Anything growing with token count means the quadratic is back.
     assert scans["n"] <= 2, f"tokenized the question {scans['n']} times"
 
 
 def test_query_shaping_stays_cheap_on_a_pasted_log():
-    """The wall-clock companion to the scan count, with a wide margin.
-
-    6000 pasted words is roughly a 48 KB paste, which is one source file. Unfixed this
-    takes about 4.6s of CPU; linear it takes about 6ms. A 1.0s ceiling is unreachable by
-    a linear implementation on any machine that can run this suite at all.
-    """
-    import time
-
-    question = f"what is the current value of ZQXVARA123\n{_pasted_prose(6000)}"
-    started = time.perf_counter()
-    expressions = store.conversation_match_queries(question)
-    elapsed = time.perf_counter() - started
+    """Wall-clock companion to the scan count: pasted-log query shaping must stay under 1.0s."""
+    expressions = assert_linear(
+        store.conversation_match_queries,
+        lambda n: f"what is the current value of ZQXVARA123\n{_pasted_prose(n)}",
+        "paste shaping",
+        1_500,
+    )
     assert expressions and expressions[0] == '"zqxvara123"'
-    assert elapsed < 1.0, f"shaping a 6000-word paste took {elapsed:.2f}s"
 
 
 def test_a_quoted_function_word_survives_the_stopword_filter():
-    """Quotes are how a user names a word instead of using it.
-
-    `What did I say about "this"?` reduced to '"say"' once the stopword list had it, and
-    an archived `Use this endpoint` was then unreachable: it never contains "say", and if
-    unrelated chunks fill the fetch window `_candidates` never reaches its hybrid
-    fallback. Unquoted, the same word stays a stopword.
-    """
+    """Quoted words are not stopwords: a quoted word must survive the filter that drops it unquoted."""
     quoted = store.conversation_match_queries('What did I say about "this"?')
     plain = store.conversation_match_queries("What did I say about this?")
 
     assert quoted == ['"say" OR "this"']
     assert plain == ['"say"']
-    # A quoted function word is not an identifier, so only the permissive pass widens.
     assert len(quoted) == 1
 
 
-def test_a_legacy_archive_still_gets_two_different_ends(rag_home, rag_conn):
-    """Every ordinal NULL made both halves of the two-ended fetch the same query.
+def test_the_candidate_window_is_cut_in_conversation_order(rag_home, rag_conn):
+    """Candidate windows are cut in conversation order; cutting by chunk id could drop both true ends."""
+    import types
 
-    FTS5 floors the IDF of a term the whole index shares, so a per-thread archive's own
-    subject scores identically on every hit, and on an archive written before
-    `archive_ordinal` existed every later ordering term was constant too. Both windows
-    then returned the same arbitrary rows, `_both_ends` deduplicated them, and the later
-    legacy revisions were unreachable at any candidate count.
-    """
+    from core.rag import store
+
+    conn = rag_conn
+    scope = "convarchive_legacy"
+    documents, per_document = 100, 3
+    position_of = {}
+    for position in range(documents):
+        document_id = f"{(position + documents // 2) % documents:04d}-turn"
+        position_of[document_id] = position
+        store.create_document(
+            conn,
+            scope = scope,
+            thread_id = "t",
+            filename = "earlier turn",
+            sha256 = f"h{position}",
+            status = "completed",
+            embedding_model = "m",
+            archive_messages = 2,
+            archive_ordinal = None,
+            document_id = document_id,
+            created_at = "2026-01-01T00:00:00+00:00",
+            commit = False,
+        )
+        chunks = [
+            types.SimpleNamespace(
+                chunk_index = index,
+                text = "ZQXTIEBREAK legacy turn statement",
+                page_number = None,
+                source_page_index = None,
+                token_count = 5,
+                char_count = 20,
+            )
+            for index in range(per_document)
+        ]
+        store.add_chunks(conn, scope, document_id, chunks, [[0.0] * 4] * per_document)
+    conn.commit()
+
+    everything = store.search_lexical(conn, scope, "ZQXTIEBREAK", documents * per_document + 10)
+    assert len(everything) == documents * per_document
+    assert len({score for _, score in everything}) == 1
+
+    half = 128
+    oldest = [
+        c for c, _ in store.search_lexical(conn, scope, "ZQXTIEBREAK", half, oldest_first = True)
+    ]
+    newest = [
+        c for c, _ in store.search_lexical(conn, scope, "ZQXTIEBREAK", half, newest_first = True)
+    ]
+    in_oldest = sorted({position_of[chunk.rsplit(":", 1)[0]] for chunk in oldest})
+    in_newest = sorted({position_of[chunk.rsplit(":", 1)[0]] for chunk in newest})
+
+    assert 0 in in_oldest, in_oldest
+    assert documents - 1 in in_newest, in_newest
+    assert in_oldest[0] == 0 and in_oldest == list(range(len(in_oldest))), in_oldest
+    assert in_newest[-1] == documents - 1, in_newest
+    assert in_newest == list(range(documents - len(in_newest), documents)), in_newest
+    assert not set(in_oldest) & set(in_newest)
+
+
+def test_the_candidate_order_survives_a_re_embed(rag_home, rag_conn):
+    """A re-embed must keep the rowid that the candidate ORDER BY sorts on, else order silently changes."""
+    import types
+
+    from core.rag import store
+
+    conn = rag_conn
+    scope = "convarchive_reembed"
+    turns = 5
+
+    def _document_id(position):
+        return f"{turns - position:04d}-turn"
+
+    def _write(
+        position,
+        model,
+        *,
+        rowid = None,
+        created = None,
+        ordinal = None,
+    ):
+        store.create_document(
+            conn,
+            scope = scope,
+            thread_id = "t",
+            filename = "earlier turn",
+            sha256 = f"h{position}",
+            status = "completed",
+            embedding_model = model,
+            archive_messages = 2,
+            archive_ordinal = ordinal,
+            document_id = _document_id(position),
+            # One tick for every turn, so only rowid records order.
+            created_at = created or "2026-01-01T00:00:00+00:00",
+            rowid = rowid,
+            commit = False,
+        )
+        store.add_chunks(
+            conn,
+            scope,
+            _document_id(position),
+            [
+                types.SimpleNamespace(
+                    chunk_index = 0,
+                    text = "ZQXREEMBED legacy turn statement",
+                    page_number = None,
+                    source_page_index = None,
+                    token_count = 5,
+                    char_count = 20,
+                )
+            ],
+            [[0.0] * 4],
+        )
+
+    for position in range(turns):
+        _write(position, "old-model")
+    conn.commit()
+
+    def _positions(**direction):
+        hits = store.search_lexical(conn, scope, "ZQXREEMBED", turns + 10, **direction)
+        return [turns - int(chunk.rsplit(":", 1)[0].split("-")[0]) for chunk, _s in hits]
+
+    assert _positions(oldest_first = True) == list(range(turns))
+    rowids_before = dict(
+        conn.execute("SELECT id, rowid FROM documents WHERE scope=?", (scope,)).fetchall()
+    )
+
+    for position in [4, 3, 2]:
+        identity = store.document_rewrite_identity(conn, _document_id(position)) or {}
+        store.delete_document(conn, _document_id(position), commit = False)
+        _write(
+            position,
+            "new-model",
+            rowid = identity.get("rowid"),
+            created = identity.get("created_at"),
+            ordinal = identity.get("archive_ordinal"),
+        )
+    conn.commit()
+
+    # The premise, and the test is vacuous without it: the rows really were replaced.
+    assert {
+        row[0]
+        for row in conn.execute("SELECT embedding_model FROM documents WHERE scope=?", (scope,))
+    } == {"old-model", "new-model"}
+    assert (
+        dict(conn.execute("SELECT id, rowid FROM documents WHERE scope=?", (scope,)).fetchall())
+        == rowids_before
+    )
+    assert _positions(oldest_first = True) == list(range(turns))
+    assert _positions(newest_first = True) == list(reversed(range(turns)))
+
+
+def test_a_legacy_archive_still_gets_two_different_ends(rag_home, rag_conn):
+    """Legacy NULL-ordinal archives must still give two distinct window ends, not one repeated query."""
     import types
 
     from core.rag import store
@@ -461,3 +646,31 @@ def test_a_legacy_archive_still_gets_two_different_ends(rag_home, rag_conn):
     assert oldest and newest
     assert oldest != newest, "both ends of the fetch returned the same rows"
     assert not set(oldest) & set(newest), (oldest, newest)
+
+
+def test_dense_packs_float32_rows_without_struct_and_the_query_once(rag_conn, monkeypatch):
+    np = pytest.importorskip("numpy")
+    # vec0 answers both searches: the first one queues the in-memory cache build (#15961) on a background
+    # thread, and a cache that lands between them scores in numpy, a few ulps away from vec0.
+    monkeypatch.setenv("RAG_VEC_CACHE", "0")
+    texts = ["alpha alpha", "hotel golf", "alpha bravo"]
+    for i, scope in enumerate(("kb_a", "kb_b", "kb_c")):
+        doc = f"d{i}"
+        store.create_document(rag_conn, scope = scope, filename = "f", sha256 = doc, document_id = doc)
+        rows = np.asarray([embed(t) for t in texts], dtype = np.float32)
+        store.add_chunks(rag_conn, scope, doc, [_chunk(t, j) for j, t in enumerate(texts)], rows)
+    stored = rag_conn.execute("SELECT embedding FROM chunks_vec ORDER BY rowid").fetchall()
+    expected = [
+        store.struct.pack(f"{len(VOCAB)}f", *np.asarray(embed(t), dtype = np.float32).tolist())
+        for t in texts
+    ] * 3
+    assert [bytes(r[0]) for r in stored] == expected
+
+    packs = []
+    real_pack = store.struct.pack
+    monkeypatch.setattr(store.struct, "pack", lambda *a: packs.append(a) or real_pack(*a))
+    query = np.asarray(embed("alpha"), dtype = np.float32)
+    ranked = store.search_dense(rag_conn, ["kb_a", "kb_b", "kb_c"], query, 9)
+    as_list = store.search_dense(rag_conn, ["kb_a", "kb_b", "kb_c"], query.tolist(), 9)
+    assert ranked == as_list and ranked[0][1] > 0.99
+    assert len(packs) == 1

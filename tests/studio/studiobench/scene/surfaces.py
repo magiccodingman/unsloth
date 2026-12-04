@@ -1,38 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""The registry of Unsloth's UI SURFACES, for the parity sweep.
-
-WHY THIS EXISTS. The film drives eighteen actions against the chat thread plus a handful of
-overlays, and the parity digest taken at the close of each one is what licenses the claim "this
-change does not alter the UI". That claim is far wider than the evidence: Unsloth has fifteen
-routes, a settings dialog with twelve lazily loaded panels, a sidebar with six menus, a model
-picker with three section tabs, and the media pages. None of them is on the film's path, so a
-change that repainted every one of them would pass eighteen out of eighteen parity checks.
-
-WHAT A SURFACE IS. A named, reachable state of the app, with:
-
-    reach     the steps that get there FROM THE KNOWN STATE, never from wherever the last
-              surface happened to leave things
-    settle    the observation that says it has actually arrived. Never a sleep: a sleep cannot
-              tell a surface that rendered from one that never did, and a digest of a surface that
-              never rendered is the exact defect this tool is about
-    restore   the steps back to the known state, so surface N+1 starts where surface N started
-    root      the element the digest is scoped to. Ordered candidates, first visible one wins
-
-THE TRAP THAT SHAPES THE ROOTS. ChatPage, ImagesPage, VideoPage and AudioPage are mounted
-PERSISTENTLY by the root layout so an in-flight generation survives leaving the tab; off-route
-they are `hidden` and `inert` but still in the document. A digest taken with parity.js's default
-root therefore reads the hidden chat thread on every non-chat route, and forty surfaces report one
-identical digest that every one of them passes. `@route` resolves the ACTIVE route container by
-the property the layout actually sets -- the off-route siblings carry `inert` -- rather than by a
-class name that a refactor would quietly change.
-
-WHAT IS DELIBERATELY NOT HERE is listed in `KNOWN_UNCOVERED` at the bottom, with the mechanism
-that puts it out of reach. A surface missing from a coverage report because nobody thought of it
-and a surface missing because it cannot be reached without destroying the session look identical
-in a manifest that only lists what it swept, so the second kind is enumerated.
-"""
+"""UI surface registry for the parity sweep; roots must target the active route, not hidden pages."""
 
 from __future__ import annotations
 
@@ -40,32 +9,12 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Any, Optional
 
-#: The state every surface is reached from and restored to: a fresh, empty chat. Fresh matters.
-#: The keep-alive chat container is inside `@route`'s siblings and inside `@shell`, so a sweep run
-#: against a loaded thread would carry that thread's DOM into the digest of every other surface,
-#: and any thread difference would flip all forty of them at once.
+#: A fresh empty chat: the keep-alive chat container is in every surface's digest scope.
 KNOWN_STATE_PATH = "/chat"
 
-#: Steps are (verb, *args). Interpreted by surface_sweep, which owns the browser; keeping them
-#: declarative is what lets the unit tests check the registry with no browser present.
-#:
-#:   goto      <path>              navigate, relative to the Unsloth base url
-#:   click     <selector>          a REAL mouse click through the driver. Not element.click():
-#:                                 Radix menus open on pointerdown and a synthetic click misses
-#:                                 them entirely, which reads as a menu that opened instantly
-#:   click_if  <selector>          click only when present. For controls that exist in one of two
-#:                                 states, e.g. the sidebar is already collapsed
-#:   hover     <selector>          park the pointer over an element. REQUIRED before four of the
-#:                                 sidebar's controls: the row actions ship
-#:                                 `opacity-0 pointer-events-none` and only take
-#:                                 `group-hover:pointer-events-auto` when their row is hovered, so
-#:                                 a click on them times out against an element that is present,
-#:                                 sized and reported visible by every check except the one that
-#:                                 matters
-#:   press     <key>               a key on the focused element
-#:   fill      <selector> <text>   set an input's value through the driver
-#:   wait      <ms>                a bounded pause. Only ever ALONGSIDE a settle condition, never
-#:                                 instead of one
+#: Steps are declarative (verb, *args) so the registry is testable without a browser.
+#: `click` is a real mouse click (Radix opens on pointerdown); `hover` is required before
+#: sidebar row actions that ship `pointer-events-none` until hovered.
 Step = tuple
 
 
@@ -80,22 +29,11 @@ class Surface:
     restore: tuple[Step, ...]
     root: tuple[str, ...]
     settle: Optional[dict] = None
-    #: Set when the surface's absence is a legitimate property of THIS installation rather than a
-    #: broken selector: the Connected tab of the model picker needs an external provider, the hub
-    #: catalog needs network. A surface that fails to reach still records a reason either way;
-    #: this decides whether the manifest counts it against coverage.
+    #: Set when absence is a property of this install (no provider, no network), not a bad selector.
     conditional: Optional[str] = None
-    #: Surfaces the film already drives. Swept anyway -- the sweep runs on an EMPTY chat and the
-    #: film on a loaded one, so the two digests are of different states -- but flagged so the
-    #: coverage figure is not inflated by re-counting what was already covered.
+    #: Already driven by the film; flagged so coverage is not double-counted.
     also_in_film: bool = False
-    #: The mechanism by which this surface's digest differs between two runs of the SAME build.
-    #: Measured, not assumed: three consecutive sweeps against one Unsloth agreed on 44 of 53
-    #: surfaces, and every entry below is the mechanism behind one of the nine that did not.
-    #:
-    #: This is the same distinction `scripts/sbench_ui_parity.py` already draws for the film's
-    #: actions with UNSTABLE_ACTIONS, and for the same reason: a comparison that reports a live
-    #: memory gauge as a UI change gets ignored within a day, and then so does the rest of it.
+    #: Why this surface's digest moves between runs of the same build (measured, not assumed).
     volatile: Optional[str] = None
     notes: str = ""
 
@@ -115,14 +53,9 @@ class Surface:
         }
 
 
-# ── shared fragments ────────────────────────────────────────────────
-
-#: Back to the known state the hard way. Used as the restore for anything that navigated, and as
-#: the recovery path when a surface's own restore left the app dirty.
 HOME: tuple[Step, ...] = (("goto", KNOWN_STATE_PATH), ("wait", 400))
 
-#: Escape twice, not once. A settings tab that has opened a sub-view (Data -> Archived chats,
-#: Voice -> Dictionary) eats the first Escape closing the sub-view and stays open on the dialog.
+#: Twice: a settings sub-view eats the first Escape.
 ESCAPE_OUT: tuple[Step, ...] = (
     ("press", "Escape"),
     ("wait", 200),
@@ -130,7 +63,6 @@ ESCAPE_OUT: tuple[Step, ...] = (
     ("wait", 300),
 )
 
-#: The chat composer. Its presence is what "the chat route has rendered" means, everywhere.
 COMPOSER = 'textarea[aria-label="Message input"]'
 
 ROOT_ROUTE = ("@route",)
@@ -138,31 +70,19 @@ ROOT_SHELL = ("@shell",)
 ROOT_SIDEBAR = ("@sidebar",)
 
 
-#: The empty chat prints a randomly chosen greeting. `pickRandom` in
-#: components/assistant-ui/thread.tsx:2019 selects from a time-of-day list, so two loads of one
-#: build render different headings, and every digest whose root contains the welcome screen
-#: differs run to run for that reason alone.
+#: The empty chat greeting is random (`pickRandom` in thread.tsx), so its digest varies.
 GREETING_IS_RANDOM = (
     "the empty chat's greeting is chosen by pickRandom "
     "(components/assistant-ui/thread.tsx:2019), so two loads of the same build "
     "render different headings"
 )
 
-#: The hub catalogue is fetched from Hugging Face. Download counts, trending order and the arrival
-#: time of the list all move independently of the build under test.
 HUB_IS_REMOTE = (
     "the catalogue is fetched from Hugging Face, so its content and its arrival time "
     "both move independently of the build under test"
 )
 
-#: MEASURED TO MOVE, MECHANISM NOT ESTABLISHED. Three sweeps of one build disagreed on these, and
-#: a back-to-back pair of visits produced byte-identical markup, so it is not a timer and not a
-#: render race inside the surface. It is state that something earlier in the sweep, or the install,
-#: carries between sweeps -- and which state has not been pinned down.
-#:
-#: Flagged rather than left comparable, and flagged as UNEXPLAINED rather than given a plausible
-#: cause. A wrong mechanism in this field is worse than an admitted gap: it is the sentence a
-#: reader uses to dismiss a real difference.
+#: Measured to move between sweeps of one build, mechanism unknown; deliberately not guessed.
 UNEXPLAINED_DRIFT = (
     "measured to differ between sweeps of the SAME build while a back-to-back "
     "pair of visits produced byte-identical markup. The mechanism is NOT "
@@ -194,9 +114,7 @@ def _route(
 
 
 def _settings_tab(tab_id: str, title: str) -> Surface:
-    # `/settings` is not a page. Its route component calls `openDialog()` and immediately
-    # redirects to /chat, so the dialog is the surface and the URL never stays on /settings --
-    # a settle condition written against the URL would never be satisfied.
+    # `/settings` redirects to /chat and opens the dialog, so settle on the dialog, not the URL.
     return Surface(
         id = f"settings:{tab_id}",
         group = "settings",
@@ -207,10 +125,7 @@ def _settings_tab(tab_id: str, title: str) -> Surface:
             ("click", f'[data-testid="settings-tab-{tab_id}"]'),
             ("wait", 400),
         ),
-        # The panel is lazily imported per tab, so "the dialog is open" is not enough: the tab
-        # would be recorded as reached while its chunk was still in flight and the digest would
-        # be of the Suspense fallback. The tab's own pressed state plus a settled panel body is
-        # the observation that the panel arrived.
+        # Panels are lazy per tab: wait for the pressed tab and a settled body, not the Suspense fallback.
         settle = {
             "js": f"!!document.querySelector('[data-testid=\"settings-tab-{tab_id}\"]')"
             f' && !!document.querySelector(".settings-surface main")'
@@ -222,10 +137,7 @@ def _settings_tab(tab_id: str, title: str) -> Surface:
     )
 
 
-# ── the registry ────────────────────────────────────────────────────
-
 _SURFACES: list[Surface] = [
-    # ── routes ──────────────────────────────────────────────────────
     _route(
         "route:chat",
         "Chat, empty state",
@@ -247,10 +159,7 @@ _SURFACES: list[Surface] = [
         "route:train",
         "Train (Unsloth)",
         "/studio",
-        # NOT a URL check alone, and not the nav row either: the nav row is in the sidebar and
-        # is there before the page is. StudioPage shows a spinner while the hardware verdict is
-        # unmeasured and then redirects to /chat if the host is chat-only, so the wizard's own
-        # last section is what says the page finished rendering.
+        # StudioPage may spin then redirect to /chat, so the wizard's last section proves it rendered.
         {
             "js": 'location.pathname === "/studio" && '
             '(document.body.innerText || "").includes("Run preview")'
@@ -280,15 +189,12 @@ _SURFACES: list[Surface] = [
         "/api-monitor",
         {"js": 'location.pathname === "/api-monitor"'},
     ),
-    # The 404 is a rendered surface with its own mascot, heading and back-link, and it is exactly
-    # the kind of page a bundler or asset-path change breaks without anyone noticing.
     _route(
         "route:not-found",
         "Not found",
         "/studiobench-no-such-route",
         {"js": 'location.pathname === "/studiobench-no-such-route"'},
     ),
-    # ── the settings dialog ─────────────────────────────────────────
     _settings_tab("general", "Settings: General"),
     _settings_tab("profile", "Settings: Profile"),
     _settings_tab("appearance", "Settings: Appearance"),
@@ -309,15 +215,11 @@ _SURFACES: list[Surface] = [
         "timestamps. Two visits differed by 402 lines",
     ),
     _settings_tab("about", "Settings: About"),
-    # The dialog's own search index is a distinct rendering of every panel's labels, and it is the
-    # one place a settings string appears without its panel being mounted.
     Surface(
         id = "settings:search",
         group = "settings",
         title = "Settings: search results",
-        # By aria-label, not `input[type="text"]`: the search box ships no `type` attribute at
-        # all, so a type selector matches the Embedding model field further down the General
-        # panel and fills THAT instead -- a reach that succeeds and lands somewhere else.
+        # By aria-label: the search box has no `type`, so a type selector hits the Embedding field.
         reach = (
             ("goto", "/settings"),
             ("wait", 500),
@@ -331,7 +233,6 @@ _SURFACES: list[Surface] = [
         restore = ESCAPE_OUT + HOME,
         root = (".settings-surface", '[data-slot="dialog-content"]'),
     ),
-    # ── the sidebar ─────────────────────────────────────────────────
     Surface(
         id = "sidebar:expanded",
         group = "sidebar",
@@ -346,8 +247,7 @@ _SURFACES: list[Surface] = [
         group = "sidebar",
         title = "Sidebar, collapsed to the rail",
         reach = (("click", 'button[aria-label="Close sidebar"]'), ("wait", 500)),
-        # The rail is the same container in a different data-state, so presence proves
-        # nothing; the reopen control appearing is what says the collapse happened.
+        # The rail stays mounted collapsed, so wait for the reopen control.
         settle = {"visible": 'button[aria-label="Open sidebar"]'},
         restore = (("click_if", 'button[aria-label="Open sidebar"]'), ("wait", 400)) + HOME,
         root = ROOT_SIDEBAR,
@@ -427,18 +327,19 @@ _SURFACES: list[Surface] = [
         restore = (("click_if", 'button[aria-label="Hide workflows"]'), ("wait", 300)),
         root = ROOT_SIDEBAR,
     ),
-    # ── the chat composer's own overlays ────────────────────────────
     Surface(
         id = "chat:model-picker",
         group = "chat",
         title = "Model picker",
-        reach = (("click", ".unsloth-model-selector-trigger"), ("wait", 600)),
-        # The rows, not the menu. The popover mounts before its list has been fetched, so a
-        # settle on the container's presence digests an empty picker roughly half the time --
-        # and an empty picker and a broken picker have the same digest.
-        settle = {"count_at_least": [".unsloth-model-selector-menu button", 2]},
+        # Chat's picker is the composer chip; click its name, since its logo ejects a loaded model.
+        reach = (
+            ("click", '[data-tour="chat-model-selector"] .composer-model-chip-name'),
+            ("wait", 600),
+        ),
+        # Settle on rows: the popover mounts before its list is fetched.
+        settle = {"count_at_least": ["[data-composer-model-picker] button", 2]},
         restore = ESCAPE_OUT,
-        root = (".unsloth-model-selector-menu",),
+        root = ("[data-composer-model-picker]",),
         also_in_film = True,
     ),
     Surface(
@@ -446,14 +347,14 @@ _SURFACES: list[Surface] = [
         group = "chat",
         title = "Model picker, On Device tab",
         reach = (
-            ("click", ".unsloth-model-selector-trigger"),
+            ("click", '[data-tour="chat-model-selector"] .composer-model-chip-name'),
             ("wait", 600),
-            ("click", '.unsloth-model-selector-menu [role="tab"]:nth-of-type(2)'),
+            ("click", '[data-composer-model-picker] [role="tab"][aria-label="On Device"]'),
             ("wait", 500),
         ),
-        settle = {"visible": ".unsloth-model-selector-menu"},
+        settle = {"visible": "[data-composer-model-picker]"},
         restore = ESCAPE_OUT,
-        root = (".unsloth-model-selector-menu",),
+        root = ("[data-composer-model-picker]",),
     ),
     Surface(
         id = "chat:plus-menu",
@@ -472,10 +373,7 @@ _SURFACES: list[Surface] = [
         reach = (("click", 'button[aria-label="Open run settings"]'), ("wait", 600)),
         settle = {"visible": 'button[aria-label="Close run settings"]'},
         restore = (("click_if", 'button[aria-label="Close run settings"]'), ("wait", 400)) + HOME,
-        # The panel, not a sheet. Despite the file being called chat-settings-sheet it renders
-        # as a docked column inside the chat layout, so it is in NO overlay list and a root of
-        # `[role="dialog"]` falls through to body -- which digested 301,402 characters of
-        # whole page and called it the run settings panel.
+        # Rendered as a docked column, not an overlay, so `[role="dialog"]` would fall back to body.
         root = ('[data-slot="chat-settings-panel"]',),
     ),
     Surface(
@@ -491,9 +389,7 @@ _SURFACES: list[Surface] = [
         id = "chat:system-prompt",
         group = "chat",
         title = "System prompt editor",
-        # Through the run settings panel. The edit control is rendered at x=1458 on a 1440
-        # viewport when the panel is closed -- present, sized, and off screen -- so clicking
-        # it directly times out on an element every presence check reports as there.
+        # The edit control is off screen while the panel is closed, so reach it through the panel.
         reach = (
             ("click", 'button[aria-label="Open run settings"]'),
             ("wait", 800),
@@ -519,12 +415,7 @@ _SURFACES: list[Surface] = [
         group = "chat",
         title = "Composer holding text",
         reach = (("fill", COMPOSER, "studiobench surface sweep"), ("wait", 400)),
-        # The send control is what changes, and it is the same control the film's stop action
-        # trips over: with text in the box the Stop button is replaced by Queue.
-        # ONE EXPRESSION. The settle evaluator wraps the string in `return (...)`, so a
-        # statement -- a `const` declaration, say -- raises SyntaxError at evaluation time,
-        # and the surface is recorded as never settling for a reason that is about this file
-        # rather than about the app.
+        # With text in the box, Stop becomes Queue; must be one expression (wrapped in return).
         settle = {
             "js": "(document.querySelector("
             "'textarea[aria-label=\"Message input\"]') || {}).value ? true : false"
@@ -534,7 +425,6 @@ _SURFACES: list[Surface] = [
         also_in_film = True,
         volatile = GREETING_IS_RANDOM,
     ),
-    # ── the hub ─────────────────────────────────────────────────────
     Surface(
         id = "hub:datasets",
         group = "hub",
@@ -545,9 +435,7 @@ _SURFACES: list[Surface] = [
             ("click", 'button[aria-label="Datasets"]'),
             ("wait", 800),
         ),
-        # The URL flips the instant the tab is pressed, well before the list arrives. Settling
-        # on the URL alone digested an empty table on one visit and a populated one on the
-        # next, a 424-line difference that had nothing to do with any build.
+        # The URL flips before the list arrives, so settle on the rows too.
         settle = {
             "js": 'location.search.includes("kind=datasets") && '
             '(document.body.innerText || "").includes("Downloads")'
@@ -557,9 +445,7 @@ _SURFACES: list[Surface] = [
         conditional = "needs the catalogue, which needs network",
         volatile = HUB_IS_REMOTE,
     ),
-    # The hub's two filter popovers are LISTBOXES, not menus. `[role="menuitem"]` counted zero on
-    # a popover that was open and visible on screen, and zero from a wrong selector is the failure
-    # mode this tool exists to refuse -- so both the settle and the root read `option`/`listbox`.
+    # The hub filter popovers are listboxes, not menus: use `option`/`listbox`.
     Surface(
         id = "hub:format-filter",
         group = "hub",
@@ -623,7 +509,6 @@ _SURFACES: list[Surface] = [
         conditional = "needs the catalogue, which needs network",
         volatile = HUB_IS_REMOTE,
     ),
-    # ── the media pages ─────────────────────────────────────────────
     Surface(
         id = "images:presets",
         group = "media",
@@ -673,7 +558,6 @@ _SURFACES: list[Surface] = [
         root = ('[role="menu"]', "[data-radix-popper-content-wrapper]"),
         conditional = "a host without video support renders the gate instead of the page",
     ),
-    # ── train ───────────────────────────────────────────────────────
     Surface(
         id = "train:model-picker",
         group = "train",
@@ -738,9 +622,7 @@ _SURFACES: list[Surface] = [
             ("click", 'button[aria-label="Image training"]'),
             ("wait", 1200),
         ),
-        # It NAVIGATES. The control sits on the Train page but lands on /images with the
-        # training panel selected, so a settle written against /studio waits out its timeout
-        # on a page that arrived correctly.
+        # It navigates to /images, so the settle targets that page, not /studio.
         settle = {
             "js": 'location.pathname === "/images" && '
             '(document.body.innerText || "").includes("Train a LoRA")'
@@ -750,7 +632,6 @@ _SURFACES: list[Surface] = [
         conditional = "a chat-only host redirects /studio to /chat",
         volatile = UNEXPLAINED_DRIFT,
     ),
-    # ── the api monitor ─────────────────────────────────────────────
     Surface(
         id = "api:status-filter",
         group = "api",
@@ -771,11 +652,7 @@ _SURFACES: list[Surface] = [
 ]
 
 
-#: Surfaces that exist and are NOT swept, each with the mechanism that puts them out of reach.
-#:
-#: This list is the honest half of the coverage number. A manifest that reports "38 of 38 reached"
-#: while eleven surfaces were never registered is a worse artefact than one that reports 38 of 38
-#: and names the eleven, because the first invites the reader to believe the app is fully covered.
+#: Existing surfaces that are NOT swept, with why; reported so coverage is not overstated.
 KNOWN_UNCOVERED: tuple[dict, ...] = (
     {
         "id": "route:login",
@@ -853,9 +730,6 @@ KNOWN_UNCOVERED: tuple[dict, ...] = (
 )
 
 
-# ── accessors ───────────────────────────────────────────────────────
-
-
 def surfaces() -> list[Surface]:
     return list(_SURFACES)
 
@@ -886,12 +760,7 @@ VERBS = {"goto": 1, "click": 1, "click_if": 1, "hover": 1, "press": 1, "fill": 2
 
 
 def validate_registry(entries: Optional[list[Surface]] = None) -> None:
-    """Fail loudly on a registry that cannot be executed.
-
-    Run by the unit tests AND by the sweep before it opens a browser. A malformed entry that is
-    only discovered halfway through a sweep costs the surfaces after it, and the run reports them
-    as unreached for a reason that has nothing to do with the app.
-    """
+    """Run before any browser opens, so a malformed entry cannot cost the surfaces after it."""
     entries = surfaces() if entries is None else entries
     seen: set[str] = set()
     for s in entries:
@@ -902,8 +771,6 @@ def validate_registry(entries: Optional[list[Surface]] = None) -> None:
             raise RegistryError(f"surface {s.id!r} is missing an id, group or title")
         if not s.root:
             raise RegistryError(f"surface {s.id!r} has no digest root")
-        # `reach` may be empty only for a surface that IS the known state; `restore` may be empty
-        # only when reaching it changed nothing. Both are declared, never inferred.
         for name, steps in (("reach", s.reach), ("restore", s.restore)):
             for step in steps:
                 if not step:
