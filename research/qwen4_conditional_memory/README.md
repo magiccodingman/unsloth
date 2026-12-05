@@ -54,3 +54,9 @@ EngramEdit solve for Qwen4's gated architecture. Both paths completed on the
 single authorized R9700 and had exact removal and reload at the measured
 witnesses. See the separate research chapter for practical transfer and
 retention tradeoffs before choosing a recipe.
+
+The educational-sufficiency experiments use `dose_schedule.py` to share a
+repeatable example order across adapter types. The schedule counts supervised
+tokens and assigns each milestone to a complete example update. The same
+encoded curriculum and seed give matching exposure boundaries while preserving
+one optimizer state across checkpoints.
