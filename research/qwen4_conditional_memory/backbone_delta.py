@@ -4,7 +4,10 @@ import re
 
 import torch
 
-from .fusion_delta import ProjectionDelta
+if __package__:
+    from .fusion_delta import ProjectionDelta
+else:
+    from fusion_delta import ProjectionDelta
 
 
 class ScaledProjectionDelta(ProjectionDelta):
