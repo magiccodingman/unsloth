@@ -1,5 +1,6 @@
 """Differentiable target fitting through the real Qwen4 gated memory fusion."""
 from contextlib import contextmanager
+from random import Random
 from time import monotonic
 
 import torch
@@ -59,12 +60,14 @@ def train_target(model, ple, examples, *, width=4, steps=8, lr=.002, norm_fracti
 
 
 def fit_rows_to_targets(model, ple, examples, row_delta, row_reuse, *,
-                        epochs=2, lr=.003, width=4, beta=.1, ridge=.01, normalize_repr=False):
+                        epochs=2, lr=.003, width=4, beta=.1, ridge=.01, normalize_repr=False,
+                        order_seed=None):
     """Fit shared physical row values against target PLE activations and next tokens.
 
     Each example contains (ids, completion boundary, user anchor end, target continuous offset).
     Call with the persistent row hook temporarily detached initially. Return a
-    training ledger and leave the saved pretrained weights frozen.
+    training ledger and leave the saved pretrained weights frozen. A supplied
+    order seed uses the same per-epoch shuffle as the hard-target comparator.
     """
     if not examples:
         raise ValueError('Expected training examples for row allocation')
@@ -85,9 +88,15 @@ def fit_rows_to_targets(model, ple, examples, row_delta, row_reuse, *,
     optimizer=torch.optim.AdamW(row_delta.parameters(),lr=lr,weight_decay=0)
     weights=torch.log1p(row_reuse.float()).clamp(max=8).to(row_delta.delta.device)+1
     ledger=[]
+    order = Random(order_seed) if order_seed is not None else None
     with observe(table,row_delta), observe(ple,lambda _,__,y: captures.append(y)):
         for epoch in range(epochs):
-            for (ids,boundary,anchor_end,_), target, scale in zip(examples,desired,scales,strict=True):
+            indices=list(range(len(examples)))
+            if order is not None:
+                order.shuffle(indices)
+            for index in indices:
+                ids,boundary,anchor_end,_ = examples[index]
+                target,scale = desired[index],scales[index]
                 started=monotonic()
                 captures.clear()
                 optimizer.zero_grad(set_to_none=True)
@@ -100,7 +109,7 @@ def fit_rows_to_targets(model, ple, examples, row_delta, row_reuse, *,
                 loss.backward()
                 norm=torch.nn.utils.clip_grad_norm_(row_delta.parameters(),1,error_if_nonfinite=True)
                 optimizer.step()
-                ledger.append(dict(epoch=epoch+1,loss=float(loss.detach()),xent=float(xent.detach()),
+                ledger.append(dict(epoch=epoch+1,example_index=index,loss=float(loss.detach()),xent=float(xent.detach()),
                                    representation=float(repr_loss.detach()),
                                    representation_scaled=float(repr_loss.detach()/scale),reuse=float(reuse_loss.detach()),grad_norm=float(norm),
                                    seconds=monotonic()-started,input_tokens=ids.numel()-1,
