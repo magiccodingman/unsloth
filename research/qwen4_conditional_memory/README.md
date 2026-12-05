@@ -41,3 +41,16 @@ rank two, and alpha four through removable hooks. The native control matched
 both frozen witnesses at initialization, and training, save/reload, and
 removal were checked on one AMD Radeon PRO AI R9700. Its state dictionary is
 a research format and needs the same topology and attachment path.
+
+### Architecture-specific memory editing
+
+The acquisition experiment optimized a shared, bounded temporary offset at
+real PLE outputs over multiple educational prompts. It then fit persistent
+native-row deltas through the frozen attention and gated/convolved PLE
+using completion loss, activation matching, and a capped reuse penalty.
+The experiment compares raw representation MSE with MSE normalized by the
+target offset mean-square. It does not substitute the additive closed-form
+EngramEdit solve for Qwen4's gated architecture. Both paths completed on the
+single authorized R9700 and had exact removal and reload at the measured
+witnesses. See the separate research chapter for practical transfer and
+retention tradeoffs before choosing a recipe.
