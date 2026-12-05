@@ -60,3 +60,9 @@ repeatable example order across adapter types. The schedule counts supervised
 tokens and assigns each milestone to a complete example update. The same
 encoded curriculum and seed give matching exposure boundaries while preserving
 one optimizer state across checkpoints.
+
+### Fixed-budget technical support selection
+
+`technical_support.select` compares the historical native-row ranking against a technical-span ranking over the same training-only trace. Positions contain the native address arrays for each prediction. The supervised index is the first address position which predicts a supervised token. Marked indexes are relative to that position. The policy pins a caller-specified prefix of the historical ranking, then fills the remaining slots by annotated technical occurrence and historical weighted frequency. Both exclude the historical chat header rows. The returned coverage distinguishes reached positions from selected lookup occurrences.
+
+Trace capture and annotation linking use the pinned Qwen4 tokenizer and model address mapper. Compute support from locked training records only. The targeted closure campaign uses 2,560 rows and retains the top 1,920 as anchors.
