@@ -21,3 +21,11 @@ The offline qualification disables optional Hub kernels (`USE_HUB_KERNELS=0`,
 `use_kernels=False`). Scoped row hooks are external trainables, so turn off
 Unsloth's frozen-prefix skipping when needed to keep their gradient path active.
 Neither helper changes normal model loading or training unless explicitly used.
+
+`FusionDelta` attaches reversible FP32 low-rank updates to the native PLE
+key and value projections. It registers only its own trainable state and
+preserves the native projection implementation, including quantized base
+weights. Use its `attached()` context during a forward pass, and combine
+with the separate selected-row hook for a memory-plus-fusion arm. Its
+zero update, gradient isolation, and removal were verified on a synthetic
+CPU module. Qualification on the actual quantized checkpoint is pending.
