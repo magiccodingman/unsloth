@@ -29,3 +29,15 @@ weights. Use its `attached()` context during a forward pass, and combine
 with the separate selected-row hook for a memory-plus-fusion arm. Its
 zero update, gradient isolation, and removal were verified on a synthetic
 CPU module. Qualification on the actual quantized checkpoint is pending.
+
+### Matched backbone low-rank control
+
+The acquisition follow-up used conventional FP32 low-rank deltas on native
+query and output projections, applied after the original projection. This
+preserves native dispatch. In the qualified NF4 setup, the PEFT wrapper
+changed the longer witness at zero initialization while its disabled state
+restored equality. The comparison instead used the same projection targets,
+rank two, and alpha four through removable hooks. The native control matched
+both frozen witnesses at initialization, and training, save/reload, and
+removal were checked on one AMD Radeon PRO AI R9700. Its state dictionary is
+a research format and needs the same topology and attachment path.
